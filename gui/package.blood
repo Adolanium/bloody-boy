@@ -30,6 +30,7 @@ Package {
             "SetWindowLongPtrW",
             "SetWindowTextW",
             "LoadCursorW",
+            "LoadImageW",
             "SetWindowPos",
             "GetSystemMetrics",
             "ValidateRect",

@@ -1,4 +1,4 @@
-# Blood Boy Advance
+# Blood Boy Advanced
 
 A standalone, native Windows Game Boy Advance emulator written in Blood (core + Win32 frontend).
 No existing emulator core is wrapped or embedded; the core is implemented from hardware documentation
@@ -25,7 +25,7 @@ Requires the Blood toolchain (Clang 16+ in `$BLOOD_CC`) on Windows.
 ```
 cd blood-boy-advanced
 blood build bba.app.main --release -o build/bba_rel.exe      # headless core CLI
-blood build bba.gui.main --release -o build/bba_gui.exe      # Win32 frontend
+./tools/build-windows.ps1                                     # Win32 frontend with icon
 blood test bba.core --dev                                     # core unit tests
 ```
 
@@ -65,4 +65,4 @@ the menu bar in fullscreen.
 | I | Toggle integer scaling vs aspect-fit scaling |
 | Ctrl+O | Open another ROM (native file dialog) |
 
-The title bar shows live FPS, speed %, fast-forward mode, volume, mute mode and pause state.
+The title bar shows live FPS, speed %, active speed, volume or mute status and pause state.
