@@ -600,8 +600,8 @@ fn open_dialog(m: std.ffi.MutPtr<u8>, st: u64) -> str needs { U32, C32, std.Unsa
 }
 
 fn init_ui(m: std.ffi.MutPtr<u8>, st: u64) needs { K32, U32, std.Unsafe } {
-    wstr(m, OFF_CLS, "BloodBoyAdvance")
-    wstr(m, OFF_TITLE, "Blood Boy Advanced")
+    wstr(m, OFF_CLS, "BloodyBoy")
+    wstr(m, OFF_TITLE, "Bloody Boy")
     // Filter string: "GBA ROMs (*.gba)\0*.gba\0All files (*.*)\0*.*\0\0"
     let flt = "GBA ROMs (*.gba)"
     wstr(m, OFF_FILTER, flt)
@@ -844,7 +844,7 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
             let sound = if !has_audio { "No audio" } else if muted { "Muted" } else { "Vol ${mr32(m, ST_VOLUME)}%" }
             let status = if paused { "Paused" } else { "${fps_x10 / 10}.${fps_x10 % 10} FPS  ${speed_pct}%" }
             let rate = if held { "  |  Turbo" } else if ff_idx != 0 { "  |  ${ffname}" } else { "" }
-            let title = "Blood Boy Advanced  |  GBA  |  ${status}${rate}  |  ${sound}"
+            let title = "Bloody Boy  |  GBA  |  ${status}${rate}  |  ${sound}"
             wstr(m, OFF_TXT, title)
             let _ = U32.SetWindowTextW(hwnd, st + OFF_TXT)
         }

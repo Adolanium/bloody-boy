@@ -1,4 +1,6 @@
-# Blood Boy Advanced
+<img src="assets/icon.png" width="88" alt="">
+
+# Bloody Boy
 
 A standalone, native Windows Game Boy Advance emulator written in Blood (core + Win32 frontend).
 No existing emulator core is wrapped or embedded; the core is implemented from hardware documentation

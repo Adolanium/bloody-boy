@@ -1,4 +1,4 @@
-# Blood Boy Advance — living checklist
+# Bloody Boy — living checklist
 
 Goal: a native, Windows-first Game Boy Advance emulator written in Blood, with a frontend that lets a
 player open a ROM, play immediately, save, and fast-forward hard.
