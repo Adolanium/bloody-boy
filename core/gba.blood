@@ -1,0 +1,225 @@
+namespace bba.core
+
+/// The emulator owns one reserved region. Everything the core touches lives inside it.
+pub const ARENA_BYTES: u64 = 41_943_040
+
+// Fixed byte offsets inside the arena.
+pub const OFF_BOOT: u64 = 0x000000
+pub const OFF_EWRAM: u64 = 0x010000
+pub const OFF_IWRAM: u64 = 0x050000
+pub const OFF_IO: u64 = 0x060000
+pub const OFF_PAL: u64 = 0x061000
+pub const OFF_VRAM: u64 = 0x062000
+pub const OFF_OAM: u64 = 0x07C000
+pub const OFF_SAVE: u64 = 0x080000
+pub const OFF_FB: u64 = 0x0C0000
+pub const OFF_SCRATCH: u64 = 0x100000
+pub const OFF_ROM: u64 = 0x200000
+pub const MAX_ROM: u64 = 0x02000000
+
+// Scratch words.
+pub const SC_NOW: u64 = 0x0000
+pub const SC_NEXT: u64 = 0x0008
+pub const SC_HALTED: u64 = 0x0010
+pub const SC_HALT_MODE: u64 = 0x0014
+pub const SC_IW_MASK: u64 = 0x0018
+pub const SC_DIRTY: u64 = 0x001C
+pub const SC_KEY: u64 = 0x0020
+pub const SC_FRAME: u64 = 0x0024
+pub const SC_AUDIO_LEN: u64 = 0x0030
+pub const SC_PPU_LINE: u64 = 0x0038
+pub const SC_PPU_DOT: u64 = 0x003C
+pub const SC_AUDIO_NEXT: u64 = 0x0040
+pub const SC_AUDIO_FRAC: u64 = 0x0048
+pub const SC_AUDIO_ACTIVE: u64 = 0x0050
+pub const SC_ROM_SIZE: u64 = 0x0054
+pub const SC_SAVE_KIND: u64 = 0x0058
+pub const SC_SAVE_LEN: u64 = 0x005C
+pub const SC_WAITCNT: u64 = 0x0060
+pub const SC_FLASH_MODE: u64 = 0x0064
+pub const SC_FLASH_BANK: u64 = 0x0068
+pub const SC_FLASH_ID: u64 = 0x006C
+pub const SC_EEPROM_STATE: u64 = 0x0070
+pub const SC_EEPROM_BITS: u64 = 0x0078
+pub const SC_EEPROM_CMD: u64 = 0x0080
+pub const SC_EEPROM_ADDR: u64 = 0x0084
+pub const SC_EEPROM_READ: u64 = 0x0088
+pub const SC_EEPROM_WRITE: u64 = 0x008C
+pub const SC_EEPROM_BUF: u64 = 0x0090
+pub const SC_EEPROM_COUNT: u64 = 0x0094
+pub const SC_EEPROM_READ_BITS: u64 = 0x0098
+pub const SC_EEPROM_READ_COUNT: u64 = 0x009C
+pub const SC_OPEN_BUS: u64 = 0x0028
+pub const SC_HBLANK: u64 = 0x002C
+pub const SC_SCALARS: u64 = 0x00A0
+
+// PPU affine reference points and per-line scratch.
+pub const SC_BG2X: u64 = 0x0100
+pub const SC_BG2Y: u64 = 0x0104
+pub const SC_BG3X: u64 = 0x0108
+pub const SC_BG3Y: u64 = 0x010C
+pub const SC_OBJ_LINE: u64 = 0x0400
+pub const SC_OBJ_WIN: u64 = 0x0800
+pub const SC_MOSAIC: u64 = 0x0A00
+
+// Timer internal state: [last_cycle: u64; 4][next_cycle: u64; 4][frac: u32; 4]
+pub const SC_TIMER: u64 = 0x0200
+pub const SC_TIMER_RELOAD: u64 = 0x0300
+pub const SC_DMA: u64 = 0x0380
+pub const SC_PPU_NEXT: u64 = 0x0110
+
+// Audio state words.
+pub const SC_APU: u64 = 0x1000
+pub const APU_WORDS: u64 = 256
+
+pub const AUDIO_CAP: u32 = 65536
+
+pub const SAVE_NONE: u32 = 0
+pub const SAVE_SRAM: u32 = 1
+pub const SAVE_FLASH64: u32 = 2
+pub const SAVE_FLASH128: u32 = 3
+pub const SAVE_EEPROM: u32 = 4
+
+/// A cheap, copyable handle to the emulated Game Boy Advance.
+@derive(Copy)
+pub struct Gba {
+    pub arena: u64
+    pub base: u64
+    pub rom_mask: u32
+    pub save_kind: u32
+    pub save_len: u32
+    pub audio_cap: u32
+
+    pub bios: std.ffi.MutPtr<u8>
+    pub ewram: std.ffi.MutPtr<u8>
+    pub iwram: std.ffi.MutPtr<u8>
+    pub io: std.ffi.MutPtr<u8>
+    pub pal: std.ffi.MutPtr<u8>
+    pub vram: std.ffi.MutPtr<u8>
+    pub oam: std.ffi.MutPtr<u8>
+    pub save: std.ffi.MutPtr<u8>
+    pub rom: std.ffi.MutPtr<u8>
+    pub fb: std.ffi.MutPtr<u32>
+    pub scratch: std.ffi.MutPtr<u8>
+
+    pub r: std.ffi.MutPtr<u32>
+    pub cpsr: std.ffi.MutPtr<u32>
+    pub spsr: std.ffi.MutPtr<u32>
+    pub bsp: std.ffi.MutPtr<u32>
+    pub blr: std.ffi.MutPtr<u32>
+    pub bfiq: std.ffi.MutPtr<u32>
+
+    pub now: std.ffi.MutPtr<u64>
+    pub next: std.ffi.MutPtr<u64>
+    pub halted: std.ffi.MutPtr<u32>
+    pub halt_mode: std.ffi.MutPtr<u32>
+    pub iw_mask: std.ffi.MutPtr<u32>
+    pub dirty: std.ffi.MutPtr<u32>
+    pub keyinput: std.ffi.MutPtr<u32>
+    pub audio_len: std.ffi.MutPtr<u32>
+    pub audio_buf: std.ffi.MutPtr<i16>
+    pub line: std.ffi.MutPtr<u32>
+    pub ppu_ref: std.ffi.MutPtr<i32>
+    pub obj_line: std.ffi.MutPtr<u32>
+    pub obj_win: std.ffi.MutPtr<u8>
+    pub timers: std.ffi.MutPtr<u64>
+    pub apu: std.ffi.MutPtr<u32>
+    pub open_bus: std.ffi.MutPtr<u32>
+    pub hblank: std.ffi.MutPtr<u32>
+    pub frame: std.ffi.MutPtr<u32>
+    pub scalars: std.ffi.MutPtr<u32>
+    pub ppu_next: std.ffi.MutPtr<u64>
+    pub audio_next: std.ffi.MutPtr<u64>
+    pub ppu_phase: std.ffi.MutPtr<u32>
+    pub audio_on: std.ffi.MutPtr<u32>
+    pub bg_buf: std.ffi.MutPtr<u32>
+}
+
+pub extern service Mem {
+    fn reserve(at: u64, bytes: u64, kind: u32, protect: u32) -> u64 = "VirtualAlloc"
+    fn release(at: u64, bytes: u64, kind: u32) -> i32 = "VirtualFree"
+}
+
+@overflow(wrap)
+pub fn create(rom: [u8]) -> Gba needs { Mem, std.Unsafe } {
+    let at = Mem.reserve(0, ARENA_BYTES, 0x3000, 0x04)
+    let boot = at + OFF_BOOT
+    let scratch = at + OFF_SCRATCH
+    let bytes: u64 = rom.len()
+    let size: u64 = if bytes <= MAX_ROM { bytes } else { MAX_ROM }
+    let mask: u32 = 0
+    if size > 0 {
+        let p: u64 = 1
+        while p < size && p < MAX_ROM { p = p << 1 }
+        mask = (p - 1).to_u32()
+    }
+    let g = Gba {
+        arena: at
+        base: at
+        rom_mask: mask
+        save_kind: SAVE_NONE
+        save_len: 0
+        audio_cap: AUDIO_CAP
+        bios: std.ffi.MutPtr.from_raw<u8>(at + OFF_BOOT)
+        ewram: std.ffi.MutPtr.from_raw<u8>(at + OFF_EWRAM)
+        iwram: std.ffi.MutPtr.from_raw<u8>(at + OFF_IWRAM)
+        io: std.ffi.MutPtr.from_raw<u8>(at + OFF_IO)
+        pal: std.ffi.MutPtr.from_raw<u8>(at + OFF_PAL)
+        vram: std.ffi.MutPtr.from_raw<u8>(at + OFF_VRAM)
+        oam: std.ffi.MutPtr.from_raw<u8>(at + OFF_OAM)
+        save: std.ffi.MutPtr.from_raw<u8>(at + OFF_SAVE)
+        rom: std.ffi.MutPtr.from_raw<u8>(at + OFF_ROM)
+        fb: std.ffi.MutPtr.from_raw<u32>(at + OFF_FB)
+        scratch: std.ffi.MutPtr.from_raw<u8>(scratch)
+        r: std.ffi.MutPtr.from_raw<u32>(scratch + 0x2000)
+        cpsr: std.ffi.MutPtr.from_raw<u32>(scratch + 0x2040)
+        spsr: std.ffi.MutPtr.from_raw<u32>(scratch + 0x2048)
+        bsp: std.ffi.MutPtr.from_raw<u32>(scratch + 0x2080)
+        blr: std.ffi.MutPtr.from_raw<u32>(scratch + 0x20A0)
+        bfiq: std.ffi.MutPtr.from_raw<u32>(scratch + 0x20C0)
+        now: std.ffi.MutPtr.from_raw<u64>(scratch + SC_NOW)
+        next: std.ffi.MutPtr.from_raw<u64>(scratch + SC_NEXT)
+        halted: std.ffi.MutPtr.from_raw<u32>(scratch + SC_HALTED)
+        halt_mode: std.ffi.MutPtr.from_raw<u32>(scratch + SC_HALT_MODE)
+        iw_mask: std.ffi.MutPtr.from_raw<u32>(scratch + SC_IW_MASK)
+        dirty: std.ffi.MutPtr.from_raw<u32>(scratch + SC_DIRTY)
+        keyinput: std.ffi.MutPtr.from_raw<u32>(scratch + SC_KEY)
+        audio_len: std.ffi.MutPtr.from_raw<u32>(scratch + SC_AUDIO_LEN)
+        audio_buf: std.ffi.MutPtr.from_raw<i16>(scratch + 0x10000)
+        line: std.ffi.MutPtr.from_raw<u32>(scratch + SC_PPU_LINE)
+        ppu_ref: std.ffi.MutPtr.from_raw<i32>(scratch + SC_BG2X)
+        obj_line: std.ffi.MutPtr.from_raw<u32>(scratch + SC_OBJ_LINE)
+        obj_win: std.ffi.MutPtr.from_raw<u8>(scratch + SC_OBJ_WIN)
+        timers: std.ffi.MutPtr.from_raw<u64>(scratch + SC_TIMER)
+        apu: std.ffi.MutPtr.from_raw<u32>(scratch + SC_APU)
+        open_bus: std.ffi.MutPtr.from_raw<u32>(scratch + SC_OPEN_BUS)
+        hblank: std.ffi.MutPtr.from_raw<u32>(scratch + SC_HBLANK)
+        frame: std.ffi.MutPtr.from_raw<u32>(scratch + SC_FRAME)
+        scalars: std.ffi.MutPtr.from_raw<u32>(scratch + SC_SCALARS)
+        ppu_next: std.ffi.MutPtr.from_raw<u64>(scratch + SC_PPU_NEXT)
+        audio_next: std.ffi.MutPtr.from_raw<u64>(scratch + SC_AUDIO_NEXT)
+        ppu_phase: std.ffi.MutPtr.from_raw<u32>(scratch + SC_PPU_DOT)
+        audio_on: std.ffi.MutPtr.from_raw<u32>(scratch + SC_AUDIO_ACTIVE)
+        bg_buf: std.ffi.MutPtr.from_raw<u32>(scratch + 0x60000)
+    }
+    if at == 0 { return g }
+    let src = rom
+    let dst = g.rom
+    let i: u64 = 0
+    while i < size {
+        dst.write_at(i, src[i])
+        i += 1
+    }
+    let _boot = boot
+    g
+}
+
+@overflow(wrap)
+pub fn destroy(g: Gba) needs { Mem } {
+    if g.arena != 0 { let _ = Mem.release(g.arena, 0, 0x8000) }
+}
+
+@overflow(wrap)
+pub fn rom_size(g: Gba) -> u32 {
+    (g.rom_mask + 1)
+}

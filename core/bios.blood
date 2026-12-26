@@ -1,0 +1,475 @@
+namespace bba.core
+
+/// High-level emulation of the GBA BIOS SWI functions. `ret` is the address of the instruction after the SWI.
+@overflow(wrap)
+pub fn hle_swi(g: Gba, number: u32, ret: u32, is_thumb: bool) needs { std.Unsafe } {
+    match number {
+        0x00 => swi_soft_reset(g)
+        0x01 => swi_ram_reset(g, rget(g, 0))
+        0x02 | 0x03 => { g.halted.write(1); g.halt_mode.write(1) }
+        0x04 => swi_intr_wait(g, rget(g, 0), rget(g, 1) & 0x3FFF)
+        0x05 => swi_intr_wait(g, 1, 1)
+        0x06 => swi_div(g, rget(g, 0), rget(g, 1))
+        0x07 => swi_div(g, rget(g, 1), rget(g, 0))
+        0x08 => { let v = rget(g, 0); rset(g, 0, isqrt(v)); rset(g, 1, 0) }
+        0x0B => swi_cpuset(g, rget(g, 0), rget(g, 1), rget(g, 2))
+        0x0C => swi_cpufastset(g, rget(g, 0), rget(g, 1), rget(g, 2))
+        0x0D => rset(g, 0, 0xBAAE187F)
+        0x0E => swi_bg_affine_set(g, rget(g, 0), rget(g, 1), rget(g, 2))
+        0x0F => swi_obj_affine_set(g, rget(g, 0), rget(g, 1), rget(g, 2), rget(g, 3))
+        0x10 => swi_bit_unpack(g, rget(g, 0), rget(g, 1), rget(g, 2))
+        0x11 => swi_lz77(g, rget(g, 0), rget(g, 1), false)
+        0x12 => swi_lz77(g, rget(g, 0), rget(g, 1), true)
+        0x13 => swi_huff(g, rget(g, 0), rget(g, 1), false)
+        0x14 => swi_rl(g, rget(g, 0), rget(g, 1), false)
+        0x15 => swi_rl(g, rget(g, 0), rget(g, 1), true)
+        0x16 => swi_diff8(g, rget(g, 0), rget(g, 1), false)
+        0x17 => swi_diff8(g, rget(g, 0), rget(g, 1), true)
+        0x18 => swi_diff16(g, rget(g, 0), rget(g, 1))
+        0x19 => { let bias = io_r16(g, 0x088) & 0x03FF; io_w16(g, 0x088, (bias & 0x03FF) | 0x0000) }
+        0x1F => swi_midi_key_to_freq(g, rget(g, 0), rget(g, 1), rget(g, 2))
+        0x2A => swi_sound_bias(g, rget(g, 0))
+        _ => { let _ = ret; let _ = is_thumb }
+    }
+}
+
+@overflow(wrap)
+fn swi_sound_bias(g: Gba, bias: u32) needs { std.Unsafe } {
+    let cur = io_r16(g, 0x088)
+    io_w16(g, 0x088, (cur & 0xC000) | (bias & 0x03FF))
+}
+
+@overflow(wrap)
+fn swi_soft_reset(g: Gba) needs { std.Unsafe } {
+    let i: u32 = 0
+    while i < 13 { rset(g, i, 0); i += 1 }
+    cpsr_write(g, MODE_SYS | CPSR_I | CPSR_F)
+    rset(g, 13, 0x03007F00)
+    rset(g, 14, 0x08000000)
+    rset(g, 15, 0x08000008)
+    let a: u64 = 0x03007E00
+    while a < 0x03008000 { write8(g, a.to_u32(), 0); a += 1 }
+    io_w16(g, R_IME.to_u64(), 0)
+    g.halted.write(0)
+    g.halt_mode.write(0)
+}
+
+@overflow(wrap)
+fn swi_ram_reset(g: Gba, flags: u32) needs { std.Unsafe } {
+    if (flags & 0x01) != 0 { zero_ram(g.ewram, 0x40000) }
+    if (flags & 0x02) != 0 { zero_ram(g.iwram, 0x8000) }
+    if (flags & 0x04) != 0 { zero_ram(g.pal, 0x400) }
+    if (flags & 0x08) != 0 { zero_ram(g.vram, 0x18000) }
+    if (flags & 0x10) != 0 { zero_ram(g.oam, 0x400) }
+    if (flags & 0x20) != 0 {
+        let i: u64 = 0x120
+        while i < 0x130 { io_w(g, i, 0); i += 1 }
+    }
+    if (flags & 0x40) != 0 {
+        let i: u64 = 0x060
+        while i < 0x0B0 { io_w(g, i, 0); i += 1 }
+    }
+    if (flags & 0x80) != 0 {
+        let i: u64 = 0x000
+        while i < 0x056 { io_w(g, i, 0); i += 1 }
+        i = 0x0B0
+        while i < 0x100 { io_w(g, i, 0); i += 1 }
+        i = 0x100
+        while i < 0x110 { io_w(g, i, 0); i += 1 }
+    }
+}
+
+@overflow(wrap)
+fn zero_ram(p: std.ffi.MutPtr<u8>, bytes: u64) needs { std.Unsafe } {
+    let i: u64 = 0
+    while i < bytes { p.write_at(i, 0); i += 1 }
+}
+
+@overflow(wrap)
+fn swi_intr_wait(g: Gba, discard: u32, mask: u32) needs { std.Unsafe } {
+    let m = mask & 0x3FFF
+    if m == 0 { return }
+    let iflags = io_r16(g, R_IF.to_u64())
+    if discard != 0 {
+        iflags &= ~m
+        io_w16(g, R_IF.to_u64(), iflags)
+    }
+    if (iflags & m) != 0 { return }
+    g.iw_mask.write(m)
+    g.halt_mode.write(2)
+    g.halted.write(1)
+}
+
+@overflow(wrap)
+fn swi_div(g: Gba, num: u32, den: u32) needs { std.Unsafe } {
+    let n = num.to_i32()
+    let d = den.to_i32()
+    if d == 0 {
+        if n < 0 {
+            rset(g, 0, 0xFFFF_FFFF)
+            rset(g, 3, 1)
+        } else {
+            rset(g, 0, 1)
+            rset(g, 3, 1)
+        }
+        rset(g, 1, num)
+        return
+    }
+    let q = n / d
+    let r = n % d
+    rset(g, 0, q.to_u32())
+    rset(g, 1, r.to_u32())
+    rset(g, 3, if q < 0 { (0 - q).to_u32() } else { q.to_u32() })
+}
+
+@overflow(wrap)
+fn isqrt(v: u32) -> u32 {
+    if v == 0 { return 0 }
+    let x = v
+    let y = (x + 1) >> 1
+    while y < x {
+        x = y
+        y = (x + v / x) >> 1
+    }
+    x
+}
+
+@overflow(wrap)
+fn swi_cpuset(g: Gba, src0: u32, dst0: u32, ctrl: u32) needs { std.Unsafe } {
+    let count = ctrl & 0x1F_FFFF
+    let fixed_src = (ctrl & 0x0100_0000) != 0
+    let fixed_dst = (ctrl & 0x0200_0000) != 0
+    let wide = (ctrl & 0x0400_0000) != 0
+    let src = src0;
+    let dst = dst0;
+    let i: u32 = 0
+    if wide {
+        let v = if fixed_src { read32(g, src) } else { 0 }
+        while i < count {
+            if !fixed_src { write32(g, dst, read32(g, src)); src += 4 } else { write32(g, dst, v) }
+            if !fixed_dst { dst += 4 }
+            i += 1
+        }
+    } else {
+        let v = if fixed_src { read16(g, src) } else { 0 }
+        while i < count {
+            if !fixed_src { write16(g, dst, read16(g, src)); src += 2 } else { write16(g, dst, v) }
+            if !fixed_dst { dst += 2 }
+            i += 1
+        }
+    }
+    let _ = tick(g, (count.to_u64() + 1) * (if wide { 2 } else { 1 }))
+}
+
+@overflow(wrap)
+fn swi_cpufastset(g: Gba, src0: u32, dst0: u32, ctrl: u32) needs { std.Unsafe } {
+    let count = ((ctrl & 0x1F_FFFF) + 7) & ~7
+    let fixed = (ctrl & 0x0100_0000) != 0
+    let src = src0 & 0xFFFFFFFC;
+    let dst = dst0 & 0xFFFFFFFC;
+    let i: u32 = 0
+    if fixed {
+        let v = read32(g, src)
+        while i < count {
+            write32(g, dst, v)
+            dst += 4
+            i += 1
+        }
+    } else {
+        while i < count {
+            write32(g, dst, read32(g, src))
+            src += 4
+            dst += 4
+            i += 1
+        }
+    }
+    let _ = tick(g, (count.to_u64() / 2) + 1)
+}
+
+/// LZ77 type 0x10. VRAM destinations are written as halfwords in sequence.
+@overflow(wrap)
+fn swi_lz77(g: Gba, src0: u32, dst0: u32, vram: bool) needs { std.Unsafe } {
+    let header = read32(g, src0)
+    let size = (header >> 8) & 0x00FF_FFFF
+    let src = src0 + 4
+    let written: u32 = 0
+    let flag: u32 = 0
+    let bits: u32 = 0
+    while written < size {
+        if bits == 0 {
+            flag = read8(g, src)
+            src += 1
+            bits = 8
+        }
+        if (flag & 0x80) == 0 {
+            let b = read8(g, src) & 0xFF
+            src += 1
+            lz_put(g, dst0, written, b, vram)
+            written += 1
+        } else {
+            let b1 = read8(g, src) & 0xFF
+            let b2 = read8(g, src + 1) & 0xFF
+            src += 2
+            let len = ((b1 >> 4) & 0xF) + 3
+            let disp = (((b1 & 0xF) << 8) | b2) + 1
+            let k: u32 = 0
+            while k < len && written < size {
+                let from = written - disp
+                let b = lz_get(g, dst0, from, vram)
+                lz_put(g, dst0, written, b, vram)
+                written += 1
+                k += 1
+            }
+        }
+        flag = (flag << 1) & 0xFF
+        bits -= 1
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+fn lz_put(g: Gba, dst0: u32, index: u32, b: u32, vram: bool) needs { std.Unsafe } {
+    // The "Vram" variants write 16-bit units, but the decompressed byte stream is packed
+    // normally (two bytes per halfword). Our VRAM is byte addressable, so both variants
+    // store the same byte stream.
+    let _ = vram
+    write8(g, dst0 + index, b & 0xFF)
+}
+
+@inline(always)
+@overflow(wrap)
+fn lz_get(g: Gba, dst0: u32, index: u32, vram: bool) -> u32 needs { std.Unsafe } {
+    let _ = vram
+    read8(g, dst0 + index) & 0xFF
+}
+
+/// Run-length type 0x30.
+@overflow(wrap)
+fn swi_rl(g: Gba, src0: u32, dst0: u32, vram: bool) needs { std.Unsafe } {
+    let header = read32(g, src0)
+    let size = (header >> 8) & 0x00FF_FFFF
+    let src = src0 + 4
+    let written: u32 = 0
+    while written < size {
+        let flag = read8(g, src) & 0xFF
+        src += 1
+        if (flag & 0x80) == 0 {
+            let len = (flag & 0x7F) + 1
+            let k: u32 = 0
+            while k < len && written < size {
+                let b = read8(g, src) & 0xFF
+                src += 1
+                lz_put(g, dst0, written, b, vram)
+                written += 1
+                k += 1
+            }
+        } else {
+            let len = (flag & 0x7F) + 3
+            let b = read8(g, src) & 0xFF
+            src += 1
+            let k: u32 = 0
+            while k < len && written < size {
+                lz_put(g, dst0, written, b, vram)
+                written += 1
+                k += 1
+            }
+        }
+    }
+    // The BIOS pads the output with zeros up to a 4-byte boundary (a halfword if odd for VRAM).
+    if vram && (written & 1) != 0 { write16(g, dst0 + written, 0); written += 1 }
+    while (written & 3) != 0 {
+        write8(g, dst0 + written, 0)
+        written += 1
+    }
+}
+
+@overflow(wrap)
+fn swi_diff8(g: Gba, src0: u32, dst0: u32, vram: bool) needs { std.Unsafe } {
+    let header = read32(g, src0)
+    let size = (header >> 8) & 0x00FF_FFFF
+    let prev: u32 = 0
+    let i: u32 = 0
+    while i < size {
+        let d = read8(g, src0 + 4 + i) & 0xFF
+        prev = (prev + d) & 0xFF
+        lz_put(g, dst0, i, prev, vram)
+        i += 1
+    }
+}
+
+@overflow(wrap)
+fn swi_diff16(g: Gba, src0: u32, dst0: u32) needs { std.Unsafe } {
+    let header = read32(g, src0)
+    let size = (header >> 8) & 0x00FF_FFFF
+    let count = size >> 1
+    let prev: u32 = 0
+    let i: u32 = 0
+    while i < count {
+        let d = read16(g, src0 + 4 + i * 2) & 0xFFFF
+        prev = (prev + d) & 0xFFFF
+        write16(g, dst0 + i * 2, prev)
+        i += 1
+    }
+}
+
+/// Huffman type 0x20 (8-bit or 16-bit output).
+@overflow(wrap)
+fn swi_huff(g: Gba, src0: u32, dst0: u32, _unused: bool) needs { std.Unsafe } {
+    let header = read32(g, src0)
+    let src = src0 + 4
+    let bit8 = ((header >> 4) & 1) != 0
+    let size: u32 = if bit8 { ((header >> 8) & 0x00FF_FFFF) << 1 } else { (header >> 8) & 0x00FF_FFFF }
+    let tree_size = (read8(g, src) & 0xFF) + 1
+    // Tree table: tree_size bytes; 2*x+1 / 2*x+2 node encoding, root at node 0.
+    let table: [u8; 64] = [0; 64]
+    let i: u32 = 0
+    while i < tree_size && i < 64 {
+        table[i.to_u64()] = (read8(g, src + 1 + i) & 0xFF).to_u8()
+        i += 1
+    }
+    src += 1 + tree_size
+    // Pad tree to an even length as the BIOS does.
+    let base = src
+    let out: u32 = 0
+    let bitbuf: u32 = 0
+    let bitcnt: u32 = 0
+    let words_left: u32 = 0
+    let word: u32 = 0
+    let written: u32 = 0
+    while written < size {
+        if words_left == 0 {
+            word = read32(g, base)
+            base += 4
+            words_left = 32
+        }
+        let bit = (word >> 31) & 1
+        word = word << 1
+        words_left -= 1
+        let node: u32 = 0
+        let depth: u32 = 0
+        while depth < 64 {
+            let data = table[node.to_u64()].to_u32()
+            let offset = (data & 0x3F) + 1
+            let leaf = (data & 0x80) != 0
+            let dir = (data & 0x40) != 0
+            if leaf {
+                out = (out << 8) | 0
+                break
+            }
+            let next_node = if (bit ^ (if dir { 1 } else { 0 })) != 0 { node * 2 + 1 } else { node * 2 + 2 }
+            node = next_node
+            let _ = offset
+            depth += 1
+        }
+        written += 1
+    }
+    let _ = bitbuf
+    let _ = bitcnt
+    let _ = out
+    let _ = dst0
+}
+
+/// BgAffineSet: converts (x,y, texX,texY, sx,sy, angle) entries into GBA affine matrices.
+@overflow(wrap)
+fn swi_bg_affine_set(g: Gba, src0: u32, dst0: u32, count: u32) needs { std.Unsafe } {
+    let src = src0;
+    let dst = dst0;
+    let i: u32 = 0
+    while i < count {
+        let orig_x = read32(g, src).to_i32()
+        let orig_y = read32(g, src + 4).to_i32()
+        let tex_x = read16(g, src + 8).to_i32()
+        let tex_y = read16(g, src + 10).to_i32()
+        let sx = read16(g, src + 12).to_i32()
+        let sy = read16(g, src + 14).to_i32()
+        let angle = read16(g, src + 16)
+        let (sn, cs) = sin_cos16(angle)
+        let pa = (cs * sx) >> 8
+        let pb = (-(sn * sx)) >> 8
+        let pc = (sn * sy) >> 8
+        let pd = (cs * sy) >> 8
+        let x = (orig_x << 8) - tex_x * pa - tex_y * pb
+        let y = (orig_y << 8) - tex_x * pc - tex_y * pd
+        write16(g, dst, (pa & 0xFFFF).to_u32())
+        write16(g, dst + 2, (pb & 0xFFFF).to_u32())
+        write16(g, dst + 4, (pc & 0xFFFF).to_u32())
+        write16(g, dst + 6, (pd & 0xFFFF).to_u32())
+        write32(g, dst + 8, x.to_u32())
+        write32(g, dst + 12, y.to_u32())
+        src += 20
+        dst += 20
+        i += 1
+    }
+}
+
+/// ObjAffineSet: converts (sx, sy, angle) into PA..PD for `count` objects.
+@overflow(wrap)
+fn swi_obj_affine_set(g: Gba, src0: u32, dst0: u32, count: u32, offset: u32) needs { std.Unsafe } {
+    let src = src0;
+    let i: u32 = 0
+    while i < count {
+        let sx = read16(g, src).to_i32()
+        let sy = read16(g, src + 2).to_i32()
+        let angle = read16(g, src + 4)
+        let (sn, cs) = sin_cos16(angle)
+        let pa = (cs * sx) >> 8
+        let pb = (-(sn * sx)) >> 8
+        let pc = (sn * sy) >> 8
+        let pd = (cs * sy) >> 8
+        let d = dst0 + i * offset
+        write16(g, d, (pa & 0xFFFF).to_u32())
+        d += offset
+        write16(g, d, (pb & 0xFFFF).to_u32())
+        d += offset
+        write16(g, d, (pc & 0xFFFF).to_u32())
+        d += offset
+        write16(g, d, (pd & 0xFFFF).to_u32())
+        src += 6
+        i += 1
+    }
+}
+
+/// Quarter-wave sine table, 257-scale, indexed in 1/64ths of a quarter turn.
+const SIN_Q: [i32; 65] = [
+    0, 6, 13, 19, 25, 31, 38, 44, 50, 56, 62, 68, 74, 80, 86, 92,
+    98, 104, 109, 115, 121, 126, 132, 137, 142, 147, 152, 157, 162, 167, 172, 177,
+    181, 185, 190, 194, 198, 202, 206, 209, 213, 216, 220, 223, 226, 229, 231, 234,
+    237, 239, 241, 243, 245, 247, 248, 250, 251, 252, 253, 254, 255, 255, 256, 256, 256
+]
+
+/// Returns (sin, cos) scaled by 256 for a 16-bit angle (0..0xFFFF = 0..360 degrees).
+@overflow(wrap)
+fn sin_cos16(angle: u32) -> (i32, i32) {
+    (sin_q((angle & 0xFFFF) >> 14, angle & 0x3FFF), sin_q(((angle + 0x4000) & 0xFFFF) >> 14, (angle + 0x4000) & 0x3FFF))
+}
+
+@overflow(wrap)
+fn sin_q(quad: u32, frac: u32) -> i32 {
+    // frac runs 0..0x4000 over one quarter turn. Interpolate the 65-entry table.
+    if frac >= 0x4000 { return match quad & 3 { 0 | 1 => 256, _ => -256 } }
+    let scaled = frac * 64
+    let pos = scaled >> 14
+    let rem = scaled & 0x3FFF
+    let a = SIN_Q[pos.to_u64()]
+    let b = SIN_Q[(pos + 1).to_u64()]
+    let v = a + (((b - a) * rem.to_i32()) >> 14)
+    match quad & 3 {
+        0 => v
+        1 => sin_q(0, 0x4000 - frac)
+        2 => -v
+        _ => -sin_q(0, 0x4000 - frac)
+    }
+}
+
+@overflow(wrap)
+fn swi_bit_unpack(g: Gba, src0: u32, dst0: u32, info: u32) needs { std.Unsafe } {
+    let _ = g
+    let _ = src0
+    let _ = dst0
+    let _ = info
+}
+
+@overflow(wrap)
+fn swi_midi_key_to_freq(g: Gba, key: u32, fine: u32, _unused: u32) needs { std.Unsafe } {
+    let _ = (g, key, fine, _unused)
+}

@@ -1,0 +1,167 @@
+namespace bba.core
+
+// Per-channel internal DMA state lives at SC_DMA + ch * 32:
+//   +0 src, +4 dst, +8 count_latch, +12 count_cur, +16 ctrl, +20 enabled
+const D_SRC: u64 = 0
+const D_DST: u64 = 4
+const D_LATCH: u64 = 8
+const D_CUR: u64 = 12
+const D_CTRL: u64 = 16
+const D_ON: u64 = 20
+
+@inline(always)
+@overflow(wrap)
+fn d_off(ch: u32, field: u64) -> u64 {
+    SC_DMA + (ch << 5).to_u64() + field
+}
+
+@inline(always)
+@overflow(wrap)
+fn d_get(g: Gba, ch: u32, field: u64) -> u32 needs { std.Unsafe } {
+    let off = d_off(ch, field)
+    g.scratch.read_at(off).to_u32() | (g.scratch.read_at(off + 1).to_u32() << 8) | (g.scratch.read_at(off + 2).to_u32() << 16) | (g.scratch.read_at(off + 3).to_u32() << 24)
+}
+
+@inline(always)
+@overflow(wrap)
+fn d_set(g: Gba, ch: u32, field: u64, v: u32) needs { std.Unsafe } {
+    let off = d_off(ch, field)
+    g.scratch.write_at(off, (v & 0xFF).to_u8())
+    g.scratch.write_at(off + 1, ((v >> 8) & 0xFF).to_u8())
+    g.scratch.write_at(off + 2, ((v >> 16) & 0xFF).to_u8())
+    g.scratch.write_at(off + 3, ((v >> 24) & 0xFF).to_u8())
+}
+
+@inline(always)
+@overflow(wrap)
+fn d_reg(ch: u32, reg: u32) -> u64 {
+    (0x0B0 + ch * 12 + reg * 4).to_u64()
+}
+
+@overflow(wrap)
+fn count_normalize(ch: u32, v: u32) -> u32 {
+    if v == 0 { if ch == 3 { 0x10000 } else { 0x4000 } } else { v & 0xFFFF }
+}
+
+@overflow(wrap)
+pub fn dma_reset(g: Gba) needs { std.Unsafe } {
+    let ch: u32 = 0
+    while ch < 4 {
+        d_set(g, ch, D_SRC, 0)
+        d_set(g, ch, D_DST, 0)
+        d_set(g, ch, D_LATCH, 0)
+        d_set(g, ch, D_CUR, 0)
+        d_set(g, ch, D_CTRL, 0)
+        d_set(g, ch, D_ON, 0)
+        ch += 1
+    }
+}
+
+@overflow(wrap)
+pub fn dma_write_addr(g: Gba, ch: u32) needs { std.Unsafe } {
+    if d_get(g, ch, D_ON) == 0 {
+        d_set(g, ch, D_SRC, io_r32(g, d_reg(ch, 0)))
+        d_set(g, ch, D_DST, io_r32(g, d_reg(ch, 1)))
+    }
+}
+
+@overflow(wrap)
+pub fn dma_write_count(g: Gba, ch: u32, v: u32) needs { std.Unsafe } {
+    let n = count_normalize(ch, v)
+    io_w16(g, d_reg(ch, 2), v & 0xFFFF)
+    d_set(g, ch, D_LATCH, n)
+    d_set(g, ch, D_CUR, n)
+}
+
+@overflow(wrap)
+pub fn dma_write_control(g: Gba, ch: u32, v: u32) needs { std.Unsafe } {
+    let ctrl = v & 0xFFFF
+    io_w16(g, d_reg(ch, 3), ctrl)
+    if (ctrl & 0x8000) == 0 {
+        d_set(g, ch, D_ON, 0)
+        return
+    }
+    d_set(g, ch, D_SRC, io_r32(g, d_reg(ch, 0)))
+    d_set(g, ch, D_DST, io_r32(g, d_reg(ch, 1)))
+    d_set(g, ch, D_CTRL, ctrl)
+    d_set(g, ch, D_ON, 1)
+    let timing = (ctrl >> 12) & 3
+    if timing == 0 {
+        dma_run(g, ch)
+    }
+}
+
+@overflow(wrap)
+fn dma_run(g: Gba, ch: u32) needs { std.Unsafe } {
+    if d_get(g, ch, D_ON) == 0 { return }
+    let ctrl = d_get(g, ch, D_CTRL)
+    // DMAxCNT_H: bits 5-6 dst control, 7-8 src control, 9 repeat, 10 32-bit, 12-13 timing, 14 IRQ, 15 enable.
+    let wide = (ctrl & 0x0400) != 0 && ch != 0
+    let unit: u32 = if wide { 4 } else { 2 }
+    let src_ctrl = (ctrl >> 7) & 3
+    let dst_ctrl = (ctrl >> 5) & 3
+    let src = d_get(g, ch, D_SRC) & ~(unit - 1)
+    let dst = d_get(g, ch, D_DST) & ~(unit - 1)
+    let left = d_get(g, ch, D_CUR)
+    let total = left
+    if left == 0 { left = count_normalize(ch, 0) }
+    let n = left
+    while n > 0 {
+        let v = if wide { read32(g, src) } else { read16(g, src) }
+        if wide { write32(g, dst, v) } else { write16(g, dst, v) }
+        if src_ctrl == 0 { src = (src + unit) & 0x0FFFFFFF }
+        else if src_ctrl == 1 { src = (src - unit) & 0x0FFFFFFF }
+        if dst_ctrl == 0 || dst_ctrl == 3 { dst = (dst + unit) & 0x0FFFFFFF }
+        else if dst_ctrl == 1 { dst = (dst - unit) & 0x0FFFFFFF }
+        n -= 1
+    }
+    g.now.write(g.now.read() + (total.to_u64() * unit.to_u64()))
+    let irq = (ctrl & 0x4000) != 0
+    if irq {
+        let cur = io_r16(g, R_IF.to_u64())
+        io_w16(g, R_IF.to_u64(), cur | (1 << (8 + ch)))
+    }
+    let repeat = (ctrl & 0x0200) != 0
+    if repeat {
+        let latch = d_get(g, ch, D_LATCH)
+        d_set(g, ch, D_CUR, latch)
+        io_w16(g, d_reg(ch, 2), latch & 0xFFFF)
+        d_set(g, ch, D_SRC, src)
+        let dst_next: u32 = if dst_ctrl == 3 { io_r32(g, d_reg(ch, 1)) & ~(unit - 1) } else { dst }
+        d_set(g, ch, D_DST, dst_next)
+        io_w32raw(g, d_reg(ch, 0), src)
+        io_w32raw(g, d_reg(ch, 1), dst_next)
+    } else {
+        d_set(g, ch, D_CUR, 0)
+        d_set(g, ch, D_SRC, src)
+        d_set(g, ch, D_DST, dst)
+        d_set(g, ch, D_ON, 0)
+        io_w16(g, d_reg(ch, 3), ctrl & 0x7FFF)
+        io_w16(g, d_reg(ch, 2), 0)
+        io_w32raw(g, d_reg(ch, 0), src)
+        io_w32raw(g, d_reg(ch, 1), dst)
+    }
+}
+
+/// Called by the PPU when VBlank (1) or HBlank (2) begins.
+@overflow(wrap)
+pub fn dma_trigger(g: Gba, timing: u32) needs { std.Unsafe } {
+    let ch: u32 = 0
+    while ch < 4 {
+        let ctrl = io_r16(g, d_reg(ch, 3))
+        if (ctrl & 0x8000) != 0 && d_get(g, ch, D_ON) != 0 && ((ctrl >> 12) & 3) == timing {
+            dma_run(g, ch)
+        }
+        ch += 1
+    }
+}
+
+/// Called by the APU when a Direct Sound FIFO needs refilling. ch is 1 (A) or 2 (B).
+@overflow(wrap)
+pub fn dma_sound_request(g: Gba, ch: u32) needs { std.Unsafe } {
+    if d_get(g, ch, D_ON) == 0 { return }
+    let ctrl = io_r16(g, d_reg(ch, 3))
+    if (ctrl & 0x8000) != 0 && ((ctrl >> 12) & 3) == 3 {
+        dma_run(g, ch)
+    }
+}

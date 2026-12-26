@@ -1,0 +1,552 @@
+namespace bba.core
+
+// Word indices in the APU state block.
+const W_MASTER: u32 = 0
+const W_SEQCOUNT: u32 = 1
+const W_SEQSTEP: u32 = 2
+const W_SCALE_L: u32 = 3
+const W_SCALE_R: u32 = 4
+const W_FA_COUNT: u32 = 5
+const W_FA_RD: u32 = 6
+const W_FA_WR: u32 = 7
+const W_FA_LAST: u32 = 8
+const W_FB_COUNT: u32 = 9
+const W_FB_RD: u32 = 10
+const W_FB_WR: u32 = 11
+const W_FB_LAST: u32 = 12
+const CH_BASE: u32 = 32
+const CH_STRIDE: u32 = 24
+
+const C_ACTIVE: u32 = 0
+const C_TIMER: u32 = 1
+const C_POS: u32 = 2
+const C_LEN: u32 = 3
+const C_LEN_EN: u32 = 4
+const C_VOL: u32 = 5
+const C_ENV_PERIOD: u32 = 6
+const C_ENV_DIR: u32 = 7
+const C_ENV_TIMER: u32 = 8
+const C_LEN_RELOAD: u32 = 9
+const C_SWEEP_SHIFT: u32 = 10
+const C_SWEEP_DIR: u32 = 11
+const C_SWEEP_PERIOD: u32 = 12
+const C_SWEEP_TIMER: u32 = 13
+const C_SWEEP_SHADOW: u32 = 14
+const C_SWEEP_ON: u32 = 15
+const C_PERIOD: u32 = 16
+
+// Byte regions inside the APU scratch block.
+const B_FIFO_A: u64 = 0x400
+const B_FIFO_B: u64 = 0x420
+const B_WAVE: u64 = 0x440
+
+@inline(always)
+@overflow(wrap)
+fn aw(g: Gba, i: u32) -> u32 needs { std.Unsafe } { g.apu.read_at(i.to_u64()) }
+
+@inline(always)
+@overflow(wrap)
+fn aws(g: Gba, i: u32, v: u32) needs { std.Unsafe } { g.apu.write_at(i.to_u64(), v) }
+
+@inline(always)
+@overflow(wrap)
+fn ab(g: Gba) -> std.ffi.MutPtr<u8> needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u8>(g.apu.raw()) }
+
+@inline(always)
+@overflow(wrap)
+fn cw(g: Gba, ch: u32, f: u32) -> u32 needs { std.Unsafe } { aw(g, CH_BASE + ch * CH_STRIDE + f) }
+
+@inline(always)
+@overflow(wrap)
+fn cws(g: Gba, ch: u32, f: u32, v: u32) needs { std.Unsafe } { aws(g, CH_BASE + ch * CH_STRIDE + f, v) }
+
+@overflow(wrap)
+pub fn apu_reset(g: Gba) needs { std.Unsafe } {
+    let i: u32 = 0
+    while i < 288 { aws(g, i, 0); i += 1 }
+    let p = ab(g)
+    let b: u64 = 0x3F0
+    while b < 0x480 { p.write_at(b, 0); b += 1 }
+}
+
+@overflow(wrap)
+pub fn apu_status(g: Gba) -> u32 needs { std.Unsafe } {
+    let s: u32 = 0
+    let ch: u32 = 0
+    while ch < 4 {
+        if cw(g, ch, C_ACTIVE) != 0 { s |= 1 << ch }
+        ch += 1
+    }
+    s
+}
+
+@overflow(wrap)
+fn update_psg_scales(g: Gba) needs { std.Unsafe } {
+    let l = io_r16(g, R_SOUNDCNT_L.to_u64())
+    let h = io_r16(g, R_SOUNDCNT_H.to_u64())
+    let pv = h & 3
+    let pnum: u32 = if pv == 0 { 1 } else if pv == 1 { 2 } else { 4 }
+    let mr = l & 7
+    let ml = (l >> 4) & 7
+    aws(g, W_SCALE_R, mr * pnum * 256 / 28)
+    aws(g, W_SCALE_L, ml * pnum * 256 / 28)
+}
+
+@overflow(wrap)
+pub fn apu_read16(g: Gba, off: u32) -> u32 needs { std.Unsafe } {
+    let o = off & 0x3FE
+    if o >= 0x090 && o < 0x0A0 {
+        let cnt = io_r16(g, R_SOUND3CNT_L.to_u64())
+        let two_bank = (cnt & 0x20) != 0
+        let access_bank: u32 = if two_bank { ((cnt >> 6) & 1) ^ 1 } else { 0 }
+        let p = ab(g)
+        let i = (o - 0x090) & 0xE
+        let lo = p.read_at(B_WAVE + (access_bank * 16 + i).to_u64()).to_u32()
+        let hi = p.read_at(B_WAVE + (access_bank * 16 + i + 1).to_u64()).to_u32()
+        return lo | (hi << 8)
+    }
+    io_r16(g, o.to_u64())
+}
+
+@overflow(wrap)
+pub fn apu_write16(g: Gba, off: u32, v: u32) needs { std.Unsafe } {
+    let o = off & 0x3FE
+    if o >= 0x090 && o < 0x0A0 {
+        let cnt = io_r16(g, R_SOUND3CNT_L.to_u64())
+        let two_bank = (cnt & 0x20) != 0
+        let access_bank: u32 = if two_bank { ((cnt >> 6) & 1) ^ 1 } else { 0 }
+        let p = ab(g)
+        let i = (o - 0x090) & 0xE
+        p.write_at(B_WAVE + (access_bank * 16 + i).to_u64(), (v & 0xFF).to_u8())
+        p.write_at(B_WAVE + (access_bank * 16 + i + 1).to_u64(), ((v >> 8) & 0xFF).to_u8())
+        return
+    }
+    if o == 0x082 {
+        io_w16(g, 0x082, v & 0x77FF)
+        if (v & 0x0800) != 0 {
+            aws(g, W_FA_COUNT, 0)
+            aws(g, W_FA_RD, 0)
+            aws(g, W_FA_WR, 0)
+            aws(g, W_FA_LAST, 0)
+        }
+        if (v & 0x8000) != 0 {
+            aws(g, W_FB_COUNT, 0)
+            aws(g, W_FB_RD, 0)
+            aws(g, W_FB_WR, 0)
+            aws(g, W_FB_LAST, 0)
+        }
+        update_psg_scales(g)
+        return
+    }
+    if o == 0x084 {
+        let old = aw(g, W_MASTER)
+        let on = (v & 0x80) != 0
+        io_w16(g, 0x084, if on { 0x80 } else { 0 })
+        aws(g, W_MASTER, if on { 1 } else { 0 })
+        if !on {
+            // Disabling sound clears the PSG registers 0x060..0x081.
+            let i: u64 = 0x60
+            while i <= 0x81 { io_w(g, i, 0); i += 1 }
+            let ch: u32 = 0
+            while ch < 4 {
+                cws(g, ch, C_ACTIVE, 0)
+                cws(g, ch, C_POS, 0)
+                ch += 1
+            }
+        }
+        let _ = old
+        return
+    }
+    io_w16(g, o.to_u64(), v)
+    match o {
+        0x060 => {
+            // Channel 1 sweep parameters are read live from I/O on trigger.
+        }
+        0x062 => {
+            cws(g, 0, C_LEN_RELOAD, 64 - (v & 0x3F))
+        }
+        0x064 => {
+            if (v & 0x8000) != 0 { trigger_square(g, 0) }
+        }
+        0x068 => {
+            cws(g, 1, C_LEN_RELOAD, 64 - (v & 0x3F))
+        }
+        0x06C => {
+            if (v & 0x8000) != 0 { trigger_square(g, 1) }
+        }
+        0x070 => {
+            if (v & 0x80) == 0 { cws(g, 2, C_ACTIVE, 0) }
+        }
+        0x072 => {
+            cws(g, 2, C_LEN_RELOAD, 256 - (v & 0xFF))
+        }
+        0x074 => {
+            if (v & 0x8000) != 0 { trigger_wave(g) }
+        }
+        0x078 => {
+            cws(g, 3, C_LEN_RELOAD, 64 - (v & 0x3F))
+        }
+        0x07C => {
+            if (v & 0x8000) != 0 { trigger_noise(g) }
+        }
+        0x080 => update_psg_scales(g),
+        _ => ()
+    }
+}
+
+@overflow(wrap)
+fn trigger_square(g: Gba, ch: u32) needs { std.Unsafe } {
+    let xoff: u64 = if ch == 0 { 0x064 } else { 0x06C }
+    let hoff: u64 = if ch == 0 { 0x062 } else { 0x068 }
+    let x = io_r16(g, xoff)
+    let h = io_r16(g, hoff)
+    let freq = x & 0x7FF
+    let period: u32 = (2048 - freq) * 16
+    cws(g, ch, C_ACTIVE, if aw(g, W_MASTER) != 0 { 1 } else { 0 })
+    cws(g, ch, C_PERIOD, period)
+    cws(g, ch, C_TIMER, period)
+    cws(g, ch, C_POS, 0)
+    cws(g, ch, C_LEN_RELOAD, 64 - (h & 0x3F))
+    cws(g, ch, C_LEN, 64 - (h & 0x3F))
+    cws(g, ch, C_LEN_EN, if (x & 0x4000) != 0 { 1 } else { 0 })
+    cws(g, ch, C_VOL, (h >> 12) & 0xF)
+    cws(g, ch, C_ENV_PERIOD, (h >> 8) & 7)
+    cws(g, ch, C_ENV_DIR, (h >> 11) & 1)
+    cws(g, ch, C_ENV_TIMER, (h >> 8) & 7)
+    if ch == 0 {
+        let sw = io_r16(g, R_SOUND1CNT_L.to_u64())
+        let shift = sw & 7
+        let dir = (sw >> 3) & 1
+        let sp = (sw >> 4) & 7
+        cws(g, 0, C_SWEEP_SHIFT, shift)
+        cws(g, 0, C_SWEEP_DIR, dir)
+        cws(g, 0, C_SWEEP_PERIOD, sp)
+        cws(g, 0, C_SWEEP_TIMER, if sp != 0 { sp } else { 8 })
+        cws(g, 0, C_SWEEP_SHADOW, freq)
+        cws(g, 0, C_SWEEP_ON, if sp != 0 || shift != 0 { 1 } else { 0 })
+        if shift != 0 {
+            let nf: u32 = 0
+            if dir == 0 { nf = freq + (freq >> shift) } else { nf = freq - (freq >> shift) }
+            if nf > 2047 || nf < 0 { cws(g, 0, C_ACTIVE, 0) }
+        }
+    }
+}
+
+@overflow(wrap)
+fn trigger_wave(g: Gba) needs { std.Unsafe } {
+    let x = io_r16(g, R_SOUND3CNT_X.to_u64())
+    let cnt = io_r16(g, R_SOUND3CNT_L.to_u64())
+    let h = io_r16(g, R_SOUND3CNT_H.to_u64())
+    let freq = x & 0x7FF
+    let period: u32 = (2048 - freq) * 8
+    let on = aw(g, W_MASTER) != 0 && (cnt & 0x80) != 0
+    cws(g, 2, C_ACTIVE, if on { 1 } else { 0 })
+    cws(g, 2, C_PERIOD, period)
+    cws(g, 2, C_TIMER, period)
+    cws(g, 2, C_POS, 0)
+    cws(g, 2, C_LEN_RELOAD, 256 - (h & 0xFF))
+    cws(g, 2, C_LEN, 256 - (h & 0xFF))
+    cws(g, 2, C_LEN_EN, if (x & 0x4000) != 0 { 1 } else { 0 })
+}
+
+@overflow(wrap)
+fn trigger_noise(g: Gba) needs { std.Unsafe } {
+    let h = io_r16(g, R_SOUND4CNT_H.to_u64())
+    let l = io_r16(g, R_SOUND4CNT_L.to_u64())
+    let r = h & 7
+    let s = (h >> 4) & 0xF
+    let period: u32 = if r == 0 { 32 << s } else { 64 * r << s }
+    cws(g, 3, C_ACTIVE, if aw(g, W_MASTER) != 0 { 1 } else { 0 })
+    cws(g, 3, C_PERIOD, period)
+    cws(g, 3, C_TIMER, period)
+    cws(g, 3, C_POS, 0x7FFF)
+    cws(g, 3, C_LEN_RELOAD, 64 - (l & 0x3F))
+    cws(g, 3, C_LEN, 64 - (l & 0x3F))
+    cws(g, 3, C_LEN_EN, if (h & 0x4000) != 0 { 1 } else { 0 })
+    cws(g, 3, C_VOL, (l >> 12) & 0xF)
+    cws(g, 3, C_ENV_PERIOD, (l >> 8) & 7)
+    cws(g, 3, C_ENV_DIR, (l >> 11) & 1)
+    cws(g, 3, C_ENV_TIMER, (l >> 8) & 7)
+}
+
+@overflow(wrap)
+pub fn apu_fifo_push8(g: Gba, ch: u32, byte: u32) needs { std.Unsafe } {
+    let cnt_idx: u32 = if ch == 0 { W_FA_COUNT } else { W_FB_COUNT }
+    let wr_idx: u32 = if ch == 0 { W_FA_WR } else { W_FB_WR }
+    let cnt = aw(g, cnt_idx)
+    if cnt >= 32 { return }
+    let base: u64 = if ch == 0 { B_FIFO_A } else { B_FIFO_B }
+    let wr = aw(g, wr_idx)
+    ab(g).write_at(base + wr.to_u64(), (byte & 0xFF).to_u8())
+    aws(g, wr_idx, (wr + 1) & 31)
+    aws(g, cnt_idx, cnt + 1)
+}
+
+@overflow(wrap)
+pub fn apu_fifo_push16(g: Gba, ch: u32, v: u32) needs { std.Unsafe } {
+    apu_fifo_push8(g, ch, v & 0xFF)
+    apu_fifo_push8(g, ch, (v >> 8) & 0xFF)
+}
+
+@overflow(wrap)
+pub fn apu_fifo_push32(g: Gba, ch: u32, v: u32) needs { std.Unsafe } {
+    apu_fifo_push8(g, ch, v & 0xFF)
+    apu_fifo_push8(g, ch, (v >> 8) & 0xFF)
+    apu_fifo_push8(g, ch, (v >> 16) & 0xFF)
+    apu_fifo_push8(g, ch, (v >> 24) & 0xFF)
+}
+
+/// Reads a 16-bit FIFO window (used only for debugging; the real FIFO is write-only).
+@overflow(wrap)
+pub fn apu_read_fifo16(g: Gba, off: u32) -> u32 needs { std.Unsafe } {
+    let _ = g
+    let _ = off
+    0
+}
+
+@overflow(wrap)
+fn fifo_pop(g: Gba, ch: u32) needs { std.Unsafe } {
+    let cnt_idx: u32 = if ch == 0 { W_FA_COUNT } else { W_FB_COUNT }
+    let rd_idx: u32 = if ch == 0 { W_FA_RD } else { W_FB_RD }
+    let last_idx: u32 = if ch == 0 { W_FA_LAST } else { W_FB_LAST }
+    let base: u64 = if ch == 0 { B_FIFO_A } else { B_FIFO_B }
+    let cnt = aw(g, cnt_idx)
+    if cnt == 0 {
+        aws(g, last_idx, 0)
+        return
+    }
+    let rd = aw(g, rd_idx)
+    let b = ab(g).read_at(base + rd.to_u64()).to_u32()
+    // Sign-extend the 8-bit sample to 32 bits.
+    let s = if (b & 0x80) != 0 { (b | 0xFFFF_FF00).to_i32() } else { b.to_i32() }
+    aws(g, last_idx, s.to_u32())
+    aws(g, rd_idx, (rd + 1) & 31)
+    aws(g, cnt_idx, cnt - 1)
+}
+
+/// Called once per overflow of timer 0 or 1. Pops Direct Sound FIFOs whose sample timer is `timer_ch`.
+@overflow(wrap)
+pub fn apu_timer_overflow(g: Gba, timer_ch: u32) needs { std.Unsafe } {
+    if aw(g, W_MASTER) == 0 { return }
+    let h = io_r16(g, R_SOUNDCNT_H.to_u64())
+    if timer_ch == ((h >> 10) & 1) && (h & 0x0300) != 0 {
+        fifo_pop(g, 0)
+        if aw(g, W_FA_COUNT) <= 16 { dma_sound_request(g, 1) }
+    }
+    if timer_ch == ((h >> 14) & 1) && (h & 0x3000) != 0 {
+        fifo_pop(g, 1)
+        if aw(g, W_FB_COUNT) <= 16 { dma_sound_request(g, 2) }
+    }
+}
+
+@overflow(wrap)
+fn frame_sequencer(g: Gba) needs { std.Unsafe } {
+    let step = aw(g, W_SEQSTEP)
+    aws(g, W_SEQSTEP, (step + 1) & 7)
+    // Length clocks on steps 0, 2, 4, 6.
+    if (step & 1) == 0 {
+        let ch: u32 = 0
+        while ch < 4 {
+            if cw(g, ch, C_LEN_EN) != 0 {
+                let l = cw(g, ch, C_LEN)
+                if l > 0 {
+                    let nl = l - 1
+                    cws(g, ch, C_LEN, nl)
+                    if nl == 0 { cws(g, ch, C_ACTIVE, 0) }
+                }
+            }
+            ch += 1
+        }
+    }
+    // Sweep clock on steps 2 and 6.
+    if step == 2 || step == 6 {
+        if cw(g, 0, C_ACTIVE) != 0 && cw(g, 0, C_SWEEP_ON) != 0 {
+            let t = cw(g, 0, C_SWEEP_TIMER)
+            if t > 0 { t -= 1 }
+            if t == 0 {
+                let sp = cw(g, 0, C_SWEEP_PERIOD)
+                cws(g, 0, C_SWEEP_TIMER, if sp != 0 { sp } else { 8 })
+                let shift = cw(g, 0, C_SWEEP_SHIFT)
+                if sp != 0 && shift != 0 {
+                    let shadow = cw(g, 0, C_SWEEP_SHADOW)
+                    let dir = cw(g, 0, C_SWEEP_DIR)
+                    let nf: i32 = 0
+                    if dir == 0 { nf = (shadow + (shadow >> shift)).to_i32() } else { nf = (shadow - (shadow >> shift)).to_i32() }
+                    if nf > 2047 || nf < 0 {
+                        cws(g, 0, C_ACTIVE, 0)
+                    } else {
+                        let freq = nf.to_u32()
+                        cws(g, 0, C_SWEEP_SHADOW, freq)
+                        let x = io_r16(g, 0x064)
+                        io_w16(g, 0x064, (x & 0xF800) | freq)
+                        let period: u32 = (2048 - freq) * 16
+                        cws(g, 0, C_PERIOD, period)
+                        let f2: i32 = 0
+                        if dir == 0 { f2 = (freq + (freq >> shift)).to_i32() } else { f2 = (freq - (freq >> shift)).to_i32() }
+                        if f2 > 2047 || f2 < 0 { cws(g, 0, C_ACTIVE, 0) }
+                    }
+                }
+            } else {
+                cws(g, 0, C_SWEEP_TIMER, t)
+            }
+        }
+    }
+    // Envelope clock on step 7.
+    if step == 7 {
+        let ch: u32 = 0
+        while ch < 4 {
+            if ch != 2 && cw(g, ch, C_ACTIVE) != 0 {
+                let per = cw(g, ch, C_ENV_PERIOD)
+                if per != 0 {
+                    let t = cw(g, ch, C_ENV_TIMER)
+                    if t > 0 { t -= 1 }
+                    if t == 0 {
+                        t = per
+                        let vol = cw(g, ch, C_VOL)
+                        if cw(g, ch, C_ENV_DIR) != 0 {
+                            if vol < 15 { cws(g, ch, C_VOL, vol + 1) }
+                        } else {
+                            if vol > 0 { cws(g, ch, C_VOL, vol - 1) }
+                        }
+                    }
+                    cws(g, ch, C_ENV_TIMER, t)
+                }
+            }
+            ch += 1
+        }
+    }
+}
+
+@overflow(wrap)
+fn square_sample(g: Gba, ch: u32) -> i32 needs { std.Unsafe } {
+    if cw(g, ch, C_ACTIVE) == 0 || aw(g, W_MASTER) == 0 { return 0 }
+    let t = cw(g, ch, C_TIMER).to_i32()
+    let period = cw(g, ch, C_PERIOD).to_i32()
+    let pos = cw(g, ch, C_POS)
+    t -= 512
+    while t <= 0 {
+        t += period
+        pos = (pos + 1) & 7
+    }
+    cws(g, ch, C_TIMER, t.to_u32())
+    cws(g, ch, C_POS, pos)
+    let hoff: u64 = if ch == 0 { 0x062 } else { 0x068 }
+    let duty = (io_r16(g, hoff) >> 6) & 3
+    let pattern: u32 = if duty == 0 { 0x01 } else if duty == 1 { 0x81 } else if duty == 2 { 0x87 } else { 0x7E }
+    let high = ((pattern >> (7 - pos)) & 1) != 0
+    let vol = cw(g, ch, C_VOL).to_i32()
+    if high { vol } else { -vol }
+}
+
+@overflow(wrap)
+fn wave_sample(g: Gba) -> i32 needs { std.Unsafe } {
+    if cw(g, 2, C_ACTIVE) == 0 || aw(g, W_MASTER) == 0 { return 0 }
+    let t = cw(g, 2, C_TIMER).to_i32()
+    let period = cw(g, 2, C_PERIOD).to_i32()
+    let cnt = io_r16(g, R_SOUND3CNT_L.to_u64())
+    let two_bank = (cnt & 0x20) != 0
+    let bank = (cnt >> 6) & 1
+    let limit: u32 = if two_bank { 64 } else { 32 }
+    let pos = cw(g, 2, C_POS)
+    t -= 512
+    while t <= 0 {
+        t += period
+        pos = (pos + 1) % limit
+    }
+    cws(g, 2, C_TIMER, t.to_u32())
+    cws(g, 2, C_POS, pos)
+    let h = io_r16(g, R_SOUND3CNT_H.to_u64())
+    let byte_index: u64 = (bank * 16 + (pos >> 1)).to_u64()
+    let byte = ab(g).read_at(B_WAVE + byte_index).to_u32()
+    let digit = if (pos & 1) == 0 { byte >> 4 } else { byte & 0xF }
+    let level: u32 = 0
+    if (h & 0x8000) != 0 {
+        level = (digit * 3) >> 2
+    } else {
+        let code = (h >> 13) & 3
+        if code == 0 { return 0 }
+        else if code == 1 { level = digit }
+        else if code == 2 { level = digit >> 1 }
+        else { level = digit >> 2 }
+    }
+    (level * 2).to_i32() - 15
+}
+
+@overflow(wrap)
+fn noise_sample(g: Gba) -> i32 needs { std.Unsafe } {
+    if cw(g, 3, C_ACTIVE) == 0 || aw(g, W_MASTER) == 0 { return 0 }
+    let t = cw(g, 3, C_TIMER).to_i32()
+    let period = cw(g, 3, C_PERIOD).to_i32()
+    let lfsr = cw(g, 3, C_POS)
+    let h = io_r16(g, R_SOUND4CNT_H.to_u64())
+    let width7 = (h & 8) != 0
+    t -= 512
+    while t <= 0 {
+        t += period
+        let carry = lfsr & 1
+        lfsr = lfsr >> 1
+        if carry != 0 {
+            if width7 { lfsr = lfsr ^ 0x60 } else { lfsr = lfsr ^ 0x6000 }
+        }
+    }
+    cws(g, 3, C_TIMER, t.to_u32())
+    cws(g, 3, C_POS, lfsr)
+    let vol = cw(g, 3, C_VOL).to_i32()
+    if (lfsr & 1) == 0 { vol } else { -vol }
+}
+
+/// Produces one stereo sample at 32768 Hz and advances the PSG frame sequencer.
+@overflow(wrap)
+pub fn apu_step(g: Gba) needs { std.Unsafe } {
+    g.audio_next.write(g.audio_next.read() + 512)
+    let sq0 = square_sample(g, 0)
+    let sq1 = square_sample(g, 1)
+    let wv = wave_sample(g)
+    let ns = noise_sample(g)
+    let sc = aw(g, W_SEQCOUNT) + 1
+    if sc >= 16 {
+        aws(g, W_SEQCOUNT, 0)
+        frame_sequencer(g)
+    } else {
+        aws(g, W_SEQCOUNT, sc)
+    }
+    let left: i32 = 0
+    let right: i32 = 0
+    let master = aw(g, W_MASTER) != 0
+    if master {
+        let cnt_l = io_r16(g, R_SOUNDCNT_L.to_u64())
+        let cnt_h = io_r16(g, R_SOUNDCNT_H.to_u64())
+        let sl = aw(g, W_SCALE_L).to_i32()
+        let sr = aw(g, W_SCALE_R).to_i32()
+        // PSG channels: right enables bits 8-11, left enables bits 12-15.
+        if (cnt_l & (1 << 12)) != 0 { left += sq0 * sl >> 5 }
+        if (cnt_l & (1 << 8)) != 0 { right += sq0 * sr >> 5 }
+        if (cnt_l & (1 << 9)) != 0 { right += sq1 * sr >> 5 }
+        if (cnt_l & (1 << 13)) != 0 { left += sq1 * sl >> 5 }
+        if (cnt_l & (1 << 10)) != 0 { right += wv * sr >> 5 }
+        if (cnt_l & (1 << 14)) != 0 { left += wv * sl >> 5 }
+        if (cnt_l & (1 << 11)) != 0 { right += ns * sr >> 5 }
+        if (cnt_l & (1 << 15)) != 0 { left += ns * sl >> 5 }
+        // Direct Sound A/B.
+        let fa = aw(g, W_FA_LAST).to_i32()
+        let fb = aw(g, W_FB_LAST).to_i32()
+        let av: i32 = if (cnt_h & 4) != 0 { 4 } else { 2 }
+        if (cnt_h & 0x100) != 0 { right += fa * av }
+        if (cnt_h & 0x200) != 0 { left += fa * av }
+        if (cnt_h & 0x1000) != 0 { right += fb * av }
+        if (cnt_h & 0x2000) != 0 { left += fb * av }
+    }
+    if g.audio_on.read() != 0 {
+        let len = g.audio_len.read()
+        if len < g.audio_cap {
+            if left > 511 { left = 511 }
+            if left < -512 { left = -512 }
+            if right > 511 { right = 511 }
+            if right < -512 { right = -512 }
+            let base = (len << 1).to_u64()
+            g.audio_buf.write_at(base, (left * 64).to_i16())
+            g.audio_buf.write_at(base + 1, (right * 64).to_i16())
+            g.audio_len.write(len + 1)
+        }
+    }
+}

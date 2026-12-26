@@ -1,0 +1,7 @@
+Package {
+    name: "bba.app"
+    version: "0.1.0"
+    entry: "bba.app.main"
+    deps: [Dep { name: "bba.core", source: .Path { path: "../core" }, allow_ffi: true }]
+    ffi: Ffi {}
+}

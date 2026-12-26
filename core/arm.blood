@@ -1,0 +1,558 @@
+namespace bba.core
+
+@inline(always)
+@overflow(wrap)
+pub fn tick(g: Gba, n: u64) needs { std.Unsafe } {
+    g.now.write(g.now.read() + n)
+}
+
+@overflow(wrap)
+fn arm_undefined(g: Gba, addr: u32) needs { std.Unsafe } {
+    tick(g, 2)
+    enter_exception(g, MODE_UND, 0x04, addr + 4)
+}
+
+/// Fetches and executes one ARM instruction.
+@overflow(wrap)
+pub fn arm_step(g: Gba) needs { std.Unsafe } {
+    let cpsr = g.cpsr.read()
+    let addr = rget(g, 15) - 8
+    if addr == 0x13C && (cpsr & 0x1F) == MODE_IRQ { bios_irq_return(g); return }
+    let instr = read32(g, addr)
+    rset(g, 15, addr + 12)
+    g.open_bus.write(instr)
+    tick(g, 1)
+    let cond = instr >> 28
+    if cond != 14 && !cond_pass(cond, cpsr) { return }
+    let group = (instr >> 25) & 7
+    match group {
+        0 | 1 => arm_dp_or_misc(g, instr, cpsr, addr, group == 1)
+        2 | 3 => arm_ldrstr(g, instr, cpsr, addr)
+        4 => arm_block(g, instr, addr)
+        5 => arm_branch(g, instr, addr)
+        7 => if ((instr >> 24) & 1) != 0 { arm_swi(g, instr, addr) } else { arm_undefined(g, addr) }
+        _ => arm_undefined(g, addr)
+    }
+}
+
+@overflow(wrap)
+fn arm_swi(g: Gba, instr: u32, addr: u32) needs { std.Unsafe } {
+    tick(g, 2)
+    hle_swi(g, instr & 0x00FFFFFF, addr + 4, false)
+}
+
+@overflow(wrap)
+fn arm_branch(g: Gba, instr: u32, addr: u32) needs { std.Unsafe } {
+    tick(g, 2)
+    let off = instr & 0x00FFFFFF
+    if (off & 0x00800000) != 0 { off |= 0xFF000000 }
+    let target = (addr + 8 + (off << 2)) & 0xFFFFFFFF
+    if ((instr >> 24) & 1) != 0 { rset(g, 14, addr + 4) }
+    rset(g, 15, target + 8)
+}
+
+@overflow(wrap)
+fn arm_psr_transfer(g: Gba, instr: u32, cpsr: u32, addr: u32, immediate: bool) -> bool needs { std.Unsafe } {
+    let r = ((instr >> 22) & 1) != 0
+    let is_msr = ((instr >> 21) & 1) != 0
+    let mode = cpsr & 0x1F
+    let privileged = mode != MODE_USR
+    let idx = mode_index(mode)
+    if !is_msr {
+        // MRS
+        let rd = (instr >> 12) & 15
+        let v = if r && mode != MODE_USR && mode != MODE_SYS { g.spsr.read_at(idx.to_u64()) } else { cpsr }
+        rset(g, rd, v)
+        return true
+    }
+    let mask = (instr >> 16) & 15
+    let value: u32 = 0
+    if immediate {
+        let imm = instr & 0xFF
+        let rot = ((instr >> 8) & 15) * 2
+        value = if rot == 0 { imm } else { (imm >> rot) | (imm << (32 - rot)) }
+    } else {
+        let rm = instr & 15
+        value = if rm == 15 { addr + 12 } else { rget(g, rm) }
+    }
+    if r {
+        // SPSR destination
+        if mode == MODE_USR || mode == MODE_SYS { return true }
+        let s = g.spsr.read_at(idx.to_u64())
+        if (mask & 8) != 0 { s = (s & 0x00FFFFFF) | (value & 0xFF000000) }
+        if (mask & 1) != 0 { s = (s & 0xFFFFFF00) | (value & 0x000000FF) }
+        g.spsr.write_at(idx.to_u64(), s & 0xF00000FF)
+        return true
+    }
+    let nc = cpsr
+    if (mask & 8) != 0 { nc = (nc & 0x00FFFFFF) | (value & 0xFF000000) }
+    if (mask & 1) != 0 && privileged { nc = (nc & 0xFFFFFF00) | (value & 0x000000FF) }
+    cpsr_write(g, nc)
+    true
+}
+
+@overflow(wrap)
+fn arm_dp_or_misc(g: Gba, instr: u32, cpsr: u32, addr: u32, immediate: bool) needs { std.Unsafe } {
+    // BX sits in decode group 0 (cond 0001 0010 1111 1111 1111 0001 Rm)
+    if (instr & 0x0FFFFFF0) == 0x012FFF10 {
+        let rm = instr & 15
+        let target = if rm == 15 { addr + 12 } else { rget(g, rm) }
+        tick(g, 2)
+        if (target & 1) != 0 {
+            cpsr_write(g, cpsr | CPSR_T)
+            rset(g, 15, (target & 0xFFFFFFFE) + 4)
+        } else {
+            cpsr_write(g, cpsr & ~CPSR_T)
+            rset(g, 15, (target & 0xFFFFFFFC) + 8)
+        }
+        return
+    }
+    if !immediate {
+        // Multiply / Multiply long
+        if (instr & 0x0FC000F0) == 0x00000090 {
+            arm_mul(g, instr, cpsr, addr)
+            return
+        }
+        if (instr & 0x0F8000F0) == 0x00800090 {
+            arm_mull(g, instr, cpsr, addr)
+            return
+        }
+        // Swap
+        if (instr & 0x0FB00FF0) == 0x01000090 {
+            arm_swp(g, instr, addr)
+            return
+        }
+        // Halfword and signed byte transfers
+        if (instr & 0x0E000090) == 0x00000090 && (instr & 0x60) != 0 {
+            arm_halfword(g, instr, addr)
+            return
+        }
+        // MRS
+        if (instr & 0x0FBF0FFF) == 0x010F0000 {
+            let _ = arm_psr_transfer(g, instr, cpsr, addr, false)
+            return
+        }
+        // MSR register
+        if (instr & 0x0FB0FFF0) == 0x0120F000 {
+            let _ = arm_psr_transfer(g, instr, cpsr, addr, false)
+            return
+        }
+        arm_dp(g, instr, cpsr, addr, false)
+    } else {
+        // BX
+        if (instr & 0x0FFFFFF0) == 0x012FFF10 {
+            let rm = instr & 15
+            let target = if rm == 15 { addr + 12 } else { rget(g, rm) }
+            tick(g, 2)
+            if (target & 1) != 0 {
+                cpsr_write(g, cpsr | CPSR_T)
+                rset(g, 15, (target & 0xFFFFFFFE) + 4)
+            } else {
+                cpsr_write(g, cpsr & ~CPSR_T)
+                rset(g, 15, (target & 0xFFFFFFFC) + 8)
+            }
+            return
+        }
+        // MSR immediate
+        if (instr & 0x0FB0F000) == 0x0320F000 {
+            let _ = arm_psr_transfer(g, instr, cpsr, addr, true)
+            return
+        }
+        arm_dp(g, instr, cpsr, addr, true)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+fn arm_logic_flags(res: u32, shifter_carry: bool, carry: u32, cpsr: u32) -> u32 {
+    let c = if shifter_carry { carry << 29 } else { cpsr & FLAG_C }
+    nz_flags(res) | c | (cpsr & FLAG_V)
+}
+
+@overflow(wrap)
+fn arm_dp(g: Gba, instr: u32, cpsr: u32, addr: u32, immediate: bool) needs { std.Unsafe } {
+    let op = (instr >> 21) & 15
+    let s = ((instr >> 20) & 1) != 0
+    let rn = (instr >> 16) & 15
+    let rd = (instr >> 12) & 15
+    let op2: u32 = 0
+    let carry: u32 = carry_of(cpsr)
+    let shifted = false
+    if immediate {
+        let imm = instr & 0xFF
+        let rot = ((instr >> 8) & 15) * 2
+        if rot == 0 {
+            op2 = imm
+        } else {
+            op2 = (imm >> rot) | (imm << (32 - rot))
+            carry = (op2 >> 31) & 1
+            shifted = true
+        }
+    } else if ((instr >> 4) & 1) == 0 {
+        let rm = instr & 15
+        let v = if rm == 15 { addr + 8 } else { rget(g, rm) }
+        let kind = (instr >> 5) & 3
+        let amount = (instr >> 7) & 31
+        if kind == 0 && amount == 0 {
+            op2 = v
+        } else {
+            let r = shift_op(v, kind, amount, carry)
+            op2 = r.0
+            carry = r.1
+            shifted = true
+        }
+    } else {
+        let rm = instr & 15
+        let rs = (instr >> 8) & 15
+        let v = if rm == 15 { addr + 12 } else { rget(g, rm) }
+        let sv = if rs == 15 { addr + 12 } else { rget(g, rs) }
+        let amount = sv & 0xFF
+        if amount == 0 {
+            op2 = v
+        } else {
+            let r = shift_op(v, (instr >> 5) & 3, amount, carry)
+            op2 = r.0
+            carry = r.1
+            shifted = true
+            tick(g, 1)
+        }
+    }
+    let rnval = if rn == 15 { addr + 8 } else { rget(g, rn) }
+    let oldc = carry_of(cpsr)
+    let res: u32 = 0
+    let flags: u32 = 0
+    let write_result = true
+    match op {
+        0 | 8 => { res = rnval & op2; flags = arm_logic_flags(res, shifted, carry, cpsr) }
+        1 | 9 => { res = rnval ^ op2; flags = arm_logic_flags(res, shifted, carry, cpsr) }
+        2 | 10 => { res = rnval - op2; flags = sub_flags(rnval, op2, 0) }
+        3 => { res = op2 - rnval; flags = sub_flags(op2, rnval, 0) }
+        4 | 11 => { res = rnval + op2; flags = add_flags(rnval, op2, 0) }
+        5 => { res = rnval + op2 + oldc; flags = add_flags(rnval, op2, oldc) }
+        6 => { res = rnval - op2 - oldc; flags = sub_flags(rnval, op2, oldc) }
+        7 => { res = op2 - rnval - oldc; flags = sub_flags(op2, rnval, oldc) }
+        12 => { res = rnval | op2; flags = arm_logic_flags(res, shifted, carry, cpsr) }
+        13 => { res = op2; flags = arm_logic_flags(res, shifted, carry, cpsr) }
+        14 => { res = rnval & ~op2; flags = arm_logic_flags(res, shifted, carry, cpsr) }
+        _ => { res = ~op2; flags = arm_logic_flags(res, shifted, carry, cpsr) }
+    }
+    if op >= 8 && op <= 11 {
+        write_result = false
+        if !s {
+            // Test opcode with S=0 is the PSR-transfer space; nothing else to do.
+            return
+        }
+    }
+    if s {
+        if !write_result || rd != 15 {
+            g.cpsr.write((cpsr & 0x0FFF_FFFF) | (flags & 0xF000_0000))
+        }
+    }
+    if !write_result { return }
+    if rd == 15 {
+        if s {
+            // Exception return: restore CPSR from SPSR, then branch.
+            let target = res
+            restore_spsr(g)
+            let newcpsr = g.cpsr.read()
+            tick(g, 2)
+            if (newcpsr & CPSR_T) != 0 {
+                rset(g, 15, (target & 0xFFFFFFFE) + 4)
+            } else {
+                rset(g, 15, (target & 0xFFFFFFFC) + 8)
+            }
+        } else {
+            tick(g, 2)
+            rset(g, 15, (res & 0xFFFFFFFC) + 8)
+        }
+    } else {
+        rset(g, rd, res)
+    }
+}
+
+@overflow(wrap)
+fn mult_cycles(rs: u32) -> u32 {
+    let s = rs & 0xFFFF_FF00
+    if s == 0 || s == 0xFFFF_FF00 { 1 }
+    else if (s & 0xFFFF_0000) == 0 || (s & 0xFFFF_0000) == 0xFFFF_0000 { 2 }
+    else if (s & 0xFF00_0000) == 0 || (s & 0xFF00_0000) == 0xFF00_0000 { 3 }
+    else { 4 }
+}
+
+@overflow(wrap)
+fn arm_mul(g: Gba, instr: u32, cpsr: u32, addr: u32) needs { std.Unsafe } {
+    let accum = ((instr >> 21) & 1) != 0
+    let s = ((instr >> 20) & 1) != 0
+    let rd = (instr >> 16) & 15
+    let rn = (instr >> 12) & 15
+    let rs = (instr >> 8) & 15
+    let rm = instr & 15
+    let a = if rm == 15 { addr + 8 } else { rget(g, rm) }
+    let b = if rs == 15 { addr + 8 } else { rget(g, rs) }
+    let acc = if rn == 15 { addr + 8 } else { rget(g, rn) }
+    let res = a * b
+    if accum { res += acc }
+    tick(g, (1 + mult_cycles(b) + if accum { 1 } else { 0 }).to_u64())
+    if rd != 15 {
+        rset(g, rd, res)
+        if s { g.cpsr.write((cpsr & 0x3FFF_FFFF) | (nz_flags(res))) }
+    }
+}
+
+@overflow(wrap)
+fn arm_mull(g: Gba, instr: u32, cpsr: u32, addr: u32) needs { std.Unsafe } {
+    let signed = ((instr >> 22) & 1) != 0
+    let accum = ((instr >> 21) & 1) != 0
+    let s = ((instr >> 20) & 1) != 0
+    let rdhi = (instr >> 16) & 15
+    let rdlo = (instr >> 12) & 15
+    let rs = (instr >> 8) & 15
+    let rm = instr & 15
+    let a = if rm == 15 { addr + 8 } else { rget(g, rm) }
+    let b = if rs == 15 { addr + 8 } else { rget(g, rs) }
+    let res: u64 = 0
+    if signed {
+        let sa = a.to_i32().to_i64()
+        let sb = b.to_i32().to_i64()
+        res = (sa * sb).to_u64()
+    } else {
+        res = a.to_u64() * b.to_u64()
+    }
+    if accum {
+        let hi = rget(g, rdhi).to_u64()
+        let lo = rget(g, rdlo).to_u64()
+        res += (hi << 32) | lo
+    }
+    tick(g, (1 + mult_cycles(b) + 1 + if accum { 1 } else { 0 }).to_u64())
+    rset(g, rdlo, (res & 0xFFFF_FFFF).to_u32())
+    rset(g, rdhi, (res >> 32).to_u32())
+    if s {
+        let n = ((res >> 63) & 1).to_u32() << 31
+        let z = if res == 0 { FLAG_Z } else { 0 }
+        g.cpsr.write((cpsr & 0x3FFF_FFFF) | n | z)
+    }
+}
+
+@overflow(wrap)
+fn arm_swp(g: Gba, instr: u32, addr: u32) needs { std.Unsafe } {
+    let byte = ((instr >> 22) & 1) != 0
+    let rn = (instr >> 16) & 15
+    let rd = (instr >> 12) & 15
+    let rm = instr & 15
+    let base = if rn == 15 { addr + 8 } else { rget(g, rn) }
+    let src = if rm == 15 { addr + 12 } else { rget(g, rm) }
+    tick(g, 3)
+    if byte {
+        let tmp = read8(g, base)
+        write8(g, base, src & 0xFF)
+        rset(g, rd, tmp)
+    } else {
+        let tmp = read32(g, base & 0xFFFFFFFC)
+        let rotated = ror32(tmp, (base & 3) * 8)
+        write32(g, base & 0xFFFFFFFC, ror32(src, (base & 3) * 8))
+        rset(g, rd, rotated)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+fn ror32(v: u32, n: u32) -> u32 {
+    let m = n & 31
+    if m == 0 { v } else { (v >> m) | (v << (32 - m)) }
+}
+
+@overflow(wrap)
+fn arm_halfword(g: Gba, instr: u32, addr: u32) needs { std.Unsafe } {
+    let p = ((instr >> 24) & 1) != 0
+    let u = ((instr >> 23) & 1) != 0
+    let imm = ((instr >> 22) & 1) != 0
+    let w = ((instr >> 21) & 1) != 0
+    let l = ((instr >> 20) & 1) != 0
+    let rn = (instr >> 16) & 15
+    let rd = (instr >> 12) & 15
+    let sh = (instr >> 5) & 3
+    let rm = instr & 15
+    let base = if rn == 15 { addr + 8 } else { rget(g, rn) }
+    let off: u32 = 0
+    if imm {
+        off = ((instr >> 4) & 0xF0) | (instr & 15)
+    } else {
+        off = if rm == 15 { addr + 8 } else { rget(g, rm) }
+        tick(g, 1)
+    }
+    let ea = if p {
+        if u { base + off } else { base - off }
+    } else {
+        base
+    }
+    let wb = if p { w } else { true }
+    let wbv = if u { base + off } else { base - off }
+    tick(g, 2)
+    if l {
+        let value: u32 = 0
+        if sh == 1 {
+            value = read16(g, ea & 0xFFFFFFFE)
+        } else if sh == 2 {
+            let b = read8(g, ea) & 0xFF
+            value = if (b & 0x80) != 0 { b | 0xFFFF_FF00 } else { b }
+        } else {
+            let h = read16(g, ea & 0xFFFFFFFE) & 0xFFFF
+            value = if (h & 0x8000) != 0 { h | 0xFFFF_0000 } else { h }
+        }
+        if rd == 15 {
+            tick(g, 2)
+            rset(g, 15, (value & 0xFFFFFFFC) + 8)
+        } else {
+            rset(g, rd, value)
+            if wb && rn != 15 && rn != rd { rset(g, rn, wbv) }
+        }
+    } else {
+        let val = if rd == 15 { addr + 12 } else { rget(g, rd) }
+        let rot = (ea & 1) * 8
+        write16(g, ea & 0xFFFFFFFE, ror32(val, rot) & 0xFFFF)
+        if wb && rn != 15 { rset(g, rn, wbv) }
+    }
+}
+
+@overflow(wrap)
+fn arm_ldrstr(g: Gba, instr: u32, cpsr: u32, addr: u32) needs { std.Unsafe } {
+    let _ = cpsr
+    let reg_off = ((instr >> 25) & 1) != 0
+    let p = ((instr >> 24) & 1) != 0
+    let u = ((instr >> 23) & 1) != 0
+    let b = ((instr >> 22) & 1) != 0
+    let w = ((instr >> 21) & 1) != 0
+    let l = ((instr >> 20) & 1) != 0
+    let rn = (instr >> 16) & 15
+    let rd = (instr >> 12) & 15
+    let base = if rn == 15 { addr + 8 } else { rget(g, rn) }
+    let off: u32 = 0
+    if !reg_off {
+        off = instr & 0xFFF
+    } else {
+        let rm = instr & 15
+        let kind = (instr >> 5) & 3
+        let amount = (instr >> 7) & 31
+        let v = if rm == 15 {
+            if ((instr >> 4) & 1) != 0 { addr + 12 } else { addr + 8 }
+        } else { rget(g, rm) }
+        if ((instr >> 4) & 1) != 0 {
+            let rs = (instr >> 8) & 15
+            let sa = (if rs == 15 { addr + 12 } else { rget(g, rs) }) & 0xFF
+            let r = shift_op(v, kind, sa, carry_of(g.cpsr.read()))
+            off = r.0
+            tick(g, 2)
+        } else {
+            let r = shift_op(v, kind, amount, carry_of(g.cpsr.read()))
+            off = r.0
+        }
+    }
+    let ea = if p { if u { base + off } else { base - off } } else { base }
+    let wbv = if u { base + off } else { base - off }
+    let wb = (p && w) || !p
+    tick(g, 1)
+    if l {
+        let value: u32 = 0
+        if b {
+            value = read8(g, ea) & 0xFF
+        } else {
+            let a = ea & 0xFFFFFFFC
+            let word = read32(g, a)
+            value = ror32(word, (ea & 3) * 8)
+        }
+        if rd == 15 {
+            tick(g, 2)
+            rset(g, 15, (value & 0xFFFFFFFC) + 8)
+        } else {
+            rset(g, rd, value)
+            if wb && rn != 15 && rn != rd { rset(g, rn, wbv) }
+        }
+    } else {
+        let val = if rd == 15 { addr + 12 } else { rget(g, rd) }
+        if b {
+            let sh = (ea & 3) * 8
+            write8(g, ea, (val >> sh) & 0xFF)
+        } else {
+            write32(g, ea & 0xFFFFFFFC, ror32(val, (ea & 3) * 8))
+        }
+        if wb && rn != 15 { rset(g, rn, wbv) }
+    }
+}
+
+@overflow(wrap)
+fn arm_block(g: Gba, instr: u32, addr: u32) needs { std.Unsafe } {
+    let p = ((instr >> 24) & 1) != 0
+    let u = ((instr >> 23) & 1) != 0
+    let s = ((instr >> 22) & 1) != 0
+    let w = ((instr >> 21) & 1) != 0
+    let l = ((instr >> 20) & 1) != 0
+    let rn = (instr >> 16) & 15
+    let list = instr & 0xFFFF
+    let count: u32 = 0
+    let i: u32 = 0
+    while i < 16 {
+        if ((list >> i) & 1) != 0 { count += 1 }
+        i += 1
+    }
+    if list == 0 { count = 16; list = 0x8000 }
+    let base = (if rn == 15 { addr + 8 } else { rget(g, rn) }) & 0xFFFFFFFC
+    let start: u32 = 0
+    let wbv: u32 = 0
+    if u {
+        if p { start = base + 4; wbv = base + count * 4 } else { start = base; wbv = base + count * 4 }
+    } else {
+        if p { start = base - count * 4; wbv = base - count * 4 } else { start = base - count * 4 + 4; wbv = base - count * 4 }
+    }
+    tick(g, (count + 1).to_u64())
+    if l {
+        // Load: read every word first, then apply writeback and register loads.
+        let vals: [u32; 16] = [0; 16]
+        let idx: u32 = 0
+        i = 0
+        while i < 16 {
+            if ((list >> i) & 1) != 0 {
+                vals[idx.to_u64()] = read32(g, start + idx * 4)
+                idx += 1
+            }
+            i += 1
+        }
+        if w && rn != 15 { rset(g, rn, wbv) }
+        idx = 0
+        i = 0
+        while i < 16 {
+            if ((list >> i) & 1) != 0 {
+                if i == 15 {
+                    if s {
+                        let target = vals[idx.to_u64()]
+                        restore_spsr(g)
+                        let newcpsr = g.cpsr.read()
+                        if (newcpsr & CPSR_T) != 0 {
+                            rset(g, 15, (target & 0xFFFFFFFE) + 4)
+                        } else {
+                            rset(g, 15, (target & 0xFFFFFFFC) + 8)
+                        }
+                    } else {
+                        tick(g, 2)
+                        rset(g, 15, (vals[idx.to_u64()] & 0xFFFFFFFC) + 8)
+                    }
+                } else {
+                    rset(g, i, vals[idx.to_u64()])
+                }
+                idx += 1
+            }
+            i += 1
+        }
+    } else {
+        let idx: u32 = 0
+        i = 0
+        while i < 16 {
+            if ((list >> i) & 1) != 0 {
+                let v = if i == 15 { addr + 12 } else { rget(g, i) }
+                write32(g, start + idx * 4, v)
+                idx += 1
+            }
+            i += 1
+        }
+        if w && rn != 15 { rset(g, rn, wbv) }
+    }
+}

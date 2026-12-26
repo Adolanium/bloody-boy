@@ -1,0 +1,218 @@
+namespace bba.core
+
+fn tiny_rom() -> Vec<u8> {
+    let rom: Vec<u8> = []
+    // 08000000: mov r0, #42        E3A0002A
+    // 08000004: b   $              EAFFFFFE
+    rom.push_byte(0x2A)
+    rom.push_byte(0x00)
+    rom.push_byte(0xA0)
+    rom.push_byte(0xE3)
+    rom.push_byte(0xFE)
+    rom.push_byte(0xFF)
+    rom.push_byte(0xFF)
+    rom.push_byte(0xEA)
+    rom
+}
+
+test "arm fetch and run frame" {
+    provide { Mem, std.Unsafe } {
+        let g = start(tiny_rom())
+        assert g.arena != 0
+        assert rget(g, 15) == 0x08000008
+        assert g.cpsr.read() == 0x1F
+        arm_step(g)
+        assert rget(g, 0) == 42
+        assert rget(g, 15) == 0x0800000C
+        arm_step(g)
+        assert rget(g, 15) == 0x0800000C
+        let cycles = run_frame(g)
+        assert rget(g, 0) == 42
+        assert cycles > 280_000 && cycles < 282_000
+        assert g.frame.read() == 1
+        destroy(g)
+    }
+}
+
+test "thumb bl suffix target" {
+    provide { Mem, std.Unsafe } {
+        let rom: Vec<u8> = Vec.filled(1024, 0)
+        rom[0x3AE] = 0x20
+        rom[0x3AF] = 0xFC
+        let g = start(rom)
+        cpsr_set_raw(g, 0x3F)
+        rset(g, 14, 0x081E33B0)
+        rset(g, 15, 0x080003B2)
+        thumb_step(g)
+        dbg(rget(g, 15))
+        dbg(rget(g, 14))
+        assert rget(g, 15) == 0x081E3BF4
+        destroy(g)
+    }
+}
+
+test "vblank irq reaches the user handler and returns to interrupted code" {
+    provide { Mem, std.Unsafe } {
+        let rom: Vec<u8> = Vec.filled(65536, 0)
+        // 08000000: mov r0,#42 ; 08000004: b .
+        rom[0] = 0x2A; rom[1] = 0x00; rom[2] = 0xA0; rom[3] = 0xE3
+        rom[4] = 0xFE; rom[5] = 0xFF; rom[6] = 0xFF; rom[7] = 0xEA
+        let g = start(rom)
+        // Handler at 0x02000000 (ARM):
+        //   mov r0,#0x02000000 ; mov r1,#0x55 ; str r1,[r0,#0x100]
+        //   mov r0,#0x04000000 ; add r0,r0,#0x200 ; mov r1,#1 ; strh r1,[r0,#2] ; bx lr
+        write32(g, 0x02000000, 0xE3A00402)
+        write32(g, 0x02000004, 0xE3A01055)
+        write32(g, 0x02000008, 0xE5801100)
+        write32(g, 0x0200000C, 0xE3A00301)
+        write32(g, 0x02000010, 0xE2800C02)
+        write32(g, 0x02000014, 0xE3A01001)
+        write32(g, 0x02000018, 0xE1C010B2)
+        write32(g, 0x0200001C, 0xE12FFF1E)
+        write32(g, 0x03007FFC, 0x02000000)
+        io_write16(g, R_IE, 1)
+        io_write16(g, R_IME, 1)
+        let stat = io_read16(g, R_DISPSTAT)
+        io_write16(g, R_DISPSTAT, stat | 8)
+        let _ = run_frame(g)
+        // Handler ran, cleared the interrupt, and the interrupted code resumed with r0 intact.
+        assert read32(g, 0x02000100) == 0x55
+        assert rget(g, 0) == 42
+        assert (io_read16(g, R_IF) & 1) == 0
+        destroy(g)
+    }
+}
+
+test "flash chip identifies as 1Mbit Sanyo to the game library" {
+    provide { Mem, std.Unsafe } {
+        // A tiny ROM carrying the FLASH1M_V signature triggers 128K flash setup.
+        let rom: Vec<u8> = Vec.filled(1024, 0)
+        rom[16] = 0x46; rom[17] = 0x4C; rom[18] = 0x41; rom[19] = 0x53; rom[20] = 0x48; rom[21] = 0x31; rom[22] = 0x4D; rom[23] = 0x5F; rom[24] = 0x56
+        let g = start(rom)
+        assert g.save_kind == SAVE_FLASH128
+        // Unlock + ID command, as the cartridge library writes it.
+        cart_write(g, 0x5555, 1, 0xAA)
+        cart_write(g, 0x2AAA, 1, 0x55)
+        cart_write(g, 0x5555, 1, 0x90)
+        let maker = cart_read(g, 0, 1)
+        let device = cart_read(g, 1, 1)
+        assert maker == 0x62
+        assert device == 0x13
+        // Exit ID mode.
+        cart_write(g, 0x5555, 1, 0xAA)
+        cart_write(g, 0x2AAA, 1, 0x55)
+        cart_write(g, 0x5555, 1, 0xF0)
+        assert cart_read(g, 0, 1) == 0xFF
+        destroy(g)
+    }
+}
+
+test "sin and cos helper covers quadrant boundaries" {
+    provide { Mem, std.Unsafe } {
+        let g = start(tiny_rom())
+        assert sin_cos16(0).0 == 0
+        assert sin_cos16(0).1 == 256
+        assert sin_cos16(0x4000).0 == 256
+        assert sin_cos16(0x4000).1 == 0
+        assert sin_cos16(0x8000).0 == 0
+        assert sin_cos16(0x8000).1 == -256
+        assert sin_cos16(0xC000).0 == -256
+        assert sin_cos16(0xC000).1 == 0
+        destroy(g)
+    }
+}
+
+test "thumb neg uses the source register and sets flags" {
+    provide { Mem, std.Unsafe } {
+        let rom: Vec<u8> = Vec.filled(64, 0)
+        let g = start(rom)
+        write16(g, 0x03001000, 0x4248)
+        cpsr_set_raw(g, 0x3F)
+        rset(g, 0, 2)
+        rset(g, 1, 0)
+        rset(g, 15, 0x03001004)
+        thumb_step(g)
+        // negs r0, r1 -> r0 = 0 - 0 = 0, Z set
+        assert rget(g, 0) == 0
+        assert (g.cpsr.read() & FLAG_Z) != 0
+        destroy(g)
+    }
+}
+
+test "dma 32-bit immediate transfer copies full words" {
+    provide { Mem, std.Unsafe } {
+        let g = start(tiny_rom())
+        write32(g, 0x02000000, 0x11223344)
+        write32(g, 0x02000004, 0x55667788)
+        write32(g, 0x02000008, 0x99AABBCC)
+        write32(g, 0x0200000C, 0xDDEEFF00)
+        write32(g, 0x02001000, 0)
+        write32(g, 0x02001004, 0)
+        write32(g, 0x02001008, 0)
+        write32(g, 0x0200100C, 0)
+        io_write32(g, 0x0D4, 0x02000000)
+        io_write32(g, 0x0D8, 0x02001000)
+        // count=4, enable | 32-bit | immediate
+        io_write32(g, 0x0DC, 0x84000004)
+        assert read32(g, 0x02001000) == 0x11223344
+        assert read32(g, 0x02001004) == 0x55667788
+        assert read32(g, 0x02001008) == 0x99AABBCC
+        assert read32(g, 0x0200100C) == 0xDDEEFF00
+        assert (io_read16(g, 0x0DE) & 0x8000) == 0
+        destroy(g)
+    }
+}
+
+test "dma waits for vblank trigger when timing is vblank" {
+    provide { Mem, std.Unsafe } {
+        let g = start(tiny_rom())
+        write32(g, 0x02000000, 0xCAFEBABE)
+        write32(g, 0x02001000, 0)
+        io_write32(g, 0x0D4, 0x02000000)
+        io_write32(g, 0x0D8, 0x02001000)
+        // count=1, enable | 32-bit | vblank timing (1 << 12)
+        io_write32(g, 0x0DC, 0x94000001)
+        assert read32(g, 0x02001000) == 0
+        dma_trigger(g, 1)
+        assert read32(g, 0x02001000) == 0xCAFEBABE
+        destroy(g)
+    }
+}
+
+test "cpuset 32-bit fixed source fills words" {
+    provide { Mem, std.Unsafe } {
+        let g = start(tiny_rom())
+        write32(g, 0x02000000, 0xAABBCCDD)
+        write32(g, 0x02000200, 0)
+        write32(g, 0x02000204, 0)
+        write32(g, 0x02000208, 0)
+        write32(g, 0x0200020C, 0)
+        swi_cpuset(g, 0x02000000, 0x02000200, 0x05000004)
+        assert read32(g, 0x02000200) == 0xAABBCCDD
+        assert read32(g, 0x02000204) == 0xAABBCCDD
+        assert read32(g, 0x02000208) == 0xAABBCCDD
+        assert read32(g, 0x0200020C) == 0xAABBCCDD
+        destroy(g)
+    }
+}
+
+test "lz77 vram variant writes packed bytes" {
+    provide { Mem, std.Unsafe } {
+        let rom: Vec<u8> = Vec.filled(1024, 0)
+        // Header: type 1, size 8; flag byte 0 (8 literals) then 01..08.
+        rom[0x100] = 0x10; rom[0x101] = 0x08; rom[0x102] = 0x00; rom[0x103] = 0x00
+        rom[0x104] = 0x00
+        let i: u64 = 0
+        while i < 8 { rom[0x105 + i] = (i + 1).to_u8(); i += 1 }
+        let g = start(rom)
+        rset(g, 0, 0x08000100)
+        rset(g, 1, 0x06000000)
+        hle_swi(g, 0x12, 0, false)
+        assert read8(g, 0x06000000) == 0x01
+        assert read8(g, 0x06000001) == 0x02
+        assert read16(g, 0x06000000) == 0x0201
+        assert read16(g, 0x06000002) == 0x0403
+        assert read16(g, 0x06000006) == 0x0807
+        destroy(g)
+    }
+}

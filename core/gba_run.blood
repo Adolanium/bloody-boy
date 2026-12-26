@@ -1,0 +1,196 @@
+namespace bba.core
+
+pub const NEVER: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// Recomputes the earliest pending event (PPU sub-event, audio sample, or timer overflow).
+@overflow(wrap)
+pub fn reschedule(g: Gba) needs { std.Unsafe } {
+    let n = g.ppu_next.read()
+    let a = g.audio_next.read()
+    if a < n { n = a }
+    let i: u64 = 4
+    while i < 8 {
+        let t = g.timers.read_at(i)
+        if t < n { n = t }
+        i += 1
+    }
+    g.next.write(n)
+}
+
+/// Brings the emulated machine to its power-on state, ready to execute the cartridge.
+@overflow(wrap)
+pub fn reset(g: Gba) -> u32 needs { std.Unsafe } {
+    // CPU registers and banks.
+    let i: u32 = 0
+    while i < 16 { rset(g, i, 0); i += 1 }
+    let b: u32 = 0
+    while b < 6 {
+        g.bsp.write_at(b.to_u64(), 0)
+        g.blr.write_at(b.to_u64(), 0)
+        g.spsr.write_at(b.to_u64(), 0)
+        b += 1
+    }
+    let f: u32 = 0
+    while f < 5 { g.bfiq.write_at(f.to_u64(), 0); f += 1 }
+    g.bsp.write_at(2, 0x03007FA0) // IRQ stack
+    g.bsp.write_at(3, 0x03007FE0) // Supervisor stack
+    rset(g, 13, 0x03007F00)
+    cpsr_set_raw(g, MODE_SYS)
+    rset(g, 15, 0x08000008)
+
+    g.now.write(0)
+    g.ppu_next.write(0)
+    g.audio_next.write(512)
+    g.ppu_phase.write(0)
+    g.line.write(0)
+    g.halted.write(0)
+    g.halt_mode.write(0)
+    g.iw_mask.write(0)
+    g.keyinput.write(0)
+    g.frame.write(0)
+    g.audio_len.write(0)
+    g.audio_on.write(1)
+    g.open_bus.write(0)
+    g.hblank.write(0)
+    g.dirty.write(0)
+
+    // Clear memories to the BIOS's post-boot state.
+    let k: u64 = 0
+    while k < 0x40000 { g.ewram.write_at(k, 0); k += 1 }
+    k = 0
+    while k < 0x8000 { g.iwram.write_at(k, 0); k += 1 }
+    k = 0
+    while k < 0x400 { g.pal.write_at(k, 0xFF); k += 1 } // all white (0x7FFF)
+    k = 0
+    while k < 0x18000 { g.vram.write_at(k, 0); k += 1 }
+    k = 0
+    while k < 0x400 { g.oam.write_at(k, 0); k += 1 }
+    k = 0
+    while k < 0x400 { g.io.write_at(k, 0); k += 1 }
+
+    io_w16(g, R_DISPCNT.to_u64(), 0x0080) // forced blank, mode 0
+    io_w16(g, R_SOUNDBIAS.to_u64(), 0x0200)
+    io_w(g, R_POSTFLG.to_u64(), 1)
+
+    let _ = timers_reset(g)
+    let _ = dma_reset(g)
+    let _ = apu_reset(g)
+    let _ = ppu_reset(g)
+    reschedule(g)
+    cart_reset(g)
+    rom_header_fix(g)
+    g.save_kind
+}
+
+/// Some images have an entry point other than 0x08000000; Game Boy Advance cartridges always start there.
+@overflow(wrap)
+fn rom_header_fix(g: Gba) needs { std.Unsafe } {
+    let _ = g
+}
+
+/// Processes every event whose time has arrived. Returns true if the PPU finished a frame.
+@overflow(wrap)
+pub fn advance_events(g: Gba) -> bool needs { std.Unsafe } {
+    let framed = false
+    while g.next.read() <= g.now.read() {
+        let n = g.next.read()
+        if g.ppu_next.read() <= n {
+            if ppu_event(g) { framed = true }
+        } else if g.audio_next.read() <= n {
+            apu_step(g)
+        } else {
+            timers_catch_up(g)
+        }
+        reschedule(g)
+    }
+    framed
+}
+
+/// Runs the CPU and peripherals until one full video frame has been completed. Returns cycles elapsed.
+@overflow(wrap)
+pub fn run_frame(g: Gba) -> u64 needs { std.Unsafe } {
+    let start_cycle = g.now.read()
+    let target = g.frame.read() + 1
+    while g.frame.read() < target {
+        if g.halted.read() != 0 {
+            let iflags = io_r16(g, R_IF.to_u64())
+            let ie = io_r16(g, R_IE.to_u64())
+            let mode = g.halt_mode.read()
+            let wake = if mode == 2 { (iflags & g.iw_mask.read()) != 0 } else { (iflags & ie & 0x3FFF) != 0 }
+            if wake {
+                g.halted.write(0)
+                g.halt_mode.write(0)
+            } else {
+                // Sleep until the next scheduled event wakes the system.
+                let nxt = if g.next.read() == NEVER { g.now.read() + 1232 } else { g.next.read() }
+                if nxt > g.now.read() { g.now.write(nxt) }
+                let _ = advance_events(g)
+                continue
+            }
+        }
+        if check_irq(g) { continue }
+        if (g.cpsr.read() & CPSR_T) != 0 { thumb_step(g) } else { arm_step(g) }
+        if g.now.read() >= g.next.read() { let _ = advance_events(g) }
+    }
+    g.now.read() - start_cycle
+}
+
+@overflow(wrap)
+pub fn audio_frames(g: Gba) -> u32 needs { std.Unsafe } { g.audio_len.read() }
+
+@overflow(wrap)
+pub fn audio_take(g: Gba) -> std.ffi.MutPtr<i16> needs { std.Unsafe } { g.audio_buf }
+
+@overflow(wrap)
+pub fn audio_mark_clear(g: Gba) needs { std.Unsafe } { g.audio_len.write(0) }
+
+@overflow(wrap)
+pub fn set_audio_enabled(g: Gba, on: bool) needs { std.Unsafe } { g.audio_on.write(if on { 1 } else { 0 }) }
+
+@overflow(wrap)
+pub fn frame_count(g: Gba) -> u32 needs { std.Unsafe } { g.frame.read() }
+
+/// Allocates the machine, detects the save hardware, and resets it with the given ROM image.
+@overflow(wrap)
+pub fn start(rom: [u8]) -> Gba needs { Mem, std.Unsafe } {
+    let g0 = create(rom)
+    if g0.arena == 0 { return g0 }
+    let g1 = cart_setup(g0)
+    let _ = reset(g1)
+    g1
+}
+
+@overflow(wrap)
+pub fn run_frames(g: Gba, frames: u32) needs { std.Unsafe } {
+    let i: u32 = 0
+    while i < frames {
+        let _ = run_frame(g)
+        i += 1
+    }
+}
+
+@overflow(wrap)
+pub fn loaded_rom_size(g: Gba) -> u32 { g.rom_mask + 1 }
+
+/// Executes a single CPU instruction (including pending interrupts and events). Used by tracing and tests.
+@overflow(wrap)
+pub fn step_instruction(g: Gba) needs { std.Unsafe } {
+    if g.halted.read() != 0 {
+        let iflags = io_r16(g, R_IF.to_u64())
+        let ie = io_r16(g, R_IE.to_u64())
+        let mode = g.halt_mode.read()
+        let wake = if mode == 2 { (iflags & g.iw_mask.read()) != 0 } else { (iflags & ie & 0x3FFF) != 0 }
+        if wake {
+            g.halted.write(0)
+            g.halt_mode.write(0)
+        } else {
+            let nxt = if g.next.read() == NEVER { g.now.read() + 1232 } else { g.next.read() }
+            if nxt > g.now.read() { g.now.write(nxt) }
+            let _ = advance_events(g)
+            return
+        }
+    }
+    if check_irq(g) { return }
+    if (g.cpsr.read() & CPSR_T) != 0 { thumb_step(g) } else { arm_step(g) }
+    if g.now.read() >= g.next.read() { let _ = advance_events(g) }
+}

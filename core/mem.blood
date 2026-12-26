@@ -1,0 +1,162 @@
+namespace bba.core
+
+@inline(always)
+@overflow(wrap)
+pub fn vram_map(off: u32) -> u64 {
+    if off >= 0x18000 { (off - 0x8000).to_u64() } else { off.to_u64() }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn read8(g: Gba, addr: u32) -> u32 needs { std.Unsafe } {
+    let a = addr & 0x0FFFFFFF
+    let rg = a >> 24
+    let low = a & 0x00FFFFFF
+    match rg {
+        0 => g.bios.read_at((low & 0x3FFF).to_u64()).to_u32()
+        2 => g.ewram.read_at((low & 0x3FFFF).to_u64()).to_u32()
+        3 => g.iwram.read_at((low & 0x7FFF).to_u64()).to_u32()
+        4 => io_read8(g, low & 0x3FF)
+        5 => g.pal.read_at((low & 0x3FF).to_u64()).to_u32()
+        6 => g.vram.read_at(vram_map(low & 0x1FFFF)).to_u32()
+        7 => g.oam.read_at((low & 0x3FF).to_u64()).to_u32()
+        8 | 9 | 10 | 11 | 12 | 13 => g.rom.read_at(((low & 0x01FFFFFF) & g.rom_mask).to_u64()).to_u32()
+        14 | 15 => cart_read(g, low, 1)
+        _ => g.open_bus.read() & 0xFF
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn read16(g: Gba, addr: u32) -> u32 needs { std.Unsafe } {
+    let a = (addr & 0x0FFFFFFF) & 0xFFFFFFFE
+    let rg = a >> 24
+    let low = a & 0x00FFFFFF
+    match rg {
+        0 => le16(g.bios, (low & 0x3FFE).to_u64())
+        2 => le16(g.ewram, (low & 0x3FFFE).to_u64())
+        3 => le16(g.iwram, (low & 0x7FFE).to_u64())
+        4 => io_read16(g, low & 0x3FE),
+        5 => le16(g.pal, (low & 0x3FE).to_u64())
+        6 => { let o = vram_map(low & 0x1FFFE); le16(g.vram, o) }
+        7 => le16(g.oam, (low & 0x3FE).to_u64())
+        8 | 9 | 10 | 11 | 12 | 13 => { let o = (low & 0x01FFFFFE) & g.rom_mask; le16(g.rom, o.to_u64()) }
+        14 | 15 => cart_read(g, low & 0x1FFFE, 2)
+        _ => g.open_bus.read() & 0xFFFF
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn read32(g: Gba, addr: u32) -> u32 needs { std.Unsafe } {
+    let a = (addr & 0x0FFFFFFF) & 0xFFFFFFFC
+    let rg = a >> 24
+    let low = a & 0x00FFFFFF
+    match rg {
+        0 => le32(g.bios, (low & 0x3FFC).to_u64())
+        2 => le32(g.ewram, (low & 0x3FFFC).to_u64())
+        3 => le32(g.iwram, (low & 0x7FFC).to_u64())
+        4 => {
+            let o = low & 0x3FC
+            io_read16(g, o) | (io_read16(g, o + 2) << 16)
+        }
+        5 => le32(g.pal, (low & 0x3FC).to_u64())
+        6 => { let o = vram_map(low & 0x1FFFC); le32(g.vram, o) }
+        7 => le32(g.oam, (low & 0x3FC).to_u64())
+        8 | 9 | 10 | 11 | 12 | 13 => { let o = (low & 0x01FFFFFC) & g.rom_mask; le32(g.rom, o.to_u64()) }
+        14 | 15 => cart_read(g, low & 0x1FFFC, 4)
+        _ => g.open_bus.read()
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn write8(g: Gba, addr: u32, value: u32) needs { std.Unsafe } {
+    let a = addr & 0x0FFFFFFF
+    let rg = a >> 24
+    let low = a & 0x00FFFFFF
+    let v = value & 0xFF
+    match rg {
+        2 => g.ewram.write_at((low & 0x3FFFF).to_u64(), v.to_u8())
+        3 => g.iwram.write_at((low & 0x7FFF).to_u64(), v.to_u8())
+        4 => io_write8(g, low & 0x3FF, v)
+        5 => g.pal.write_at((low & 0x3FF).to_u64(), v.to_u8())
+        6 => g.vram.write_at(vram_map(low & 0x1FFFF), v.to_u8())
+        7 => g.oam.write_at((low & 0x3FF).to_u64(), v.to_u8())
+        14 | 15 => cart_write(g, low, 1, v)
+        _ => ()
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn write16(g: Gba, addr: u32, value: u32) needs { std.Unsafe } {
+    let a = (addr & 0x0FFFFFFF) & 0xFFFFFFFE
+    let rg = a >> 24
+    let low = a & 0x00FFFFFF
+    let v = value & 0xFFFF
+    match rg {
+        2 => put16(g.ewram, (low & 0x3FFFE).to_u64(), v)
+        3 => put16(g.iwram, (low & 0x7FFE).to_u64(), v)
+        4 => io_write16(g, low & 0x3FE, v)
+        5 => put16(g.pal, (low & 0x3FE).to_u64(), v)
+        6 => { let o = vram_map(low & 0x1FFFE); put16(g.vram, o, v) }
+        7 => put16(g.oam, (low & 0x3FE).to_u64(), v)
+        14 | 15 => cart_write(g, low & 0x1FFFE, 2, v)
+        _ => ()
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn write32(g: Gba, addr: u32, value: u32) needs { std.Unsafe } {
+    let a = (addr & 0x0FFFFFFF) & 0xFFFFFFFC
+    let rg = a >> 24
+    let low = a & 0x00FFFFFF
+    match rg {
+        2 => put32(g.ewram, (low & 0x3FFFC).to_u64(), value)
+        3 => put32(g.iwram, (low & 0x7FFC).to_u64(), value)
+        4 => io_write32(g, low & 0x3FC, value)
+        5 => put32(g.pal, (low & 0x3FC).to_u64(), value)
+        6 => { let o = vram_map(low & 0x1FFFC); put32(g.vram, o, value) }
+        7 => put32(g.oam, (low & 0x3FC).to_u64(), value)
+        14 | 15 => cart_write(g, low & 0x1FFFC, 4, value)
+        _ => ()
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn le16(p: std.ffi.MutPtr<u8>, off: u64) -> u32 needs { std.Unsafe } {
+    p.read_at(off).to_u32() | (p.read_at(off + 1).to_u32() << 8)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn le32(p: std.ffi.MutPtr<u8>, off: u64) -> u32 needs { std.Unsafe } {
+    p.read_at(off).to_u32() | (p.read_at(off + 1).to_u32() << 8) | (p.read_at(off + 2).to_u32() << 16) | (p.read_at(off + 3).to_u32() << 24)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn put16(p: std.ffi.MutPtr<u8>, off: u64, v: u32) needs { std.Unsafe } {
+    p.write_at(off, (v & 0xFF).to_u8())
+    p.write_at(off + 1, ((v >> 8) & 0xFF).to_u8())
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn put32(p: std.ffi.MutPtr<u8>, off: u64, v: u32) needs { std.Unsafe } {
+    p.write_at(off, (v & 0xFF).to_u8())
+    p.write_at(off + 1, ((v >> 8) & 0xFF).to_u8())
+    p.write_at(off + 2, ((v >> 16) & 0xFF).to_u8())
+    p.write_at(off + 3, ((v >> 24) & 0xFF).to_u8())
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn peek16(g: Gba, off: u64) -> u32 needs { std.Unsafe } { le16(g.io, off) }
+
+@inline(always)
+@overflow(wrap)
+pub fn peek32(g: Gba, off: u64) -> u32 needs { std.Unsafe } { le32(g.io, off) }

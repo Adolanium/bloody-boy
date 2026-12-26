@@ -1,0 +1,8 @@
+Package {
+    name: "bba.core"
+    version: "0.1.0"
+    ffi: Ffi {
+        symbols: ["VirtualAlloc", "VirtualFree"]
+        windows: Link { libs: ["kernel32"] }
+    }
+}

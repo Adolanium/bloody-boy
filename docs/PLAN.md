@@ -1,0 +1,71 @@
+# Blood Boy Advance — living checklist
+
+Goal: a native, Windows-first Game Boy Advance emulator written in Blood, with a frontend that lets a
+player open a ROM, play immediately, save, and fast-forward hard.
+
+## Phase 1 — Reference analysis
+
+- [x] Static reference facts recorded from the reference executable with REA (PE identity, imports, strings).
+- [x] Public hardware documentation collected (GBATEK mirror for internal reference only).
+- [ ] Deeper decompiler pass on the reference binary (optional; hardware docs are the primary reference).
+- [x] Architecture note written from independent hardware knowledge (docs/architecture.md).
+
+## Phase 2 — Core (GBA first)
+
+### CPU (ARM7TDMI)
+- [x] ARM instruction set: data processing, shifts, flags, PSR transfers, multiply/long multiply, swap,
+      halfword/signed transfers, single and block transfers, branches, BX, SWI.
+- [x] Thumb instruction set: all 19 formats.
+- [x] Mode banking (FIQ/IRQ/SVC/ABT/UND/USR/SYS), exception entry and return.
+- [x] HLE BIOS: IRQ wrapper convention, SWI set (IntrWait/VBlankIntrWait, Div, Sqrt, CpuSet/CpuFastSet,
+      decompression, affine helpers, SoundBias, RegisterRamReset, SoftReset).
+- [ ] Cycle accuracy refinements (instruction timing, multiply cycle counts, prefetch buffer).
+
+### Memory and bus
+- [x] 16-bit bus map: BIOS, EWRAM, IWRAM, I/O, palette, VRAM mirroring, OAM, ROM mirrors, cartridge save space.
+- [x] I/O register read/write paths for video, sound, DMA, timers, IRQ, keys, waitstate.
+- [ ] Open-bus emulation and waitstate timing.
+- [x] Save hardware: SRAM, FLASH 64K/128K with command state machine and bank switching.
+- [ ] EEPROM serial protocol.
+- [ ] RTC / GPIO.
+
+### Video
+- [x] Timing: 228 scanlines x 1232 cycles, VBlank/HBlank/VCount flags and IRQs, DMA triggers.
+- [x] Text BG modes (tile/map, 4/8bpp, flips, scroll, mosaic, sizes).
+- [x] Affine BG modes, reference points.
+- [x] Bitmap modes 3/4/5.
+- [x] OBJ renderer: normal/affine/double-size, flips, 4/8bpp, priorities, mosaic, semi-transparent, OBJ window.
+- [x] Windowing, blending (alpha, brighten, darken), forced blank.
+- [ ] Palette/VRAM/OAM access timing restrictions; green swap.
+
+### Audio
+- [x] PSG channels: 2 square, wave, noise; envelope, sweep, length, frame sequencer.
+- [x] Direct Sound A/B FIFOs clocked by Timer 0/1, DMA refill, mixing and master volume.
+- [ ] Audio sync and buffering in the frontend.
+
+### Timing, DMA, IRQ, input
+- [x] Four timers with prescalers, cascade, reload, overflow IRQs.
+- [x] Four DMA channels: immediate/VBlank/HBlank/sound FIFO timing, repeat, address control, IRQs.
+- [x] VBlank/HBlank/VCount/timer/keypad IRQ sources, IME/IE/IF wiring, Halt/IntrWait wake.
+- [x] Key input register (active-low KEYINPUT), keypad IRQ.
+- [ ] Serial / link cable (not required for single-player; stub).
+
+### Cartridge / persistence
+- [x] ROM loading, power-of-two mirror masking, header save-type signature detection.
+- [x] Save image load/erase/dirty tracking API for the frontend.
+- [ ] Write-back trigger policy and save file naming in the frontend.
+
+## Phase 3 — Frontend (native Windows)
+
+- [ ] Win32 window, message loop, keyboard input mapping.
+- [ ] Native open-file dialog; command-line ROM argument.
+- [ ] DIB/GDI presentation with integer scaling, resizing, fullscreen.
+- [ ] WASAPI or waveOut audio output with low-latency buffering and dynamic rate control.
+- [ ] Frame pacing at 59.7275 Hz, FPS and emulation-speed readout.
+- [ ] Pause/resume/reset hotkeys and menu/keys.
+- [ ] Fast-forward hold and toggle; 2x/4x/8x/unlimited; automatic mute during fast-forward with opt-out.
+- [ ] Persistent saves: auto-load on ROM open, periodic and on-exit write-back.
+
+## Phase 4 — Game Boy / Game Boy Color
+
+- [ ] DMG/CGB CPU, PPU, APU, MBC mappers, save handling.

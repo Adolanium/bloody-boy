@@ -1,0 +1,285 @@
+namespace bba.core
+
+@overflow(wrap)
+fn sc_get(g: Gba, off: u64) -> u32 needs { std.Unsafe } {
+    g.scratch.read_at(off).to_u32() | (g.scratch.read_at(off + 1).to_u32() << 8) | (g.scratch.read_at(off + 2).to_u32() << 16) | (g.scratch.read_at(off + 3).to_u32() << 24)
+}
+
+@overflow(wrap)
+fn sc_set(g: Gba, off: u64, v: u32) needs { std.Unsafe } {
+    g.scratch.write_at(off, (v & 0xFF).to_u8())
+    g.scratch.write_at(off + 1, ((v >> 8) & 0xFF).to_u8())
+    g.scratch.write_at(off + 2, ((v >> 16) & 0xFF).to_u8())
+    g.scratch.write_at(off + 3, ((v >> 24) & 0xFF).to_u8())
+}
+
+/// Fills the save backing store with erased-flash value 0xFF.
+@overflow(wrap)
+pub fn save_erase_all(g: Gba) needs { std.Unsafe } {
+    let i: u64 = 0
+    while i < 0x20000 {
+        g.save.write_at(i, 0xFF)
+        i += 1
+    }
+    g.dirty.write(0)
+}
+
+/// Copies a persistent save image into the core. Missing trailing bytes stay 0xFF.
+@overflow(wrap)
+pub fn load_save(g: Gba, bytes: [u8]) needs { std.Unsafe } {
+    save_erase_all(g)
+    let n: u64 = std.num.min(bytes.len(), g.save_len.to_u64())
+    let i: u64 = 0
+    while i < n {
+        g.save.write_at(i, bytes[i])
+        i += 1
+    }
+    g.dirty.write(0)
+}
+
+@overflow(wrap)
+pub fn save_view_len(g: Gba) -> u64 { g.save_len.to_u64() }
+
+/// Finds a literal signature in the cartridge ROM.
+@overflow(wrap)
+fn rom_has(g: Gba, sig: str) -> bool needs { std.Unsafe } {
+    let n = sig.len()
+    let total = (g.rom_mask + 1).to_u64()
+    if n == 0 || total < n { return false }
+    let first = sig.byte(0)
+    let i: u64 = 0
+    while i + n <= total {
+        if g.rom.read_at(i) == first {
+            let j: u64 = 1
+            let ok = true
+            while j < n {
+                if g.rom.read_at(i + j) != sig.byte(j) { ok = false; break }
+                j += 1
+            }
+            if ok { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+/// Picks the save hardware from the cartridge's library signatures.
+@overflow(wrap)
+pub fn detect_save(g: Gba) -> u32 needs { std.Unsafe } {
+    if rom_has(g, "FLASH1M_V") { return SAVE_FLASH128 }
+    if rom_has(g, "FLASH_V") { return SAVE_FLASH64 }
+    if rom_has(g, "EEPROM_V") { return SAVE_EEPROM }
+    if rom_has(g, "SRAM_V") { return SAVE_SRAM }
+    SAVE_SRAM
+}
+
+@overflow(wrap)
+pub fn cart_setup(g: Gba) -> Gba needs { std.Unsafe } {
+    let k = detect_save(g)
+    let out = g
+    out.save_kind = k
+    out.save_len = if k == SAVE_FLASH128 { 0x20000 } else if k == SAVE_FLASH64 { 0x10000 } else if k == SAVE_EEPROM { 0x2000 } else { 0x8000 }
+    save_erase_all(out)
+    out
+}
+
+@inline(always)
+@overflow(wrap)
+fn save_index(g: Gba, off: u32) -> u64 needs { std.Unsafe } {
+    if g.save_kind == SAVE_FLASH128 {
+        let bank = sc_get(g, SC_FLASH_BANK) & 1
+        ((bank << 16) | (off & 0xFFFF)).to_u64()
+    } else {
+        (off & (g.save_len - 1)).to_u64()
+    }
+}
+
+@overflow(wrap)
+pub fn cart_read(g: Gba, low: u32, width: u32) -> u32 needs { std.Unsafe } {
+    let k = g.save_kind
+    if k == SAVE_SRAM {
+        let v: u32 = 0
+        let i: u32 = 0
+        while i < width {
+            v |= g.save.read_at(((low + i) & 0x7FFF).to_u64()).to_u32() << (i * 8)
+            i += 1
+        }
+        return v
+    }
+    if k == SAVE_FLASH64 || k == SAVE_FLASH128 {
+        let mode = sc_get(g, SC_FLASH_MODE)
+        if mode == FLASH_READ_ID {
+            // JEDEC-style ID bytes: maker at +0, device at +1.
+            // 128K (1Mbit) Sanyo LE26FV10N1TS: 0x62 0x13 -> 0x1362.
+            // 64K (512Kbit) SST 39VF512: 0xBF 0xD4 -> 0xD4BF.
+            let id = if (low & 1) == 0 { if k == SAVE_FLASH128 { 0x62 } else { 0xBF } } else { if k == SAVE_FLASH128 { 0x13 } else { 0xD4 } }
+            return id
+        }
+        let v: u32 = 0
+        let i: u32 = 0
+        while i < width {
+            let byte = if mode == FLASH_READ_ARRAY { g.save.read_at(save_index(g, low + i)).to_u32() } else { 0xFF }
+            v |= byte << (i * 8)
+            i += 1
+        }
+        return v
+    }
+    if k == SAVE_EEPROM {
+        // EEPROM is a serial device; the data line reads as 1 when idle.
+        return 1
+    }
+    0xFF
+}
+
+pub const FLASH_READ_ARRAY: u32 = 0
+pub const FLASH_UNLOCK1: u32 = 1
+pub const FLASH_UNLOCK2: u32 = 2
+pub const FLASH_CMD: u32 = 3
+pub const FLASH_PROGRAM: u32 = 4
+pub const FLASH_ERASE_SETUP: u32 = 5
+pub const FLASH_ERASE_U1: u32 = 6
+pub const FLASH_ERASE_U2: u32 = 7
+pub const FLASH_ERASE_CMD: u32 = 8
+pub const FLASH_READ_ID: u32 = 9
+pub const FLASH_BANK: u32 = 10
+
+@inline(always)
+@overflow(wrap)
+fn is_unlock_addr(addr: u32) -> bool {
+    let a = addr & 0xFFFF
+    a == 0x5555 || a == 0x0AAA || a == 0x0555
+}
+
+@inline(always)
+@overflow(wrap)
+fn is_unlock2_addr(addr: u32) -> bool {
+    let a = addr & 0xFFFF
+    a == 0x2AAA || a == 0x0555
+}
+
+@overflow(wrap)
+fn flash_command(g: Gba, cmd: u32, addr: u32) needs { std.Unsafe } {
+    match cmd {
+        0x90 => sc_set(g, SC_FLASH_MODE, FLASH_READ_ID)
+        0xF0 => sc_set(g, SC_FLASH_MODE, FLASH_READ_ARRAY)
+        0xA0 => sc_set(g, SC_FLASH_MODE, FLASH_PROGRAM)
+        0x80 => sc_set(g, SC_FLASH_MODE, FLASH_ERASE_SETUP)
+        0xB0 => sc_set(g, SC_FLASH_MODE, FLASH_BANK)
+        0x30 => {
+            if g.save_kind == SAVE_FLASH64 || g.save_kind == SAVE_FLASH128 {
+                let base = save_index(g, addr) & ~0xFFFu64
+                let i: u64 = 0
+                while i < 0x1000 {
+                    g.save.write_at(base + i, 0xFF)
+                    i += 1
+                }
+                g.dirty.write(1)
+            }
+            sc_set(g, SC_FLASH_MODE, FLASH_READ_ARRAY)
+        }
+        0x10 => {
+            if g.save_kind == SAVE_FLASH64 || g.save_kind == SAVE_FLASH128 {
+                let n = g.save_len.to_u64()
+                let i: u64 = 0
+                while i < n { g.save.write_at(i, 0xFF); i += 1 }
+                g.dirty.write(1)
+            }
+            sc_set(g, SC_FLASH_MODE, FLASH_READ_ARRAY)
+        }
+        _ => sc_set(g, SC_FLASH_MODE, FLASH_READ_ARRAY)
+    }
+}
+
+@overflow(wrap)
+fn flash_write(g: Gba, low: u32, value: u32) needs { std.Unsafe } {
+    let addr = low & 0x1FFFF
+    let v = value & 0xFF
+    let mode = sc_get(g, SC_FLASH_MODE)
+    match mode {
+        FLASH_READ_ARRAY => {
+            if v == 0xAA && is_unlock_addr(addr) { sc_set(g, SC_FLASH_MODE, FLASH_UNLOCK1) }
+        }
+        FLASH_UNLOCK1 => {
+            if v == 0x55 && is_unlock2_addr(addr) { sc_set(g, SC_FLASH_MODE, FLASH_UNLOCK2) }
+            else { sc_set(g, SC_FLASH_MODE, FLASH_READ_ARRAY) }
+        }
+        FLASH_UNLOCK2 => {
+            if is_unlock_addr(addr) { flash_command(g, v, addr) }
+            else { sc_set(g, SC_FLASH_MODE, FLASH_READ_ARRAY) }
+        }
+        FLASH_CMD => flash_command(g, v, addr)
+        FLASH_PROGRAM => {
+            g.save.write_at(save_index(g, addr), v.to_u8())
+            g.dirty.write(1)
+            sc_set(g, SC_FLASH_MODE, FLASH_READ_ARRAY)
+        }
+        FLASH_ERASE_SETUP => {
+            if v == 0x30 {
+                sc_set(g, SC_FLASH_MODE, FLASH_ERASE_CMD)
+            } else if v == 0x10 {
+                flash_command(g, 0x10, addr)
+            } else if v == 0xAA && is_unlock_addr(addr) {
+                sc_set(g, SC_FLASH_MODE, FLASH_ERASE_U1)
+            } else {
+                sc_set(g, SC_FLASH_MODE, FLASH_READ_ARRAY)
+            }
+        }
+        FLASH_ERASE_U1 => {
+            if v == 0x55 && is_unlock2_addr(addr) { sc_set(g, SC_FLASH_MODE, FLASH_ERASE_U2) }
+            else { sc_set(g, SC_FLASH_MODE, FLASH_READ_ARRAY) }
+        }
+        FLASH_ERASE_U2 => {
+            // The erase command byte (0x30 sector / 0x10 chip) is written to the
+            // target sector address, not to the unlock address.
+            flash_command(g, v, addr)
+        }
+        FLASH_ERASE_CMD => flash_command(g, v, addr),
+        FLASH_READ_ID => {
+            if v == 0xF0 { sc_set(g, SC_FLASH_MODE, FLASH_READ_ARRAY) }
+        }
+        FLASH_BANK => {
+            let bank = v & 1
+            sc_set(g, SC_FLASH_BANK, if g.save_kind == SAVE_FLASH128 { bank } else { 0 })
+            sc_set(g, SC_FLASH_MODE, FLASH_READ_ARRAY)
+        }
+        _ => sc_set(g, SC_FLASH_MODE, FLASH_READ_ARRAY)
+    }
+}
+
+@overflow(wrap)
+pub fn cart_write(g: Gba, low: u32, width: u32, value: u32) needs { std.Unsafe } {
+    let k = g.save_kind
+    if k == SAVE_SRAM {
+        let i: u32 = 0
+        while i < width {
+            g.save.write_at(((low + i) & 0x7FFF).to_u64(), ((value >> (i * 8)) & 0xFF).to_u8())
+            i += 1
+        }
+        g.dirty.write(1)
+        return
+    }
+    if k == SAVE_FLASH64 || k == SAVE_FLASH128 {
+        let i: u32 = 0
+        while i < width {
+            flash_write(g, low + i, (value >> (i * 8)) & 0xFF)
+            i += 1
+        }
+        return
+    }
+    if k == SAVE_EEPROM {
+        eeprom_write_bit(g, value & 1)
+    }
+}
+
+@overflow(wrap)
+pub fn cart_reset(g: Gba) needs { std.Unsafe } {
+    sc_set(g, SC_FLASH_MODE, FLASH_READ_ARRAY)
+    sc_set(g, SC_FLASH_BANK, 0)
+}
+
+// EEPROM serial protocol (placeholder state machine, filled in later).
+@overflow(wrap)
+fn eeprom_write_bit(g: Gba, bit: u32) needs { std.Unsafe } {
+    let _ = g
+    let _ = bit
+}

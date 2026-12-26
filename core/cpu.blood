@@ -1,0 +1,285 @@
+namespace bba.core
+
+pub const FLAG_N: u32 = 0x8000_0000
+pub const FLAG_Z: u32 = 0x4000_0000
+pub const FLAG_C: u32 = 0x2000_0000
+pub const FLAG_V: u32 = 0x1000_0000
+pub const CPSR_T: u32 = 0x20
+pub const CPSR_I: u32 = 0x80
+pub const CPSR_F: u32 = 0x40
+pub const MODE_USR: u32 = 0x10
+pub const MODE_FIQ: u32 = 0x11
+pub const MODE_IRQ: u32 = 0x12
+pub const MODE_SVC: u32 = 0x13
+pub const MODE_ABT: u32 = 0x17
+pub const MODE_UND: u32 = 0x1B
+pub const MODE_SYS: u32 = 0x1F
+
+@inline(always)
+@overflow(wrap)
+pub fn rget(g: Gba, i: u32) -> u32 needs { std.Unsafe } { g.r.read_at(i.to_u64()) }
+
+@inline(always)
+@overflow(wrap)
+pub fn rset(g: Gba, i: u32, v: u32) needs { std.Unsafe } { g.r.write_at(i.to_u64(), v) }
+
+@inline(always)
+@overflow(wrap)
+pub fn cpsr_get(g: Gba) -> u32 needs { std.Unsafe } { g.cpsr.read() }
+
+@inline(always)
+@overflow(wrap)
+pub fn cpsr_set_raw(g: Gba, v: u32) needs { std.Unsafe } { g.cpsr.write(v) }
+
+@inline(always)
+@overflow(wrap)
+pub fn thumb_mode(g: Gba) -> bool needs { std.Unsafe } { (g.cpsr.read() & CPSR_T) != 0 }
+
+@overflow(wrap)
+pub fn mode_index(mode: u32) -> u32 {
+    match mode & 0x1F {
+        0x11 => 1
+        0x12 => 2
+        0x13 => 3
+        0x17 => 4
+        0x1B => 5
+        _ => 0
+    }
+}
+
+/// Saves the current banked registers and loads the new mode's bank. r13/r14 hold the active bank.
+@overflow(wrap)
+pub fn switch_bank(g: Gba, new_mode: u32) needs { std.Unsafe } {
+    let old_idx = mode_index(g.cpsr.read() & 0x1F)
+    let new_idx = mode_index(new_mode)
+    if old_idx == new_idx { return }
+    g.bsp.write_at(old_idx.to_u64(), rget(g, 13))
+    g.blr.write_at(old_idx.to_u64(), rget(g, 14))
+    if old_idx == 1 {
+        let i: u32 = 0
+        while i < 5 {
+            g.bfiq.write_at(i.to_u64(), rget(g, 8 + i))
+            i += 1
+        }
+    }
+    rset(g, 13, g.bsp.read_at(new_idx.to_u64()))
+    rset(g, 14, g.blr.read_at(new_idx.to_u64()))
+    if new_idx == 1 {
+        let i: u32 = 0
+        while i < 5 {
+            rset(g, 8 + i, g.bfiq.read_at(i.to_u64()))
+            i += 1
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn cpsr_write(g: Gba, v: u32) needs { std.Unsafe } {
+    let new = v & 0xF000_00FF
+    let old = g.cpsr.read()
+    if (old & 0x1F) != (new & 0x1F) { switch_bank(g, new & 0x1F) }
+    g.cpsr.write(new)
+}
+
+/// Returns from an exception whose SPSR is in the current mode's slot.
+@overflow(wrap)
+pub fn restore_spsr(g: Gba) needs { std.Unsafe } {
+    let idx = mode_index(g.cpsr.read() & 0x1F)
+    let s = g.spsr.read_at(idx.to_u64())
+    cpsr_write(g, s)
+}
+
+/// Enters an exception: mode, vector, return address (as stored in LR of the new mode).
+@overflow(wrap)
+pub fn enter_exception(g: Gba, mode: u32, vector: u32, lr_value: u32) needs { std.Unsafe } {
+    let old = g.cpsr.read()
+    let idx = mode_index(mode)
+    g.spsr.write_at(idx.to_u64(), old)
+    // Switch bank before changing CPSR mode bits.
+    let newc = (old & 0xFFFF_FF00) | 0x80 | (mode & 0x1F)
+    if mode == MODE_FIQ { newc |= 0x40 }
+    // Clear T, force ARM state, disable IRQs.
+    newc &= ~CPSR_T
+    cpsr_write(g, newc)
+    rset(g, 14, lr_value)
+    rset(g, 15, vector + 8)
+}
+
+/// Takes an IRQ the way the GBA BIOS does: saves {r0-r3,r12,lr} on the IRQ stack, sets
+/// LR_irq to the BIOS return thunk (0x13C), and branches to the user handler at 0x03007FFC.
+@overflow(wrap)
+pub fn check_irq(g: Gba) -> bool needs { std.Unsafe } {
+    let cpsr = g.cpsr.read()
+    if (cpsr & CPSR_I) != 0 { return false }
+    if io_r16(g, R_IME.to_u64()) == 0 { return false }
+    let pend = io_r16(g, R_IE.to_u64()) & io_r16(g, R_IF.to_u64()) & 0x3FFF
+    if pend == 0 { return false }
+    let handler = read32(g, 0x03007FFC)
+    if handler == 0 || handler == 0xFFFF_FFFF { return false }
+    let next_addr = rget(g, 15) - (if (cpsr & CPSR_T) != 0 { 4 } else { 8 })
+    let ret = next_addr + 4
+    g.scalars.write_at(8, g.scalars.read_at(8) + 1)
+    g.scalars.write_at(9, next_addr)
+    let oldf = cpsr & 0x40
+    let newc = (cpsr & 0xFFFF_FF00) | oldf | CPSR_I | MODE_IRQ
+    g.spsr.write_at(2, cpsr)
+    cpsr_write(g, newc)
+    let sp = rget(g, 13) - 24
+    write32(g, sp, rget(g, 0))
+    write32(g, sp + 4, rget(g, 1))
+    write32(g, sp + 8, rget(g, 2))
+    write32(g, sp + 12, rget(g, 3))
+    write32(g, sp + 16, rget(g, 12))
+    write32(g, sp + 20, ret)
+    rset(g, 13, sp)
+    rset(g, 14, 0x0000_013C)
+    if (handler & 1) != 0 {
+        g.cpsr.write(newc | CPSR_T)
+        rset(g, 15, (handler & 0xFFFF_FFFE) + 4)
+    } else {
+        rset(g, 15, (handler & 0xFFFF_FFFC) + 8)
+    }
+    tick(g, 2)
+    true
+}
+
+/// The HLE return thunk at 0x13C: pops the BIOS IRQ frame and returns from the exception.
+@overflow(wrap)
+pub fn bios_irq_return(g: Gba) needs { std.Unsafe } {
+    let sp = rget(g, 13)
+    let a0 = read32(g, sp)
+    let a1 = read32(g, sp + 4)
+    let a2 = read32(g, sp + 8)
+    let a3 = read32(g, sp + 12)
+    let a12 = read32(g, sp + 16)
+    let lr = read32(g, sp + 20)
+    rset(g, 0, a0)
+    rset(g, 1, a1)
+    rset(g, 2, a2)
+    rset(g, 3, a3)
+    rset(g, 12, a12)
+    rset(g, 13, sp + 24)
+    restore_spsr(g)
+    let cpsr = g.cpsr.read()
+    tick(g, 1)
+    let target = lr - 4
+    if (cpsr & CPSR_T) != 0 {
+        rset(g, 15, (target & 0xFFFF_FFFE) + 4)
+    } else {
+        rset(g, 15, (target & 0xFFFF_FFFC) + 8)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn cond_pass(cond: u32, cpsr: u32) -> bool {
+    let f = cpsr >> 28
+    match cond {
+        0 => (f & 4) != 0
+        1 => (f & 4) == 0
+        2 => (f & 2) != 0
+        3 => (f & 2) == 0
+        4 => (f & 8) != 0
+        5 => (f & 8) == 0
+        6 => (f & 1) != 0
+        7 => (f & 1) == 0
+        8 => (f & 2) != 0 && (f & 4) == 0
+        9 => (f & 2) == 0 || (f & 4) != 0
+        10 => ((f >> 3) & 1) == (f & 1)
+        11 => ((f >> 3) & 1) != (f & 1)
+        12 => (f & 4) == 0 && ((f >> 3) & 1) == (f & 1)
+        13 => (f & 4) != 0 || ((f >> 3) & 1) != (f & 1)
+        14 => true
+        _ => false
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn nz_flags(v: u32) -> u32 {
+    (v & FLAG_N) | (if v == 0 { FLAG_Z } else { 0 })
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn add_flags(a: u32, b: u32, carry_in: u32) -> u32 {
+    let sum = a + b + carry_in
+    let c: u32 = if (sum < a) || (carry_in != 0 && sum == a) { 1 } else { 0 }
+    let v: u32 = if (((a ^ sum) & (b ^ sum)) & FLAG_N) != 0 { 1 } else { 0 }
+    nz_flags(sum) | (c << 29) | (v << 28)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn sub_flags(a: u32, b: u32, borrow: u32) -> u32 {
+    let diff = a - b - borrow
+    let c: u32 = if a.to_u64() >= (b.to_u64() + borrow.to_u64()) { 1 } else { 0 }
+    let v: u32 = if (((a ^ b) & (a ^ diff)) & FLAG_N) != 0 { 1 } else { 0 }
+    nz_flags(diff) | (c << 29) | (v << 28)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn shift_lsl(v: u32, n: u32, carry: u32) -> (u32, u32) {
+    if n == 0 { (v, carry) }
+    else if n < 32 { (v << n, (v >> (32 - n)) & 1) }
+    else if n == 32 { (0, v & 1) }
+    else { (0, 0) }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn shift_lsr(v: u32, n: u32, carry: u32) -> (u32, u32) {
+    if n == 0 { (v, carry) }
+    else if n < 32 { (v >> n, (v >> (n - 1)) & 1) }
+    else if n == 32 { (0, (v >> 31) & 1) }
+    else { (0, 0) }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn shift_asr(v: u32, n: u32, carry: u32) -> (u32, u32) {
+    let neg = (v >> 31) != 0
+    if n == 0 { (v, carry) }
+    else if n < 32 {
+        let r = v >> n
+        if neg { r |= 0xFFFF_FFFF << (32 - n) }
+        (r, (v >> (n - 1)) & 1)
+    } else {
+        (if neg { 0xFFFF_FFFF } else { 0 }, if neg { 1 } else { 0 })
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn shift_ror(v: u32, n: u32, carry: u32) -> (u32, u32) {
+    if n == 0 { (v, carry) }
+    else {
+        let m = n & 31
+        if m == 0 { (v, (v >> 31) & 1) }
+        else { ((v >> m) | (v << (32 - m)), (v >> (m - 1)) & 1) }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn rrx(v: u32, carry: u32) -> (u32, u32) {
+    let c = v & 1
+    (((carry & 1) << 31) | (v >> 1), c)
+}
+
+/// Decodes a register-shift operand and its carry-out. `nocarry` is the carry for zero shifts.
+@inline(always)
+@overflow(wrap)
+pub fn shift_op(v: u32, kind: u32, amount: u32, carry: u32) -> (u32, u32) {
+    match kind {
+        0 => shift_lsl(v, amount, carry)
+        1 => shift_lsr(v, amount, carry)
+        2 => shift_asr(v, amount, carry)
+        _ => if amount == 0 { rrx(v, carry) } else { shift_ror(v, amount, carry) }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn carry_of(cpsr: u32) -> u32 { (cpsr >> 29) & 1 }

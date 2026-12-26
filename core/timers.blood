@@ -1,0 +1,159 @@
+namespace bba.core
+
+@inline(always)
+@overflow(wrap)
+fn tm_reload(g: Gba, ch: u32) -> u32 needs { std.Unsafe } {
+    let off = SC_TIMER_RELOAD + (ch << 1).to_u64()
+    g.scratch.read_at(off).to_u32() | (g.scratch.read_at(off + 1).to_u32() << 8)
+}
+
+@inline(always)
+@overflow(wrap)
+fn tm_set_reload(g: Gba, ch: u32, v: u32) needs { std.Unsafe } {
+    let off = SC_TIMER_RELOAD + (ch << 1).to_u64()
+    g.scratch.write_at(off, (v & 0xFF).to_u8())
+    g.scratch.write_at(off + 1, ((v >> 8) & 0xFF).to_u8())
+}
+
+@inline(always)
+@overflow(wrap)
+fn tm_shift(h: u32) -> u32 {
+    let p = h & 3
+    if p == 0 { 0 } else { 4 + 2 * p }
+}
+
+/// Advances every timer to `g.now`, applying wrap-arounds and overflow IRQs.
+@overflow(wrap)
+pub fn timers_catch_up(g: Gba) needs { std.Unsafe } {
+    let target = g.now.read()
+    let carry: u64 = 0
+    let ch: u32 = 0
+    while ch < 4 {
+        let h = io_r16(g, (0x102 + ch * 4).to_u64())
+        let idx: u64 = ch.to_u64()
+        let last = g.timers.read_at(idx)
+        if (h & 0x80) == 0 {
+            g.timers.write_at(idx, target)
+            g.timers.write_at(4 + idx, NEVER)
+            carry = 0
+            ch += 1
+            continue
+        }
+        if target <= last {
+            carry = 0
+            ch += 1
+            continue
+        }
+        let delta = target - last
+        let cascade = (h & 4) != 0
+        let ticks: u64 = 0
+        if cascade {
+            ticks = carry
+            carry = 0
+        } else {
+            let sh = tm_shift(h).to_u64()
+            let frac = g.timers.read_at(8 + idx)
+            let total = frac + delta
+            ticks = total >> sh
+            g.timers.write_at(8 + idx, total & ((1 << sh) - 1))
+        }
+        if ticks > 0 {
+            let counter = io_r16(g, (0x100 + ch * 4).to_u64()).to_u64()
+            let value = counter + ticks
+            let over: u64 = 0
+            if value >= 0x10000 {
+                let reload = tm_reload(g, ch).to_u64()
+                let period = 0x10000 - reload
+                over = 1 + (value - 0x10000) / period
+                value = reload + ((value - 0x10000) % period)
+            }
+            io_w16(g, (0x100 + ch * 4).to_u64(), (value & 0xFFFF).to_u32())
+            if over > 0 {
+                carry = over
+                if (h & 0x40) != 0 {
+                    let bit = 3 + ch
+                    let cur = io_r16(g, R_IF.to_u64())
+                    io_w16(g, R_IF.to_u64(), cur | (1 << bit))
+                }
+                if ch <= 1 {
+                    let oi: u64 = 0
+                    while oi < over && oi < 16 { apu_timer_overflow(g, ch); oi += 1 }
+                }
+            }
+        }
+        g.timers.write_at(idx, target)
+        // Next overflow time for scheduling (cascade timers follow the previous timer's events).
+        if (h & 4) != 0 {
+            g.timers.write_at(4 + idx, NEVER)
+        } else {
+            let value = io_r16(g, (0x100 + ch * 4).to_u64()).to_u64()
+            let sh = tm_shift(h).to_u64()
+            let frac = g.timers.read_at(8 + idx)
+            let next = target + ((0x10000 - value) << sh) - frac
+            g.timers.write_at(4 + idx, next)
+        }
+        ch += 1
+    }
+    reschedule(g)
+}
+
+@overflow(wrap)
+pub fn timers_reset(g: Gba) needs { std.Unsafe } {
+    let ch: u32 = 0
+    while ch < 4 {
+        let idx: u64 = ch.to_u64()
+        g.timers.write_at(idx, 0)
+        g.timers.write_at(4 + idx, NEVER)
+        g.timers.write_at(8 + idx, 0)
+        tm_set_reload(g, ch, 0)
+        ch += 1
+    }
+}
+
+@overflow(wrap)
+pub fn timers_write_l(g: Gba, ch: u32, value: u32) needs { std.Unsafe } {
+    timers_catch_up(g)
+    tm_set_reload(g, ch, value & 0xFFFF)
+    let h = io_r16(g, (0x102 + ch * 4).to_u64())
+    if (h & 0x80) == 0 {
+        io_w16(g, (0x100 + ch * 4).to_u64(), value & 0xFFFF)
+    }
+    timers_rearm(g, ch)
+}
+
+@overflow(wrap)
+pub fn timers_write_h(g: Gba, ch: u32, value: u32) needs { std.Unsafe } {
+    timers_catch_up(g)
+    let hoff = (0x102 + ch * 4).to_u64()
+    let old = io_r16(g, hoff)
+    let nv = value & 0xC7
+    io_w16(g, hoff, nv)
+    let now = g.now.read()
+    let idx: u64 = ch.to_u64()
+    g.timers.write_at(idx, now)
+    g.timers.write_at(8 + idx, 0)
+    if (nv & 0x80) != 0 {
+        if (old & 0x80) == 0 {
+            io_w16(g, (0x100 + ch * 4).to_u64(), tm_reload(g, ch))
+        }
+    } else {
+        g.timers.write_at(4 + idx, NEVER)
+    }
+    timers_rearm(g, ch)
+    reschedule(g)
+}
+
+@overflow(wrap)
+fn timers_rearm(g: Gba, ch: u32) needs { std.Unsafe } {
+    let h = io_r16(g, (0x102 + ch * 4).to_u64())
+    let idx: u64 = ch.to_u64()
+    if (h & 0x80) == 0 || (h & 4) != 0 {
+        g.timers.write_at(4 + idx, NEVER)
+    } else {
+        let now = g.now.read()
+        let counter = io_r16(g, (0x100 + ch * 4).to_u64()).to_u64()
+        let sh = tm_shift(h).to_u64()
+        let next = now + ((0x10000 - counter) << sh)
+        g.timers.write_at(4 + idx, next)
+    }
+}

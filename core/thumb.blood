@@ -1,0 +1,507 @@
+namespace bba.core
+
+@inline(always)
+@overflow(wrap)
+fn thumb_pc_read(reg: u32, addr: u32) -> u32 {
+    if reg == 15 { addr + 4 } else { 0 }
+}
+
+@inline(always)
+@overflow(wrap)
+fn thumb_ror(v: u32, n: u32) -> u32 {
+    let m = n & 31
+    if m == 0 { v } else { (v >> m) | (v << (32 - m)) }
+}
+
+@overflow(wrap)
+fn thumb_set_nz(g: Gba, cpsr: u32, res: u32) needs { std.Unsafe } {
+    g.cpsr.write((cpsr & 0x0FFF_FFFF) | nz_flags(res))
+}
+
+@overflow(wrap)
+fn thumb_set_nzc(g: Gba, cpsr: u32, res: u32, carry: u32) needs { std.Unsafe } {
+    g.cpsr.write((cpsr & 0x0FFF_FFFF) | nz_flags(res) | (carry << 29))
+}
+
+@overflow(wrap)
+fn thumb_branch_pc(g: Gba, target: u32) needs { std.Unsafe } {
+    tick(g, 2)
+    rset(g, 15, (target & 0xFFFFFFFE) + 4)
+}
+
+
+@overflow(wrap)
+fn thumb_pc_load(g: Gba, instr: u32, addr: u32) needs { std.Unsafe } {
+    let rd = (instr >> 8) & 7
+    let off = (instr & 0xFF) << 2
+    let base = (addr + 4) & 0xFFFFFFFC
+    tick(g, 2)
+    rset(g, rd, read32(g, base + off))
+}
+
+@overflow(wrap)
+fn thumb_ldst_sign(g: Gba, instr: u32) needs { std.Unsafe } {
+    let h = ((instr >> 11) & 1) != 0
+    let sgn = ((instr >> 10) & 1) != 0
+    let ro = (instr >> 6) & 7
+    let rb = (instr >> 3) & 7
+    let rd = instr & 7
+    let ea = rget(g, rb) + rget(g, ro)
+    tick(g, 2)
+    if !h && !sgn {
+        write16(g, ea & 0xFFFFFFFE, rget(g, rd) & 0xFFFF)
+    } else if !h && sgn {
+        let b = read8(g, ea) & 0xFF
+        rset(g, rd, if (b & 0x80) != 0 { b | 0xFFFF_FF00 } else { b })
+    } else if h && !sgn {
+        rset(g, rd, read16(g, ea & 0xFFFFFFFE))
+    } else {
+        let v = read16(g, ea & 0xFFFFFFFE) & 0xFFFF
+        rset(g, rd, if (v & 0x8000) != 0 { v | 0xFFFF_0000 } else { v })
+    }
+}
+
+/// Fetches and executes one Thumb instruction.
+@overflow(wrap)
+pub fn thumb_step(g: Gba) needs { std.Unsafe } {
+    let cpsr = g.cpsr.read()
+    let addr = rget(g, 15) - 4
+    if addr == 0x13C && (cpsr & 0x1F) == MODE_IRQ { bios_irq_return(g); return }
+    let instr = read16(g, addr) & 0xFFFF
+    rset(g, 15, addr + 6)
+    g.open_bus.write(instr)
+    tick(g, 1)
+    let hi = instr >> 12
+    if hi < 4 {
+        if hi < 2 {
+            let top = (instr >> 11) & 3
+            if top < 3 { thumb_shift(g, instr, cpsr) } else { thumb_addsub(g, instr, cpsr) }
+        } else {
+            thumb_imm8(g, instr, cpsr)
+        }
+    } else if hi < 8 {
+        if hi == 4 {
+            let sub = (instr >> 10) & 3
+            if sub == 0 { thumb_alu(g, instr, cpsr) }
+            else if sub == 1 { thumb_hireg(g, instr, cpsr, addr) }
+            else { thumb_pc_load(g, instr, addr) }
+        } else if hi == 5 {
+            if (instr & 0x0200) != 0 { thumb_ldst_sign(g, instr) } else { thumb_ldst_reg(g, instr) }
+        } else if hi == 6 || hi == 7 {
+            thumb_ldst_imm(g, instr)
+        }
+    } else if hi < 10 {
+        if hi == 8 { thumb_halfword(g, instr) } else { thumb_sp_rel(g, instr) }
+    } else if hi == 10 {
+        thumb_load_addr(g, instr, addr)
+    } else if hi == 11 {
+        if (instr & 0xFF00) == 0xB000 { thumb_add_sp(g, instr) } else { thumb_push_pop(g, instr) }
+    } else if hi == 12 {
+        thumb_ldm(g, instr)
+    } else if hi == 13 {
+        thumb_cond(g, instr, cpsr, addr)
+    } else if hi == 14 {
+        if (instr & 0x0800) == 0 { thumb_uncond(g, instr, addr) } else { tick(g, 2); enter_exception(g, MODE_UND, 0x04, addr + 2) }
+    } else {
+        thumb_long_branch(g, instr, addr)
+    }
+}
+
+@overflow(wrap)
+fn thumb_uncond(g: Gba, instr: u32, addr: u32) needs { std.Unsafe } {
+    let off = instr & 0x7FF
+    if (off & 0x400) != 0 { off |= 0xFFFFF800 }
+    let target = (addr + 4 + (off << 1)) & 0xFFFFFFFF
+    thumb_branch_pc(g, target)
+}
+
+@overflow(wrap)
+fn thumb_shift(g: Gba, instr: u32, cpsr: u32) needs { std.Unsafe } {
+    let op = (instr >> 11) & 3
+    let amount = (instr >> 6) & 31
+    let rs = (instr >> 3) & 7
+    let rd = instr & 7
+    let v = rget(g, rs)
+    let carry = carry_of(cpsr)
+    if op == 0 {
+        if amount == 0 {
+            rset(g, rd, v)
+            thumb_set_nz(g, cpsr, v)
+            return
+        }
+        let r = shift_lsl(v, amount, carry)
+        rset(g, rd, r.0)
+        thumb_set_nzc(g, cpsr, r.0, r.1)
+    } else if op == 1 {
+        let r = shift_lsr(v, amount, carry)
+        rset(g, rd, r.0)
+        thumb_set_nzc(g, cpsr, r.0, r.1)
+    } else {
+        let r = shift_asr(v, amount, carry)
+        rset(g, rd, r.0)
+        thumb_set_nzc(g, cpsr, r.0, r.1)
+    }
+}
+
+@overflow(wrap)
+fn thumb_addsub(g: Gba, instr: u32, cpsr: u32) needs { std.Unsafe } {
+    let imm = ((instr >> 10) & 1) != 0
+    let sub = ((instr >> 9) & 1) != 0
+    let field = (instr >> 6) & 7
+    let rs = (instr >> 3) & 7
+    let rd = instr & 7
+    let a = rget(g, rs)
+    let b = if imm { field } else { rget(g, field) }
+    if sub {
+        let res = a - b
+        rset(g, rd, res)
+        g.cpsr.write((cpsr & 0x0FFF_FFFF) | sub_flags(a, b, 0))
+    } else {
+        let res = a + b
+        rset(g, rd, res)
+        g.cpsr.write((cpsr & 0x0FFF_FFFF) | add_flags(a, b, 0))
+    }
+}
+
+@overflow(wrap)
+fn thumb_imm8(g: Gba, instr: u32, cpsr: u32) needs { std.Unsafe } {
+    let op = (instr >> 11) & 3
+    let rd = (instr >> 8) & 7
+    let imm = instr & 0xFF
+    let a = rget(g, rd)
+    if op == 0 {
+        rset(g, rd, imm)
+        thumb_set_nz(g, cpsr, imm)
+    } else if op == 1 {
+        g.cpsr.write((cpsr & 0x0FFF_FFFF) | sub_flags(a, imm, 0))
+    } else if op == 2 {
+        let res = a + imm
+        rset(g, rd, res)
+        g.cpsr.write((cpsr & 0x0FFF_FFFF) | add_flags(a, imm, 0))
+    } else {
+        let res = a - imm
+        rset(g, rd, res)
+        g.cpsr.write((cpsr & 0x0FFF_FFFF) | sub_flags(a, imm, 0))
+    }
+}
+
+@overflow(wrap)
+fn thumb_alu(g: Gba, instr: u32, cpsr: u32) needs { std.Unsafe } {
+    let op = (instr >> 6) & 15
+    let rs = (instr >> 3) & 7
+    let rd = instr & 7
+    let a = rget(g, rd)
+    let b = rget(g, rs)
+    let carry = carry_of(cpsr)
+    match op {
+        0 => { let r = a & b; rset(g, rd, r); thumb_set_nz(g, cpsr, r) }
+        1 => { let r = a ^ b; rset(g, rd, r); thumb_set_nz(g, cpsr, r) }
+        2 => {
+            let n = b & 0xFF
+            if n == 0 { thumb_set_nz(g, cpsr, a) }
+            else { let r = shift_lsl(a, n, carry); rset(g, rd, r.0); thumb_set_nzc(g, cpsr, r.0, r.1) }
+        }
+        3 => {
+            let n = b & 0xFF
+            if n == 0 { thumb_set_nz(g, cpsr, a) }
+            else { let r = shift_lsr(a, n, carry); rset(g, rd, r.0); thumb_set_nzc(g, cpsr, r.0, r.1) }
+        }
+        4 => {
+            let n = b & 0xFF
+            if n == 0 { thumb_set_nz(g, cpsr, a) }
+            else { let r = shift_asr(a, n, carry); rset(g, rd, r.0); thumb_set_nzc(g, cpsr, r.0, r.1) }
+        }
+        5 => {
+            let res = a + b + carry
+            rset(g, rd, res)
+            g.cpsr.write((cpsr & 0x0FFF_FFFF) | add_flags(a, b, carry))
+        }
+        6 => {
+            let bor = 1 - carry
+            let res = a - b - bor
+            rset(g, rd, res)
+            g.cpsr.write((cpsr & 0x0FFF_FFFF) | sub_flags(a, b, bor))
+        }
+        7 => {
+            let n = b & 0xFF
+            if n == 0 { thumb_set_nz(g, cpsr, a) }
+            else {
+                let r = shift_ror(a, n, carry)
+                rset(g, rd, r.0)
+                thumb_set_nzc(g, cpsr, r.0, r.1)
+            }
+        }
+        8 => { let r = a & b; thumb_set_nz(g, cpsr, r) }
+        9 => { let r = 0 - b; rset(g, rd, r); g.cpsr.write((cpsr & 0x0FFF_FFFF) | sub_flags(0, b, 0)) }
+        10 => { g.cpsr.write((cpsr & 0x0FFF_FFFF) | sub_flags(a, b, 0)) }
+        11 => { g.cpsr.write((cpsr & 0x0FFF_FFFF) | add_flags(a, b, 0)) }
+        12 => { let r = a | b; rset(g, rd, r); thumb_set_nz(g, cpsr, r) }
+        13 => {
+            let r = a * b
+            tick(g, mult_cycles(a).to_u64())
+            rset(g, rd, r)
+            thumb_set_nz(g, cpsr, r)
+        }
+        14 => { let r = a & ~b; rset(g, rd, r); thumb_set_nz(g, cpsr, r) }
+        _ => { let r = ~b; rset(g, rd, r); thumb_set_nz(g, cpsr, r) }
+    }
+}
+
+@overflow(wrap)
+fn thumb_hireg(g: Gba, instr: u32, cpsr: u32, addr: u32) needs { std.Unsafe } {
+    let op = (instr >> 8) & 3
+    let h1 = ((instr >> 7) & 1) << 3
+    let h2 = ((instr >> 6) & 1) << 3
+    let rs = ((instr >> 3) & 7) | h2
+    let rd = (instr & 7) | h1
+    if op == 3 {
+        // BX
+        let target = if rs == 15 { addr + 4 } else { rget(g, rs) }
+        tick(g, 2)
+        if (target & 1) != 0 {
+            cpsr_write(g, cpsr | CPSR_T)
+            rset(g, 15, (target & 0xFFFFFFFE) + 4)
+        } else {
+            cpsr_write(g, cpsr & ~CPSR_T)
+            rset(g, 15, (target & 0xFFFFFFFC) + 8)
+        }
+        return
+    }
+    let a = if rd == 15 { addr + 4 } else { rget(g, rd) }
+    let b = if rs == 15 { addr + 4 } else { rget(g, rs) }
+    if op == 0 {
+        let res = a + b
+        if rd == 15 { thumb_branch_pc(g, res) } else { rset(g, rd, res) }
+    } else if op == 1 {
+        g.cpsr.write((cpsr & 0x0FFF_FFFF) | sub_flags(a, b, 0))
+    } else {
+        if rd == 15 { thumb_branch_pc(g, b) } else { rset(g, rd, b) }
+    }
+}
+
+@overflow(wrap)
+fn thumb_ldst_reg(g: Gba, instr: u32) needs { std.Unsafe } {
+    let l = ((instr >> 11) & 1) != 0
+    let b = ((instr >> 10) & 1) != 0
+    let ro = (instr >> 6) & 7
+    let rb = (instr >> 3) & 7
+    let rd = instr & 7
+    let ea = rget(g, rb) + rget(g, ro)
+    tick(g, 2)
+    if l {
+        if b { rset(g, rd, read8(g, ea) & 0xFF) }
+        else {
+            let word = read32(g, ea & 0xFFFFFFFC)
+            rset(g, rd, thumb_ror(word, (ea & 3) * 8))
+        }
+    } else {
+        let v = rget(g, rd)
+        if b { write8(g, ea, v & 0xFF) }
+        else { write32(g, ea & 0xFFFFFFFC, thumb_ror(v, (ea & 3) * 8)) }
+    }
+}
+
+@overflow(wrap)
+fn thumb_ldst_imm(g: Gba, instr: u32) needs { std.Unsafe } {
+    let b = ((instr >> 12) & 1) != 0
+    let l = ((instr >> 11) & 1) != 0
+    let off = (instr >> 6) & 31
+    let rb = (instr >> 3) & 7
+    let rd = instr & 7
+    let ea = rget(g, rb) + (if b { off } else { off << 2 })
+    tick(g, 2)
+    if l {
+        if b { rset(g, rd, read8(g, ea) & 0xFF) }
+        else {
+            let word = read32(g, ea & 0xFFFFFFFC)
+            rset(g, rd, thumb_ror(word, (ea & 3) * 8))
+        }
+    } else {
+        let v = rget(g, rd)
+        if b { write8(g, ea, v & 0xFF) }
+        else { write32(g, ea & 0xFFFFFFFC, thumb_ror(v, (ea & 3) * 8)) }
+    }
+}
+
+@overflow(wrap)
+fn thumb_halfword(g: Gba, instr: u32) needs { std.Unsafe } {
+    let l = ((instr >> 11) & 1) != 0
+    let off = ((instr >> 6) & 31) << 1
+    let rb = (instr >> 3) & 7
+    let rd = instr & 7
+    let ea = (rget(g, rb) + off) & 0xFFFFFFFE
+    tick(g, 2)
+    if l { rset(g, rd, read16(g, ea)) }
+    else { write16(g, ea, rget(g, rd) & 0xFFFF) }
+}
+
+@overflow(wrap)
+fn thumb_sp_rel(g: Gba, instr: u32) needs { std.Unsafe } {
+    let l = ((instr >> 11) & 1) != 0
+    let rd = (instr >> 8) & 7
+    let off = (instr & 0xFF) << 2
+    let ea = rget(g, 13) + off
+    tick(g, 2)
+    if l { rset(g, rd, read32(g, ea & 0xFFFFFFFC)) }
+    else { write32(g, ea & 0xFFFFFFFC, rget(g, rd)) }
+}
+
+@overflow(wrap)
+fn thumb_load_addr(g: Gba, instr: u32, addr: u32) needs { std.Unsafe } {
+    let sp = ((instr >> 11) & 1) != 0
+    let rd = (instr >> 8) & 7
+    let off = (instr & 0xFF) << 2
+    let base = if sp { rget(g, 13) } else { (addr + 4) & 0xFFFFFFFC }
+    rset(g, rd, base + off)
+}
+
+@overflow(wrap)
+fn thumb_add_sp(g: Gba, instr: u32) needs { std.Unsafe } {
+    let off = (instr & 0x7F) << 2
+    let sp = rget(g, 13)
+    if ((instr >> 7) & 1) != 0 { rset(g, 13, sp - off) } else { rset(g, 13, sp + off) }
+}
+
+@overflow(wrap)
+fn thumb_push_pop(g: Gba, instr: u32) needs { std.Unsafe } {
+    let l = ((instr >> 11) & 1) != 0
+    let r = ((instr >> 8) & 1) != 0
+    let extra: u32 = if r { if l { 0x8000 } else { 0x4000 } } else { 0 }
+    let list = (instr & 0xFF) | extra
+    let count: u32 = 0
+    let i: u32 = 0
+    while i < 16 {
+        if ((list >> i) & 1) != 0 { count += 1 }
+        i += 1
+    }
+    tick(g, 2)
+    if !l {
+        let sp = rget(g, 13) - count * 4
+        let idx: u32 = 0
+        i = 0
+        while i < 16 {
+            if ((list >> i) & 1) != 0 {
+                write32(g, sp + idx * 4, rget(g, i))
+                idx += 1
+            }
+            i += 1
+        }
+        rset(g, 13, sp)
+    } else {
+        let sp = rget(g, 13)
+        let vals: [u32; 16] = [0; 16]
+        let idx: u32 = 0
+        i = 0
+        while i < 16 {
+            if ((list >> i) & 1) != 0 {
+                vals[idx.to_u64()] = read32(g, sp + idx * 4)
+                idx += 1
+            }
+            i += 1
+        }
+        rset(g, 13, sp + count * 4)
+        idx = 0
+        i = 0
+        while i < 16 {
+            if ((list >> i) & 1) != 0 {
+                if i == 15 {
+                    tick(g, 2)
+                    rset(g, 15, (vals[idx.to_u64()] & 0xFFFFFFFE) + 4)
+                } else {
+                    rset(g, i, vals[idx.to_u64()])
+                }
+                idx += 1
+            }
+            i += 1
+        }
+    }
+}
+
+@overflow(wrap)
+fn thumb_ldm(g: Gba, instr: u32) needs { std.Unsafe } {
+    let l = ((instr >> 11) & 1) != 0
+    let rb = (instr >> 8) & 7
+    let list = instr & 0xFF
+    if list == 0 { list = 0x8000 }
+    let base = rget(g, rb)
+    let count: u32 = 0
+    let i: u32 = 0
+    while i < 16 {
+        if ((list >> i) & 1) != 0 { count += 1 }
+        i += 1
+    }
+    tick(g, (count + 1).to_u64())
+    if l {
+        let vals: [u32; 16] = [0; 16]
+        let idx: u32 = 0
+        i = 0
+        while i < 16 {
+            if ((list >> i) & 1) != 0 {
+                vals[idx.to_u64()] = read32(g, base + idx * 4)
+                idx += 1
+            }
+            i += 1
+        }
+        rset(g, rb, base + count * 4)
+        idx = 0
+        i = 0
+        while i < 16 {
+            if ((list >> i) & 1) != 0 {
+                if i == 15 {
+                    tick(g, 2)
+                    rset(g, 15, (vals[idx.to_u64()] & 0xFFFFFFFE) + 4)
+                } else {
+                    rset(g, i, vals[idx.to_u64()])
+                }
+                idx += 1
+            }
+            i += 1
+        }
+    } else {
+        let idx: u32 = 0
+        i = 0
+        while i < 16 {
+            if ((list >> i) & 1) != 0 {
+                write32(g, base + idx * 4, rget(g, i))
+                idx += 1
+            }
+            i += 1
+        }
+        rset(g, rb, base + count * 4)
+    }
+}
+
+@overflow(wrap)
+fn thumb_cond(g: Gba, instr: u32, cpsr: u32, addr: u32) needs { std.Unsafe } {
+    let cond = (instr >> 8) & 15
+    if cond < 14 {
+        if cond_pass(cond, cpsr) {
+            let off = instr & 0xFF
+            if (off & 0x80) != 0 { off |= 0xFFFFFF00 }
+            let target = (addr + 4 + (off << 1)) & 0xFFFFFFFF
+            thumb_branch_pc(g, target)
+        }
+    } else if cond == 15 {
+        tick(g, 2)
+        hle_swi(g, instr & 0xFF, addr + 2, true)
+    } else {
+        tick(g, 2)
+        enter_exception(g, MODE_UND, 0x04, addr + 2)
+    }
+}
+
+@overflow(wrap)
+fn thumb_long_branch(g: Gba, instr: u32, addr: u32) needs { std.Unsafe } {
+    let h = (instr >> 11) & 1
+    let off = instr & 0x7FF
+    if h == 0 {
+        let so = off
+        if (so & 0x400) != 0 { so |= 0xFFFFF800 }
+        let lr = (addr + 4 + (so << 12)) & 0xFFFFFFFF
+        rset(g, 14, lr)
+    } else {
+        let target = (rget(g, 14) + (off << 1)) & 0xFFFFFFFF
+        rset(g, 14, (addr + 2) | 1)
+        thumb_branch_pc(g, target)
+    }
+}

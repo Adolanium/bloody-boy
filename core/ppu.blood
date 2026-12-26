@@ -1,0 +1,644 @@
+namespace bba.core
+
+pub const PVALID: u32 = 0x8000_0000
+
+// ---------- small helpers ----------
+
+@inline(always)
+@overflow(wrap)
+fn v8(g: Gba, addr: u32) -> u32 needs { std.Unsafe } {
+    g.vram.read_at(vram_map(addr & 0x1FFFF)).to_u32()
+}
+
+@inline(always)
+@overflow(wrap)
+fn v16(g: Gba, addr: u32) -> u32 needs { std.Unsafe } {
+    le16(g.vram, vram_map(addr & 0x1FFFE))
+}
+
+@inline(always)
+@overflow(wrap)
+fn pal_color(g: Gba, idx: u32) -> u32 needs { std.Unsafe } {
+    le16(g.pal, ((idx & 0x1FF) << 1).to_u64()) & 0x7FFF
+}
+
+@inline(always)
+@overflow(wrap)
+fn sx16(v: u32) -> i32 {
+    if (v & 0x8000) != 0 { v.to_i32() - 65536 } else { v.to_i32() }
+}
+
+@inline(always)
+@overflow(wrap)
+fn s32_28(v: u32) -> i32 {
+    let m = v & 0x0FFF_FFFF
+    if (m & 0x0800_0000) != 0 { (m | 0xF000_0000).to_i32() } else { m.to_i32() }
+}
+
+@inline(always)
+@overflow(wrap)
+fn rgb555_to_fb(c: u32) -> u32 {
+    let r = c & 31
+    let gr = (c >> 5) & 31
+    let b = (c >> 10) & 31
+    0xFF00_0000 | (((r << 3) | (r >> 2)) << 16) | (((gr << 3) | (gr >> 2)) << 8) | ((b << 3) | (b >> 2))
+}
+
+@inline(always)
+@overflow(wrap)
+fn alpha_mix(c1: u32, c2: u32, eva: u32, evb: u32) -> u32 {
+    let r1 = c1 & 31
+    let g1 = (c1 >> 5) & 31
+    let b1 = (c1 >> 10) & 31
+    let r2 = c2 & 31
+    let g2 = (c2 >> 5) & 31
+    let b2 = (c2 >> 10) & 31
+    let r = (r1 * eva + r2 * evb) >> 4
+    let g = (g1 * eva + g2 * evb) >> 4
+    let b = (b1 * eva + b2 * evb) >> 4
+    if r > 31 { r = 31 }
+    if g > 31 { g = 31 }
+    if b > 31 { b = 31 }
+    r | (g << 5) | (b << 10)
+}
+
+@inline(always)
+@overflow(wrap)
+fn brighten(c: u32, evy: u32) -> u32 {
+    let r = c & 31
+    let g = (c >> 5) & 31
+    let b = (c >> 10) & 31
+    let nr = r + (((31 - r) * evy) >> 4)
+    let ng = g + (((31 - g) * evy) >> 4)
+    let nb = b + (((31 - b) * evy) >> 4)
+    if nr > 31 { nr = 31 }
+    if ng > 31 { ng = 31 }
+    if nb > 31 { nb = 31 }
+    nr | (ng << 5) | (nb << 10)
+}
+
+@inline(always)
+@overflow(wrap)
+fn darken(c: u32, evy: u32) -> u32 {
+    let r = c & 31
+    let g = (c >> 5) & 31
+    let b = (c >> 10) & 31
+    let nr = r - ((r * evy) >> 4)
+    let ng = g - ((g * evy) >> 4)
+    let nb = b - ((b * evy) >> 4)
+    nr | (ng << 5) | (nb << 10)
+}
+
+// ---------- PPU state ----------
+
+@overflow(wrap)
+pub fn ppu_reset(g: Gba) needs { std.Unsafe } {
+    g.ppu_ref.write_at(0, 0)
+    g.ppu_ref.write_at(1, 0)
+    g.ppu_ref.write_at(2, 0)
+    g.ppu_ref.write_at(3, 0)
+    g.line.write(0)
+    g.ppu_phase.write(0)
+    g.ppu_next.write(0)
+    g.hblank.write(0)
+}
+
+@overflow(wrap)
+fn ppu_reload_refs(g: Gba) needs { std.Unsafe } {
+    g.ppu_ref.write_at(0, s32_28(io_r32(g, 0x28)))
+    g.ppu_ref.write_at(1, s32_28(io_r32(g, 0x2C)))
+    g.ppu_ref.write_at(2, s32_28(io_r32(g, 0x38)))
+    g.ppu_ref.write_at(3, s32_28(io_r32(g, 0x3C)))
+}
+
+/// Called after BG2X/BG2Y/BG3X/BG3Y is written. Writes during HBlank/VBlank update the live reference point.
+@overflow(wrap)
+pub fn ppu_note_affine_write(g: Gba, off: u32) needs { std.Unsafe } {
+    let o = off & 0x3F
+    let line = g.line.read()
+    let live = line >= 160 || g.hblank.read() != 0
+    if !live { return }
+    if o >= 0x28 && o <= 0x2E {
+        if o < 0x2C { g.ppu_ref.write_at(0, s32_28(io_r32(g, 0x28))) }
+        else { g.ppu_ref.write_at(1, s32_28(io_r32(g, 0x2C))) }
+    } else if o >= 0x38 && o <= 0x3E {
+        if o < 0x3C { g.ppu_ref.write_at(2, s32_28(io_r32(g, 0x38))) }
+        else { g.ppu_ref.write_at(3, s32_28(io_r32(g, 0x3C))) }
+    }
+}
+
+// ---------- background renderers ----------
+
+@overflow(wrap)
+fn text_bg_pixel(g: Gba, layer: u32, x: u32, y: u32) -> u32 needs { std.Unsafe } {
+    let cnt = io_r16(g, (0x008 + layer * 2).to_u64())
+    let prio = cnt & 3
+    let sx = x + (io_r16(g, (0x010 + layer * 4).to_u64()) & 0x1FF)
+    let sy = y + (io_r16(g, (0x012 + layer * 4).to_u64()) & 0x1FF)
+    if ((cnt >> 6) & 1) != 0 {
+        let mos = io_r16(g, R_MOSAIC.to_u64())
+        let mh = (mos & 0xF) + 1
+        let mv = ((mos >> 4) & 0xF) + 1
+        if mh > 1 { sx = (x - (x % mh)) + (io_r16(g, (0x010 + layer * 4).to_u64()) & 0x1FF) }
+        if mv > 1 { sy = (y - (y % mv)) + (io_r16(g, (0x012 + layer * 4).to_u64()) & 0x1FF) }
+    }
+    let size = (cnt >> 14) & 3
+    let wt: u32 = if (size & 1) != 0 { 64 } else { 32 }
+    let ht: u32 = if size >= 2 { 64 } else { 32 }
+    let px = sx & (wt * 8 - 1)
+    let py = sy & (ht * 8 - 1)
+    let tx = px >> 3
+    let ty = py >> 3
+    let block: u32 = 0
+    if size == 1 { block = tx >> 5 }
+    else if size == 2 { block = ty >> 5 }
+    else if size == 3 { block = (tx >> 5) + ((ty >> 5) << 1) }
+    let map_base = ((cnt >> 8) & 0x1F) << 11
+    let map_addr = map_base + (block << 11) + ((((ty & 31) << 5) | (tx & 31)) << 1)
+    let entry = v16(g, map_addr)
+    let tile = entry & 0x3FF
+    let char_base = ((cnt >> 2) & 3) << 14
+    let fx = px & 7
+    let fy = py & 7
+    if (entry & 0x400) != 0 { fx = 7 - fx }
+    if (entry & 0x800) != 0 { fy = 7 - fy }
+    let idx: u32 = 0
+    if (cnt & 0x80) != 0 {
+        idx = v8(g, char_base + (tile << 6) + (fy << 3) + fx)
+    } else {
+        let b = v8(g, char_base + (tile << 5) + (fy << 2) + (fx >> 1))
+        idx = if (fx & 1) != 0 { b >> 4 } else { b & 15 }
+    }
+    if idx == 0 { return 0 }
+    let pal_idx = if (cnt & 0x80) != 0 { idx } else { (((entry >> 12) & 15) << 4) | idx }
+    PVALID | (prio << 16) | pal_color(g, pal_idx)
+}
+
+@overflow(wrap)
+fn affine_bg_pixel(g: Gba, layer: u32, x: u32) -> u32 needs { std.Unsafe } {
+    let cnt = io_r16(g, (0x008 + layer * 2).to_u64())
+    let prio = cnt & 3
+    let size = (cnt >> 14) & 3
+    let px_mask: u32 = (128 << size) - 1
+    let tiles: u32 = 16 << size
+    let tmask = tiles - 1
+    let rb = (0x020 + (layer - 2) * 0x10).to_u64()
+    let pa = sx16(io_r16(g, rb))
+    let pc = sx16(io_r16(g, rb + 4))
+    let ri = ((layer - 2) * 2).to_u64()
+    let refx = g.ppu_ref.read_at(ri)
+    let refy = g.ppu_ref.read_at(ri + 1)
+    let xi = x.to_i32()
+    let tx = (((refx + pa * xi).to_u32()) >> 8) & px_mask
+    let ty = (((refy + pc * xi).to_u32()) >> 8) & px_mask
+    let map_base = ((cnt >> 8) & 0x1F) << 11
+    let tile = v8(g, map_base + ((ty >> 3) & tmask) * tiles + ((tx >> 3) & tmask))
+    let char_base = ((cnt >> 2) & 3) << 14
+    let idx: u32 = 0
+    if (cnt & 0x80) != 0 {
+        idx = v8(g, char_base + (tile << 6) + ((ty & 7) << 3) + (tx & 7))
+    } else {
+        let b = v8(g, char_base + (tile << 5) + ((ty & 7) << 2) + ((tx & 7) >> 1))
+        idx = if (tx & 1) != 0 { b >> 4 } else { b & 15 }
+    }
+    if idx == 0 { return 0 }
+    PVALID | (prio << 16) | pal_color(g, idx)
+}
+
+@overflow(wrap)
+fn bitmap_bg_pixel(g: Gba, mode: u32, x: u32) -> u32 needs { std.Unsafe } {
+    let cnt = io_r16(g, R_BG0CNT.to_u64() + 4)
+    let prio = cnt & 3
+    let pa = sx16(io_r16(g, R_BG2PA.to_u64()))
+    let pc = sx16(io_r16(g, R_BG2PA.to_u64() + 4))
+    let refx = g.ppu_ref.read_at(0)
+    let refy = g.ppu_ref.read_at(1)
+    let xi = x.to_i32()
+    let tx = (refx + pa * xi) >> 8
+    let ty = (refy + pc * xi) >> 8
+    if tx < 0 || ty < 0 { return 0 }
+    let page: u32 = if (io_r16(g, R_DISPCNT.to_u64()) & 0x10) != 0 { 0xA000 } else { 0 }
+    let color: u32 = 0
+    if mode == 3 {
+        if tx >= 240 || ty >= 160 { return 0 }
+        color = v16(g, ((ty * 240 + tx) << 1).to_u32()) & 0x7FFF
+    } else if mode == 4 {
+        if tx >= 240 || ty >= 160 { return 0 }
+        let idx = v8(g, page + (ty * 240 + tx).to_u32())
+        if idx == 0 { return 0 }
+        color = pal_color(g, idx)
+    } else {
+        if tx >= 160 || ty >= 128 { return 0 }
+        color = v16(g, page + (((ty * 160 + tx) << 1).to_u32())) & 0x7FFF
+    }
+    if color == 0 { return 0 }
+    PVALID | (prio << 16) | color
+}
+
+// ---------- sprites ----------
+
+@overflow(wrap)
+fn obj_dims(shape: u32, size: u32) -> (u32, u32) {
+    if shape == 0 {
+        match size {
+            0 => (8, 8)
+            1 => (16, 16)
+            2 => (32, 32)
+            _ => (64, 64)
+        }
+    } else if shape == 1 {
+        match size {
+            0 => (16, 8)
+            1 => (32, 8)
+            2 => (32, 16)
+            _ => (64, 32)
+        }
+    } else {
+        match size {
+            0 => (8, 16)
+            1 => (8, 32)
+            2 => (16, 32)
+            _ => (32, 64)
+        }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+fn oam16(g: Gba, idx: u32) -> u32 needs { std.Unsafe } {
+    le16(g.oam, ((idx & 0x1FF) << 1).to_u64())
+}
+
+@overflow(wrap)
+fn render_obj_line(g: Gba, y: u32, dispcnt: u32) needs { std.Unsafe } {
+    let c: u32 = 0
+    while c < 240 {
+        g.obj_line.write_at(c.to_u64(), 0)
+        g.obj_win.write_at(c.to_u64(), 0)
+        c += 1
+    }
+    if (dispcnt & 0x1000) == 0 { return }
+    let one_d = (dispcnt & 0x40) != 0
+    let mos = io_r16(g, R_MOSAIC.to_u64())
+    let i: u32 = 128
+    while i > 0 {
+        i -= 1
+        let a0 = oam16(g, i * 4)
+        let a1 = oam16(g, i * 4 + 1)
+        let a2 = oam16(g, i * 4 + 2)
+        let aff = (a0 >> 8) & 3
+        if aff == 2 { continue }
+        let mode = (a0 >> 10) & 3
+        if mode == 3 { continue }
+        let shape = (a0 >> 14) & 3
+        if shape == 3 { continue }
+        let size = (a1 >> 14) & 3
+        let dims = obj_dims(shape, size)
+        let w = dims.0
+        let h = dims.1
+        let y0 = (a0 & 0xFF).to_i32()
+        let box_w = w
+        let box_h = h
+        if aff != 0 && aff == 3 { box_w = w * 2; box_h = h * 2 }
+        let yi = y.to_i32()
+        if yi < y0 || yi >= y0 + box_h.to_i32() { continue }
+        let xraw = a1 & 0x1FF
+        let x0: i32 = if (xraw & 0x100) != 0 { xraw.to_i32() - 512 } else { xraw.to_i32() }
+        let x_start = std.num.max(0, x0)
+        let x_end = std.num.min(239, x0 + box_w.to_i32() - 1)
+        if x_start > x_end { continue }
+        let prio = (a2 >> 10) & 3
+        let bpp8 = ((a0 >> 13) & 1) != 0
+        let tile = a2 & 0x3FF
+        let pal_bank = (a2 >> 12) & 15
+        let mosaic = ((a0 >> 12) & 1) != 0
+        let is_window = mode == 2
+        let semi = mode == 1
+        let pa: i32 = 0
+        let pb: i32 = 0
+        let pc: i32 = 0
+        let pd: i32 = 0
+        if aff != 0 {
+            let n = (a1 >> 9) & 0x1F
+            pa = sx16(oam16(g, n * 16 + 3))
+            pb = sx16(oam16(g, n * 16 + 7))
+            pc = sx16(oam16(g, n * 16 + 11))
+            pd = sx16(oam16(g, n * 16 + 15))
+        }
+        let px = x_start
+        while px <= x_end {
+            let pxe = px
+            if mosaic {
+                let mh = ((mos >> 8) & 0xF).to_i32() + 1
+                if mh > 1 { pxe = px - (px % mh) }
+            }
+            let tx: i32 = 0
+            let ty: i32 = 0
+            let inside = true
+            if aff == 0 {
+                tx = pxe - x0
+                ty = yi - y0
+                if (a1 & 0x1000) != 0 { tx = w.to_i32() - 1 - tx }
+                if (a1 & 0x2000) != 0 { ty = h.to_i32() - 1 - ty }
+            } else {
+                let lx2 = (pxe - x0) * 2 - box_w.to_i32() + 1
+                let ly2 = (yi - y0) * 2 - box_h.to_i32() + 1
+                tx = ((pa * lx2 + pb * ly2) >> 9) + (w.to_i32() >> 1)
+                ty = ((pc * lx2 + pd * ly2) >> 9) + (h.to_i32() >> 1)
+                if tx < 0 || ty < 0 || tx >= w.to_i32() || ty >= h.to_i32() { inside = false }
+            }
+            if inside {
+                let txu = tx.to_u32()
+                let tyu = ty.to_u32()
+                let idx: u32 = 0
+                let color: u32 = 0
+                if bpp8 {
+                    let base: u32 = if one_d { tile << 6 } else { ((tile >> 5) * 32 + (tile & 31)) << 6 }
+                    idx = v8(g, 0x10000 + base + (tyu << 3) + txu)
+                    if idx != 0 { color = pal_color(g, 256 + idx) }
+                } else {
+                    let base: u32 = if one_d { tile << 5 } else { ((tile >> 5) * 32 + (tile & 31)) << 5 }
+                    let b = v8(g, 0x10000 + base + (tyu << 2) + (txu >> 1))
+                    idx = if (txu & 1) != 0 { b >> 4 } else { b & 15 }
+                    if idx != 0 { color = pal_color(g, 256 + (pal_bank << 4) + idx) }
+                }
+                if idx != 0 {
+                    if is_window {
+                        g.obj_win.write_at(px.to_u64(), 1)
+                    } else {
+                        let old = g.obj_line.read_at(px.to_u64())
+                        if old == 0 || prio <= ((old >> 16) & 3) {
+                            let m: u32 = if semi { 1 } else { 0 }
+                            g.obj_line.write_at(px.to_u64(), PVALID | (m << 18) | (prio << 16) | color)
+                        }
+                    }
+                }
+            }
+            px += 1
+        }
+    }
+}
+
+// ---------- compositing ----------
+
+@overflow(wrap)
+fn render_line(g: Gba, y: u32) needs { std.Unsafe } {
+    let dispcnt = io_r16(g, R_DISPCNT.to_u64())
+    let row = y * 240
+    if (dispcnt & 0x80) != 0 {
+        let x: u32 = 0
+        while x < 240 {
+            g.fb.write_at((row + x).to_u64(), 0xFFFF_FFFF)
+            x += 1
+        }
+        return
+    }
+    let mode = dispcnt & 7
+    render_obj_line(g, y, dispcnt)
+
+    // Precompute window geometry.
+    let any_win = (dispcnt & 0xE000) != 0
+    let w0h = io_r16(g, R_WIN0H.to_u64())
+    let w1h = io_r16(g, R_WIN1H.to_u64())
+    let w0v = io_r16(g, R_WIN0V.to_u64())
+    let w1v = io_r16(g, R_WIN1V.to_u64())
+    let x1a = (w0h >> 8) & 0xFF
+    let x2a = w0h & 0xFF
+    let y1a = (w0v >> 8) & 0xFF
+    let y2a = w0v & 0xFF
+    if x2a > 240 || x1a > x2a { x2a = 240 }
+    if y2a > 160 || y1a > y2a { y2a = 160 }
+    let x1b = (w1h >> 8) & 0xFF
+    let x2b = w1h & 0xFF
+    let y1b = (w1v >> 8) & 0xFF
+    let y2b = w1v & 0xFF
+    if x2b > 240 || x1b > x2b { x2b = 240 }
+    if y2b > 160 || y1b > y2b { y2b = 160 }
+    let winin = io_r16(g, R_WININ.to_u64())
+    let winout = io_r16(g, R_WINOUT.to_u64())
+    let bldcnt = io_r16(g, R_BLDCNT.to_u64())
+    let bldalpha = io_r16(g, R_BLDALPHA.to_u64())
+    let bldy = io_r16(g, R_BLDY.to_u64())
+    let eva = bldalpha & 31
+    let evb = (bldalpha >> 8) & 31
+    let evy = bldy & 31
+    if eva > 16 { eva = 16 }
+    if evb > 16 { evb = 16 }
+    if evy > 16 { evy = 16 }
+    let effect = (bldcnt >> 6) & 3
+    let backdrop = pal_color(g, 0)
+
+    let x: u32 = 0
+    while x < 240 {
+        let mask_bits: u32 = 0x1F
+        let special = true
+        if any_win {
+            let yi = y.to_i32()
+            let wreg: u32 = 3
+            if (dispcnt & 0x2000) != 0 && x.to_i32() >= x1a.to_i32() && x.to_i32() < x2a.to_i32() && yi >= y1a.to_i32() && yi < y2a.to_i32() {
+                wreg = 0
+            } else if (dispcnt & 0x4000) != 0 && x.to_i32() >= x1b.to_i32() && x.to_i32() < x2b.to_i32() && yi >= y1b.to_i32() && yi < y2b.to_i32() {
+                wreg = 1
+            } else if (dispcnt & 0x8000) != 0 && g.obj_win.read_at(x.to_u64()) != 0 {
+                wreg = 2
+            }
+            let ctrl: u32 = if wreg == 0 { winin & 0xFF }
+                else if wreg == 1 { (winin >> 8) & 0xFF }
+                else if wreg == 2 { (winout >> 8) & 0xFF }
+                else { winout & 0xFF }
+            mask_bits = ctrl & 0x1F
+            special = (ctrl & 0x20) != 0
+        }
+
+        // Pick the top two non-transparent layers by (priority, rank).
+        let k1: u32 = 900
+        let k2: u32 = 900
+        let p1: u32 = 0
+        let p2: u32 = 0
+        if (dispcnt & 0x100) != 0 && (mask_bits & 1) != 0 {
+            let p = bg_pixel(g, 0, mode, x, y)
+            if p != 0 {
+                let k = ((p >> 16) & 3) * 8 + 1
+                if k < k1 { k2 = k1; p2 = p1; k1 = k; p1 = p } else if k < k2 { k2 = k; p2 = p }
+            }
+        }
+        if (dispcnt & 0x200) != 0 && (mask_bits & 2) != 0 {
+            let p = bg_pixel(g, 1, mode, x, y)
+            if p != 0 {
+                let k = ((p >> 16) & 3) * 8 + 2
+                if k < k1 { k2 = k1; p2 = p1; k1 = k; p1 = p } else if k < k2 { k2 = k; p2 = p }
+            }
+        }
+        if (dispcnt & 0x400) != 0 && (mask_bits & 4) != 0 {
+            let p = bg_pixel(g, 2, mode, x, y)
+            if p != 0 {
+                let k = ((p >> 16) & 3) * 8 + 3
+                if k < k1 { k2 = k1; p2 = p1; k1 = k; p1 = p } else if k < k2 { k2 = k; p2 = p }
+            }
+        }
+        if (dispcnt & 0x800) != 0 && (mask_bits & 8) != 0 {
+            let p = bg_pixel(g, 3, mode, x, y)
+            if p != 0 {
+                let k = ((p >> 16) & 3) * 8 + 4
+                if k < k1 { k2 = k1; p2 = p1; k1 = k; p1 = p } else if k < k2 { k2 = k; p2 = p }
+            }
+        }
+        if (mask_bits & 0x10) != 0 {
+            let p = g.obj_line.read_at(x.to_u64())
+            if p != 0 {
+                let k = ((p >> 16) & 3) * 8
+                if k < k1 { k2 = k1; p2 = p1; k1 = k; p1 = p } else if k < k2 { k2 = k; p2 = p }
+            }
+        }
+
+        let out = backdrop
+        if p1 != 0 {
+            let layer1: u32 = if p1 == g.obj_line.read_at(x.to_u64()) && (p1 & PVALID) != 0 && ((p1 >> 16) & 3) == ((p1 >> 16) & 3) && ((p1 >> 18) & 3) != 0 { 4 } else { 0 }
+            let _ = layer1
+            // Determine layer ids from the packed source values.
+            let id1: u32 = 0
+            let id2: u32 = 5
+            if (p1 & 0x7000_0000) == 0 {
+                id1 = 4
+            } else {
+                id1 = (p1 >> 28) & 7
+            }
+            if p2 != 0 { id2 = (p2 >> 28) & 7 }
+            let c1 = p1 & 0x7FFF
+            let c2 = if p2 != 0 { p2 & 0x7FFF } else { backdrop }
+            let is_semi = id1 == 4 && ((p1 >> 18) & 3) == 1
+            out = c1
+            if special && effect != 0 {
+                if effect == 1 {
+                    if is_semi {
+                        out = alpha_mix(c1, c2, eva, evb)
+                    } else if (bldcnt & (1 << id1)) != 0 && (bldcnt & (1 << (8 + id2))) != 0 {
+                        out = alpha_mix(c1, c2, eva, evb)
+                    }
+                } else if (bldcnt & (1 << id1)) != 0 {
+                    if effect == 2 { out = brighten(c1, evy) } else { out = darken(c1, evy) }
+                }
+            }
+        } else if special && effect >= 2 && (bldcnt & 0x20) != 0 {
+            if effect == 2 { out = brighten(backdrop, evy) } else { out = darken(backdrop, evy) }
+        }
+        g.fb.write_at((row + x).to_u64(), rgb555_to_fb(out))
+        x += 1
+    }
+
+    // Advance the internal reference points of active affine layers.
+    if mode == 1 || mode == 2 {
+        let layer: u32 = 2
+        while layer < 4 {
+            let is_affine = if mode == 1 { layer == 2 } else { true }
+            if is_affine && (dispcnt & (0x100 << layer)) != 0 {
+                let rb = (0x020 + (layer - 2) * 0x10).to_u64()
+                let pb = sx16(io_r16(g, rb + 2))
+                let pd = sx16(io_r16(g, rb + 6))
+                let ri = ((layer - 2) * 2).to_u64()
+                g.ppu_ref.write_at(ri, g.ppu_ref.read_at(ri) + pb)
+                g.ppu_ref.write_at(ri + 1, g.ppu_ref.read_at(ri + 1) + pd)
+            }
+            layer += 1
+        }
+    } else if mode >= 3 {
+        if (dispcnt & 0x400) != 0 {
+            let pb = sx16(io_r16(g, R_BG2PA.to_u64() + 2))
+            let pd = sx16(io_r16(g, R_BG2PA.to_u64() + 6))
+            g.ppu_ref.write_at(0, g.ppu_ref.read_at(0) + pb)
+            g.ppu_ref.write_at(1, g.ppu_ref.read_at(1) + pd)
+        }
+    }
+}
+
+/// Returns the candidate pixel for one BG layer, tagged with its layer id in bits 28-30.
+@overflow(wrap)
+fn bg_pixel(g: Gba, layer: u32, mode: u32, x: u32, y: u32) -> u32 needs { std.Unsafe } {
+    let p: u32 = 0
+    if mode == 0 {
+        p = text_bg_pixel(g, layer, x, y)
+    } else if mode == 1 {
+        if layer <= 1 { p = text_bg_pixel(g, layer, x, y) }
+        else if layer == 2 { p = affine_bg_pixel(g, layer, x) }
+    } else if mode == 2 {
+        if layer >= 2 { p = affine_bg_pixel(g, layer, x) }
+    } else if layer == 2 {
+        p = bitmap_bg_pixel(g, mode, x)
+    }
+    if p != 0 { p | (layer << 28) } else { 0 }
+}
+
+// ---------- scanline/event scheduling ----------
+
+/// Handles one scheduled PPU event. Returns true when a frame has been completed.
+@overflow(wrap)
+pub fn ppu_event(g: Gba) -> bool needs { std.Unsafe } {
+    let t = g.ppu_next.read()
+    let phase = g.ppu_phase.read()
+    let line = g.line.read()
+    if phase == 0 {
+        // Start of scanline `line`.
+        let dispstat = io_r16(g, R_DISPSTAT.to_u64())
+        let flags = dispstat & 7
+        flags &= ~2 // HBlank flag is low during the first 1006 cycles
+        if line >= 160 && line <= 226 { flags |= 1 } else { flags &= ~1 }
+        let lyc = (dispstat >> 8) & 0xFF
+        let irq: u32 = 0
+        if line == lyc {
+            flags |= 4
+            if (dispstat & 0x20) != 0 { irq |= 4 }
+        } else {
+            flags &= ~4
+        }
+        if line == 160 {
+            if (dispstat & 0x08) != 0 { irq |= 1 }
+            io_w16(g, R_DISPSTAT.to_u64(), (dispstat & 0xFFF8) | flags)
+            dma_trigger(g, 1)
+            ppu_reload_refs(g)
+        } else {
+            io_w16(g, R_DISPSTAT.to_u64(), (dispstat & 0xFFF8) | flags)
+        }
+        if irq != 0 {
+            let cur = io_r16(g, R_IF.to_u64())
+            io_w16(g, R_IF.to_u64(), cur | irq)
+        }
+        if line < 160 {
+            g.hblank.write(0)
+            render_line(g, line)
+        } else {
+            g.hblank.write(1)
+        }
+        g.ppu_phase.write(1)
+        g.ppu_next.write(t + 1006)
+        return false
+    }
+    if phase == 1 {
+        // HBlank start.
+        let dispstat = io_r16(g, R_DISPSTAT.to_u64())
+        dispstat |= 2
+        io_w16(g, R_DISPSTAT.to_u64(), dispstat)
+        if (dispstat & 0x10) != 0 {
+            let cur = io_r16(g, R_IF.to_u64())
+            io_w16(g, R_IF.to_u64(), cur | 2)
+        }
+        g.hblank.write(1)
+        dma_trigger(g, 2)
+        g.ppu_phase.write(2)
+        g.ppu_next.write(t + 226)
+        return false
+    }
+    // Phase 2: line end.
+    line += 1
+    if line >= 228 {
+        line = 0
+        g.line.write(0)
+        g.ppu_phase.write(0)
+        g.ppu_next.write(t)
+        g.frame.write(g.frame.read() + 1)
+        return true
+    }
+    g.line.write(line)
+    g.ppu_phase.write(0)
+    g.ppu_next.write(t)
+    false
+}

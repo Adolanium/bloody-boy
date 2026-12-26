@@ -1,0 +1,21 @@
+# Local ROMs and saves (never commit copyrighted ROMs)
+*.gba
+*.gbc
+*.gb
+*.sav
+*.sa1
+*.sgm
+*.state
+
+# Build products
+/build/
+/dist/
+/out/
+*.exe
+*.pdb
+*.ilk
+*.obj
+
+# Analysis scratch
+/analysis/
+/.blood/

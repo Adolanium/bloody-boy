@@ -1,0 +1,391 @@
+namespace bba.app
+
+fn find_arg(args: Vec<str>, flag: str) -> u64 {
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == flag { return i }
+        i += 1
+    }
+    0xFFFF_FFFF_FFFF_FFFF
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    provide { bba.core.Mem, std.Unsafe } {
+        run_cli()
+    }
+    0
+}
+
+fn run_cli() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, bba.core.Mem, std.Unsafe } {
+    let args = std.os.args()
+    if args.len() < 2 { return }
+    if args[0] == "--trace" {
+        trace_mode(args)
+        return
+    }
+    if args[0] == "--dump" {
+        dump_mode(args)
+        return
+    }
+    if args[0] == "--irq" {
+        irq_trace(args)
+        return
+    }
+    if args[0] == "--prof" {
+        prof_mode(args)
+        return
+    }
+    if args[0] == "--watch" {
+        watch_mode(args)
+        return
+    }
+    if args[0] == "--findund" {
+        findund_mode(args)
+        return
+    }
+    if args[0] != "--headless" { return }
+    let path = args[1].clone()
+    let frames: u32 = 60
+    if args.len() > 2 {
+        let parsed = std.num.parse_u64(args[2]) ?? 60
+        frames = parsed.to_u32()
+    }
+    let rom = std.sys.Fs.read(path) ?? Vec.new()
+    let g = bba.core.start(rom)
+    if g.arena == 0 { return }
+    let si = find_arg(args, "--save-in")
+    if si != 0xFFFF_FFFF_FFFF_FFFF && si + 1 < args.len() {
+        let sb = std.sys.Fs.read(args[si + 1]) ?? Vec.new()
+        bba.core.load_save(g, sb)
+    }
+    // Scripted key presses: repeatable triples "--key <first_frame> <key_mask> <duration>".
+    let kf: Vec<u64> = []
+    let km: Vec<u64> = []
+    let kd: Vec<u64> = []
+    let ai: u64 = 3
+    while ai + 3 < args.len() {
+        if args[ai] == "--key" {
+            kf.push(std.num.parse_u64(args[ai + 1]) ?? 0)
+            km.push(std.num.parse_u64(args[ai + 2]) ?? 0)
+            kd.push(std.num.parse_u64(args[ai + 3]) ?? 1)
+            ai += 4
+        } else {
+            ai += 1
+        }
+    }
+    let wmi = find_arg(args, "--watchm")
+    let wm_on = wmi != 0xFFFF_FFFF_FFFF_FFFF && wmi + 2 < args.len()
+    let wm_addr: u32 = if wm_on { (std.num.parse_u64(args[wmi + 1]) ?? 0).to_u32() } else { 0 }
+    let wm_width: u32 = if wm_on { (std.num.parse_u64(args[wmi + 2]) ?? 2).to_u32() } else { 2 }
+    let prevw: u64 = 0
+    let total: u64 = 0
+    let i: u32 = 0
+    while i < frames {
+        let pressed: u32 = 0
+        let ki: u64 = 0
+        while ki < kf.len() {
+            if i.to_u64() >= kf[ki] && i.to_u64() < kf[ki] + kd[ki] { pressed |= km[ki].to_u32() }
+            ki += 1
+        }
+        bba.core.set_keys(g, pressed)
+        total += bba.core.run_frame(g)
+        bba.core.audio_mark_clear(g)
+        if wm_on {
+            let val: u32 = if wm_width == 1 { bba.core.read8(g, wm_addr) } else if wm_width == 4 { bba.core.read32(g, wm_addr) } else { bba.core.read16(g, wm_addr) }
+            if val.to_u64() != prevw {
+                std.sys.Stdio.eprintln("f=${i + 1} val=${val}")
+                prevw = val.to_u64()
+            }
+        }
+        i += 1
+    }
+    std.sys.Stdio.eprintln("frames=${frames} cycles=${total} pc=${bba.core.rget(g, 15).to_u64()} dispcnt=${bba.core.io_read16(g, 0)}")
+    let so = find_arg(args, "--save-out")
+    if so != 0xFFFF_FFFF_FFFF_FFFF && so + 1 < args.len() {
+        let out: Vec<u8> = []
+        let slen = bba.core.save_view_len(g)
+        let sk: u64 = 0
+        while sk < slen {
+            out.push_byte(g.save.read_at(sk))
+            sk += 1
+        }
+        let _ = try { std.sys.Fs.write(args[so + 1], out)? } catch { std.sys.IoError { .. } => () }
+    }
+    let pidx = find_arg(args, "--ppm")
+    if pidx != 0xFFFF_FFFF_FFFF_FFFF && pidx + 1 < args.len() {
+        dump_ppm(g, args[pidx + 1])
+    }
+    bba.core.destroy(g)
+}
+
+fn trace_mode(args: Vec<str>) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, bba.core.Mem, std.Unsafe } {
+    if args.len() < 4 { return }
+    let path = args[1].clone()
+    let steps = std.num.parse_u64(args[2]) ?? 0
+    let skip = std.num.parse_u64(args[3]) ?? 0
+    let rom = std.sys.Fs.read(path) ?? Vec.new()
+    let g = bba.core.start(rom)
+    if g.arena == 0 { return }
+    if args.len() > 5 && args[5] == "after" {
+        let frames_to_run = (std.num.parse_u64(args[6]) ?? 0).to_u32()
+        let kf: Vec<u64> = []
+        let km: Vec<u64> = []
+        let kd: Vec<u64> = []
+        let ai: u64 = 7
+        while ai + 3 < args.len() {
+            if args[ai] == "--key" {
+                kf.push(std.num.parse_u64(args[ai + 1]) ?? 0)
+                km.push(std.num.parse_u64(args[ai + 2]) ?? 0)
+                kd.push(std.num.parse_u64(args[ai + 3]) ?? 1)
+                ai += 4
+            } else { ai += 1 }
+        }
+        let fi: u64 = 0
+        while fi < frames_to_run.to_u64() {
+            let pressed: u32 = 0
+            let ki: u64 = 0
+            while ki < kf.len() {
+                if fi >= kf[ki] && fi < kf[ki] + kd[ki] { pressed |= km[ki].to_u32() }
+                ki += 1
+            }
+            bba.core.set_keys(g, pressed)
+            let _ = bba.core.run_frame(g)
+            bba.core.audio_mark_clear(g)
+            fi += 1
+        }
+    }
+    let i: u64 = 0
+    while i < skip { bba.core.step_instruction(g); i += 1 }
+    if args.len() > 4 && args[4] == "irq" {
+        while (g.cpsr.read() & 0x1F) != 0x12 { bba.core.step_instruction(g); i += 1 }
+    }
+    while i < skip + steps {
+        let cpsr = g.cpsr.read()
+        let pc = bba.core.rget(g, 15) - (if (cpsr & 0x20) != 0 { 4 } else { 8 })
+        let thumb = (cpsr & 0x20) != 0
+        let instr: u32 = if thumb { bba.core.read16(g, pc) } else { bba.core.read32(g, pc) }
+        std.sys.Stdio.eprintln("${i}: pc=${pc} c=${cpsr} i=${instr} r0=${bba.core.rget(g, 0)} r1=${bba.core.rget(g, 1)} r2=${bba.core.rget(g, 2)} r3=${bba.core.rget(g, 3)} sp=${bba.core.rget(g, 13)} lr=${bba.core.rget(g, 14)}")
+        bba.core.step_instruction(g)
+        i += 1
+    }
+    bba.core.destroy(g)
+}
+
+fn irq_trace(args: Vec<str>) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, bba.core.Mem, std.Unsafe } {
+    if args.len() < 3 { return }
+    let path = args[1].clone()
+    let steps = std.num.parse_u64(args[2]) ?? 200
+    let rom = std.sys.Fs.read(path) ?? Vec.new()
+    let g = bba.core.start(rom)
+    if g.arena == 0 { return }
+    let i: u64 = 0
+    let found: u64 = 0
+    while i < 10_000_000 && found == 0 {
+        bba.core.step_instruction(g)
+        i += 1
+        if g.scalars.read_at(8) > 0 { found = i }
+    }
+    std.sys.Stdio.eprintln("first_irq_step=${found}")
+    let k: u64 = 0
+    while k < steps {
+        let cpsr = g.cpsr.read()
+        let pc = bba.core.rget(g, 15) - (if (cpsr & 0x20) != 0 { 4 } else { 8 })
+        let ins: u32 = if (cpsr & 0x20) != 0 { bba.core.read16(g, pc) } else { bba.core.read32(g, pc) }
+        std.sys.Stdio.eprintln("${k}: pc=${pc} c=${cpsr} i=${ins} r0=${bba.core.rget(g, 0)} r1=${bba.core.rget(g, 1)} r2=${bba.core.rget(g, 2)} r3=${bba.core.rget(g, 3)} sp=${bba.core.rget(g, 13)} lr=${bba.core.rget(g, 14)}")
+        bba.core.step_instruction(g)
+        k += 1
+    }
+    bba.core.destroy(g)
+}
+
+fn prof_mode(args: Vec<str>) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, bba.core.Mem, std.Unsafe } {
+    if args.len() < 5 { return }
+    let path = args[1].clone()
+    let frames = (std.num.parse_u64(args[2]) ?? 0).to_u32()
+    let steps = std.num.parse_u64(args[3]) ?? 0
+    let minc = std.num.parse_u64(args[4]) ?? 1
+    let n: u64 = 1 << 20
+    let at = bba.core.Mem.reserve(0, n * 8, 0x3000, 0x04)
+    if at == 0 { return }
+    let tab = std.ffi.MutPtr.from_raw<u64>(at)
+    let zi: u64 = 0
+    while zi < n { tab.write_at(zi, 0); zi += 1 }
+    let rom = std.sys.Fs.read(path) ?? Vec.new()
+    let g = bba.core.start(rom)
+    if g.arena == 0 { return }
+    let f: u32 = 0
+    while f < frames { let _ = bba.core.run_frame(g); bba.core.audio_mark_clear(g); f += 1 }
+    let s: u64 = 0
+    while s < steps {
+        let cpsr = g.cpsr.read()
+        let pc = bba.core.rget(g, 15) - (if (cpsr & 0x20) != 0 { 4 } else { 8 })
+        let slot = ((pc >> 1) & 0xF_FFFF).to_u64()
+        let w = tab.read_at(slot)
+        if (w >> 32) == pc.to_u64() { tab.write_at(slot, w + 1) } else { tab.write_at(slot, (pc.to_u64() << 32) | 1) }
+        bba.core.step_instruction(g)
+        s += 1
+    }
+    let li: u64 = 0
+    while li < n {
+        let w = tab.read_at(li)
+        let c = w & 0xFFFF_FFFF
+        if c >= minc {
+            std.sys.Stdio.eprintln("pc=${w >> 32} count=${c}")
+        }
+        li += 1
+    }
+    let _ = bba.core.Mem.release(at, 0, 0x8000)
+    bba.core.destroy(g)
+}
+
+fn watch_mode(args: Vec<str>) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, bba.core.Mem, std.Unsafe } {
+    if args.len() < 5 { return }
+    let path = args[1].clone()
+    let addr = (std.num.parse_u64(args[2]) ?? 0).to_u32()
+    let width = (std.num.parse_u64(args[3]) ?? 2).to_u32()
+    let max_steps = std.num.parse_u64(args[4]) ?? 1000000
+    let rom = std.sys.Fs.read(path) ?? Vec.new()
+    let g = bba.core.start(rom)
+    if g.arena == 0 { return }
+    let prev: u64 = 0
+    let k: u64 = 0
+    while k < max_steps {
+        let val: u32 = if width == 1 { bba.core.read8(g, addr) } else if width == 4 { bba.core.read32(g, addr) } else { bba.core.read16(g, addr) }
+        if k > 0 && val.to_u64() != prev {
+            let cpsr = g.cpsr.read()
+            let pc = bba.core.rget(g, 15) - (if (cpsr & 0x20) != 0 { 4 } else { 8 })
+            std.sys.Stdio.eprintln("step=${k} pc=${pc} val=${val}")
+        }
+        prev = val.to_u64()
+        bba.core.step_instruction(g)
+        k += 1
+    }
+    bba.core.destroy(g)
+}
+
+fn findund_mode(args: Vec<str>) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, bba.core.Mem, std.Unsafe } {
+    if args.len() < 3 { return }
+    let path = args[1].clone()
+    let max_frames = (std.num.parse_u64(args[2]) ?? 1000).to_u32()
+    let rom = std.sys.Fs.read(path) ?? Vec.new()
+    let g = bba.core.start(rom)
+    if g.arena == 0 { return }
+    let f: u32 = 0
+    let bad_frame: u32 = 0
+    while f < max_frames && bad_frame == 0 {
+        let _ = bba.core.run_frame(g)
+        bba.core.audio_mark_clear(g)
+        f += 1
+        let pcv = bba.core.rget(g, 15)
+        let invalid = pcv < 0x02000000 || (pcv >= 0x03008000 && pcv < 0x08000000) || pcv >= 0x0A000000
+        if (g.cpsr.read() & 0x1F) == 0x1B || invalid { bad_frame = f }
+    }
+    std.sys.Stdio.eprintln("bad_frame=${bad_frame} pc=${bba.core.rget(g, 15).to_u64()} cpsr=${g.cpsr.read().to_u64()}")
+    bba.core.destroy(g)
+    if bad_frame == 0 { return }
+    // Re-run and capture the instructions leading to the undefined exception.
+    let g2 = bba.core.start(rom)
+    if g2.arena == 0 { return }
+    let back = (std.num.parse_u64(args[3]) ?? 8).to_u32()
+    let ff: u32 = 0
+    while ff + back < bad_frame { let _ = bba.core.run_frame(g2); ff += 1 }
+    std.sys.Stdio.eprintln("trace_start_frame=${ff} pc=${bba.core.rget(g2, 15).to_u64()}")
+    let hist_pc: Vec<u64> = []
+    let hist_c: Vec<u64> = []
+    let hist_i: Vec<u64> = []
+    let hist_r: Vec<u64> = []
+    let hist_r2: Vec<u64> = []
+    let hist_r3: Vec<u64> = []
+    let hist_lr: Vec<u64> = []
+    let hist_sp: Vec<u64> = []
+    let guard: u64 = 0
+    let hit = false
+    let zrun: u64 = 0
+    while guard < 4_000_000 && (g2.cpsr.read() & 0x1F) != 0x1B && !hit {
+        let cpsr = g2.cpsr.read()
+        let pc = bba.core.rget(g2, 15) - (if (cpsr & 0x20) != 0 { 4 } else { 8 })
+        let ins: u32 = if (cpsr & 0x20) != 0 { bba.core.read16(g2, pc) } else { bba.core.read32(g2, pc) }
+        hist_pc.push(pc.to_u64())
+        hist_c.push(cpsr.to_u64())
+        hist_i.push(ins.to_u64())
+        hist_r.push(bba.core.rget(g2, 0).to_u64())
+        hist_r2.push(bba.core.rget(g2, 1).to_u64())
+        hist_r3.push(bba.core.rget(g2, 2).to_u64())
+        hist_lr.push(bba.core.rget(g2, 14).to_u64())
+        hist_sp.push(bba.core.rget(g2, 13).to_u64())
+        if ins == 0 { zrun += 1 } else { zrun = 0 }
+        if zrun >= 12 { hit = true } else {
+            bba.core.step_instruction(g2)
+            guard += 1
+        }
+    }
+    std.sys.Stdio.eprintln("zero_run_hit=${hit} guard=${guard}")
+    let total = hist_pc.len()
+    let k: u64 = if total > 120 { total - 120 } else { 0 }
+    while k < total {
+        std.sys.Stdio.eprintln("pc=${hist_pc[k]} c=${hist_c[k]} i=${hist_i[k]} r0=${hist_r[k]} r1=${hist_r2[k]} r2=${hist_r3[k]} lr=${hist_lr[k]} sp=${hist_sp[k]}")
+        k += 1
+    }
+    bba.core.destroy(g2)
+}
+
+fn dump_mode(args: Vec<str>) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, bba.core.Mem, std.Unsafe } {
+    if args.len() < 6 { return }
+    let path = args[1].clone()
+    let frames = std.num.parse_u64(args[2]) ?? 0
+    let addr = std.num.parse_u64(args[3]) ?? 0
+    let len = std.num.parse_u64(args[4]) ?? 0
+    let outpath = args[5].clone()
+    let rom = std.sys.Fs.read(path) ?? Vec.new()
+    let g = bba.core.start(rom)
+    if g.arena == 0 { return }
+    let kf: Vec<u64> = []
+    let km: Vec<u64> = []
+    let kd: Vec<u64> = []
+    let ai: u64 = 6
+    while ai + 3 < args.len() {
+        if args[ai] == "--key" {
+            kf.push(std.num.parse_u64(args[ai + 1]) ?? 0)
+            km.push(std.num.parse_u64(args[ai + 2]) ?? 0)
+            kd.push(std.num.parse_u64(args[ai + 3]) ?? 1)
+            ai += 4
+        } else {
+            ai += 1
+        }
+    }
+    let i: u64 = 0
+    while i < frames {
+        let pressed: u32 = 0
+        let ki: u64 = 0
+        while ki < kf.len() {
+            if i >= kf[ki] && i < kf[ki] + kd[ki] { pressed |= km[ki].to_u32() }
+            ki += 1
+        }
+        bba.core.set_keys(g, pressed)
+        let _ = bba.core.run_frame(g)
+        bba.core.audio_mark_clear(g)
+        i += 1
+    }
+    let out: Vec<u8> = []
+    let k: u64 = 0
+    while k < len {
+        out.push_byte((bba.core.read8(g, (addr + k).to_u32()) & 0xFF).to_u8())
+        k += 1
+    }
+    let _ = try { std.sys.Fs.write(outpath, out)? } catch { std.sys.IoError { .. } => () }
+    bba.core.destroy(g)
+}
+
+fn dump_ppm(g: bba.core.Gba, path: str) needs { std.sys.Fs, std.Unsafe } {
+    let out: Vec<u8> = []
+    out.push_str("P6\n240 160\n255\n")
+    let i: u64 = 0
+    while i < 240 * 160 {
+        let px = g.fb.read_at(i)
+        out.push_byte(((px >> 16) & 0xFF).to_u8())
+        out.push_byte(((px >> 8) & 0xFF).to_u8())
+        out.push_byte((px & 0xFF).to_u8())
+        i += 1
+    }
+    let _ = try { std.sys.Fs.write(path, out)? } catch { std.sys.IoError { .. } => () }
+}

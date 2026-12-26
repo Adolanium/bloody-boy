@@ -1,0 +1,253 @@
+namespace bba.core
+
+pub const R_DISPCNT: u32 = 0x000
+pub const R_DISPSTAT: u32 = 0x004
+pub const R_VCOUNT: u32 = 0x006
+pub const R_BG0CNT: u32 = 0x008
+pub const R_BG0HOFS: u32 = 0x010
+pub const R_BG2PA: u32 = 0x020
+pub const R_BG2X: u32 = 0x028
+pub const R_BG2Y: u32 = 0x02C
+pub const R_BG3PA: u32 = 0x030
+pub const R_BG3X: u32 = 0x038
+pub const R_BG3Y: u32 = 0x03C
+pub const R_WIN0H: u32 = 0x040
+pub const R_WIN1H: u32 = 0x042
+pub const R_WIN0V: u32 = 0x044
+pub const R_WIN1V: u32 = 0x046
+pub const R_WININ: u32 = 0x048
+pub const R_WINOUT: u32 = 0x04A
+pub const R_MOSAIC: u32 = 0x04C
+pub const R_BLDCNT: u32 = 0x050
+pub const R_BLDALPHA: u32 = 0x052
+pub const R_BLDY: u32 = 0x054
+pub const R_SOUND1CNT_L: u32 = 0x060
+pub const R_SOUND1CNT_H: u32 = 0x062
+pub const R_SOUND1CNT_X: u32 = 0x064
+pub const R_SOUND2CNT_L: u32 = 0x068
+pub const R_SOUND2CNT_H: u32 = 0x06C
+pub const R_SOUND3CNT_L: u32 = 0x070
+pub const R_SOUND3CNT_H: u32 = 0x072
+pub const R_SOUND3CNT_X: u32 = 0x074
+pub const R_SOUND4CNT_L: u32 = 0x078
+pub const R_SOUND4CNT_H: u32 = 0x07C
+pub const R_SOUNDCNT_L: u32 = 0x080
+pub const R_SOUNDCNT_H: u32 = 0x082
+pub const R_SOUNDCNT_X: u32 = 0x084
+pub const R_SOUNDBIAS: u32 = 0x088
+pub const R_WAVE: u32 = 0x090
+pub const R_FIFO_A: u32 = 0x0A0
+pub const R_FIFO_B: u32 = 0x0A4
+pub const R_DMA0: u32 = 0x0B0
+pub const R_TM0: u32 = 0x100
+pub const R_SIOMULTI0: u32 = 0x120
+pub const R_SIOCNT: u32 = 0x128
+pub const R_SIOMLT_SEND: u32 = 0x12A
+pub const R_KEYINPUT: u32 = 0x130
+pub const R_KEYCNT: u32 = 0x132
+pub const R_RCNT: u32 = 0x134
+pub const R_IE: u32 = 0x200
+pub const R_IF: u32 = 0x202
+pub const R_WAITCNT: u32 = 0x204
+pub const R_IME: u32 = 0x208
+pub const R_POSTFLG: u32 = 0x300
+pub const R_HALTCNT: u32 = 0x301
+
+@inline(always)
+@overflow(wrap)
+pub fn io_r(g: Gba, off: u64) -> u32 needs { std.Unsafe } {
+    g.io.read_at(off).to_u32()
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn io_w(g: Gba, off: u64, v: u32) needs { std.Unsafe } {
+    g.io.write_at(off, (v & 0xFF).to_u8())
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn io_r16(g: Gba, off: u64) -> u32 needs { std.Unsafe } {
+    le16(g.io, off)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn io_w16(g: Gba, off: u64, v: u32) needs { std.Unsafe } {
+    put16(g.io, off, v)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn io_r32(g: Gba, off: u64) -> u32 needs { std.Unsafe } {
+    le32(g.io, off)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn io_w32raw(g: Gba, off: u64, v: u32) needs { std.Unsafe } {
+    put32(g.io, off, v)
+}
+
+/// Reading a byte of I/O. The byte is returned as stored; timer low bytes need a catch-up.
+@overflow(wrap)
+pub fn io_read8(g: Gba, off: u32) -> u32 needs { std.Unsafe } {
+    let o = off & 0x3FF
+    let w = io_read16(g, o & 0x3FE)
+    (w >> (8 * (o & 1))) & 0xFF
+}
+
+pub fn io_read16(g: Gba, off: u32) -> u32 needs { std.Unsafe } {
+    let o = off & 0x3FE
+    match o {
+        0x006 => g.line.read() & 0xFF,
+        0x100 | 0x104 | 0x108 | 0x10C => { timers_catch_up(g); io_r16(g, o.to_u64()) }
+        0x130 => keyinput_value(g)
+        0x084 => (io_r16(g, 0x84) & 0x008F) | apu_status(g)
+        0x0A0 | 0x0A2 | 0x0A4 | 0x0A6 => apu_read_fifo16(g, o)
+        _ => {
+            if o >= 0x060 && o <= 0x08A { return apu_read16(g, o) }
+            io_r16(g, o.to_u64())
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn keyinput_value(g: Gba) -> u32 needs { std.Unsafe } {
+    (0x3FF ^ g.keyinput.read()) & 0x3FF
+}
+
+@overflow(wrap)
+fn irq_raise(g: Gba, bit: u32) needs { std.Unsafe } {
+    let o = io_r16(g, R_IF.to_u64())
+    io_w16(g, R_IF.to_u64(), o | (1 << bit))
+}
+
+@overflow(wrap)
+fn key_irq_check(g: Gba) needs { std.Unsafe } {
+    let cnt = io_r16(g, R_KEYCNT.to_u64())
+    if (cnt & 0x4000) == 0 { return }
+    let pressed = g.keyinput.read() & 0x3FF
+    let mask = cnt & 0x3FF
+    let hit = if (cnt & 0x8000) != 0 { (pressed & mask) == mask } else { (pressed & mask) != 0 }
+    if hit { irq_raise(g, 12) }
+}
+
+/// Sets the key state. `pressed` uses the GBA KEYINPUT bit order: A B Select Start Right Left Up Down R L.
+@overflow(wrap)
+pub fn set_keys(g: Gba, pressed: u32) needs { std.Unsafe } {
+    g.keyinput.write(pressed & 0x3FF)
+    key_irq_check(g)
+}
+
+@overflow(wrap)
+pub fn io_write8(g: Gba, off: u32, value: u32) needs { std.Unsafe } {
+    let o = off & 0x3FF
+    let v = value & 0xFF
+    if (o >= 0x0A0 && o <= 0x0A7) {
+        let ch: u32 = if o < 0x0A4 { 0 } else { 1 }
+        apu_fifo_push8(g, ch, v)
+        return
+    }
+    if o == R_POSTFLG { io_w(g, R_POSTFLG.to_u64(), v & 1); return }
+    if o == R_HALTCNT {
+        io_w(g, R_HALTCNT.to_u64(), v)
+        if g.halted.read() == 0 { g.halted.write(1); g.halt_mode.write(1) }
+        return
+    }
+    // All other registers are 16-bit: merge this byte into the register and use the 16-bit path.
+    let base = o & 0x3FE
+    let shift: u32 = if (o & 1) != 0 { 8 } else { 0 }
+    let cur = io_r16(g, base.to_u64())
+    let merged = (cur & ~(0xFF << shift)) | (v << shift)
+    io_write16(g, base, merged)
+}
+
+@overflow(wrap)
+pub fn io_write16(g: Gba, off: u32, value: u32) needs { std.Unsafe } {
+    let o = off & 0x3FE
+    let v = value & 0xFFFF
+    if o >= 0x060 && o <= 0x08A {
+        apu_write16(g, o, v)
+        return
+    }
+    match o {
+        0x000 => io_w16(g, 0x000, v & 0xFFFF),
+        0x004 => {
+            let flags = io_r16(g, 4) & 7
+            io_w16(g, 4, (v & 0xFFF8) | flags)
+        }
+        0x006 => ()
+        0x020 | 0x022 | 0x024 | 0x026 | 0x030 | 0x032 | 0x034 | 0x036 | 0x040 | 0x042 | 0x044 | 0x046 | 0x04C => io_w16(g, o.to_u64(), v),
+        0x048 | 0x04A => io_w16(g, o.to_u64(), v & 0x3FFF),
+        0x050 => io_w16(g, 0x050, v & 0x3FFF),
+        0x052 => io_w16(g, 0x052, (v & 0x001F) | (v & 0x1F00)),
+        0x054 => io_w16(g, 0x054, v & 0x001F),
+        0x028 | 0x02A | 0x02C | 0x02E | 0x038 | 0x03A | 0x03C | 0x03E => {
+            io_w16(g, o.to_u64(), v)
+            ppu_note_affine_write(g, o)
+        }
+        0x0A0 | 0x0A2 => apu_fifo_push16(g, 0, v),
+        0x0A4 | 0x0A6 => apu_fifo_push16(g, 1, v),
+        0x0B0 | 0x0B2 | 0x0B4 | 0x0B6 => { io_w16(g, o.to_u64(), v); dma_write_addr(g, 0) }
+        0x0BC | 0x0BE | 0x0C0 | 0x0C2 => { io_w16(g, o.to_u64(), v); dma_write_addr(g, 1) }
+        0x0C8 | 0x0CA | 0x0CC | 0x0CE => { io_w16(g, o.to_u64(), v); dma_write_addr(g, 2) }
+        0x0D4 | 0x0D6 | 0x0D8 | 0x0DA => { io_w16(g, o.to_u64(), v); dma_write_addr(g, 3) }
+        0x0B8 => dma_write_count(g, 0, v),
+        0x0BA => dma_write_control(g, 0, v),
+        0x0C4 => dma_write_count(g, 1, v),
+        0x0C6 => dma_write_control(g, 1, v),
+        0x0D0 => dma_write_count(g, 2, v),
+        0x0D2 => dma_write_control(g, 2, v),
+        0x0DC => dma_write_count(g, 3, v),
+        0x0DE => dma_write_control(g, 3, v),
+        0x100 | 0x104 | 0x108 | 0x10C => timers_write_l(g, (o - 0x100) >> 2, v),
+        0x102 | 0x106 | 0x10A | 0x10E => timers_write_h(g, (o - 0x100) >> 2, v),
+        0x128 | 0x12A | 0x120 | 0x122 | 0x124 | 0x126 | 0x134 => io_w16(g, o.to_u64(), v),
+        0x130 => (),
+        0x132 => { io_w16(g, 0x132, v & 0xC3FF); key_irq_check(g) }
+        0x200 => io_w16(g, 0x200, v & 0x3FFF),
+        0x202 => {
+            let cur = io_r16(g, 0x202)
+            io_w16(g, 0x202, (cur & ~v) & 0x3FFF)
+        }
+        0x204 => { io_w16(g, 0x204, v & 0x7FFF); g.scalars.write_at(4, v) }
+        0x208 => io_w16(g, 0x208, v & 1),
+        0x300 => {
+            io_w16(g, 0x300, (io_r16(g, 0x300) & 0xFF00) | (v & 1))
+        }
+        _ => io_w16(g, o.to_u64(), v)
+    }
+}
+
+@overflow(wrap)
+pub fn io_write32(g: Gba, off: u32, value: u32) needs { std.Unsafe } {
+    let o = off & 0x3FC
+    match o {
+        0x028 | 0x02C | 0x038 | 0x03C => {
+            io_w32raw(g, o.to_u64(), value & 0x0FFFFFFF)
+            ppu_note_affine_write(g, o)
+        }
+        0x0A0 => apu_fifo_push32(g, 0, value),
+        0x0A4 => apu_fifo_push32(g, 1, value),
+        0x0B0 | 0x0B4 | 0x0BC | 0x0C0 | 0x0C8 | 0x0CC | 0x0D4 | 0x0D8 => {
+            io_w32raw(g, o.to_u64(), value)
+            let ch = (o - 0x0B0) / 12
+            dma_write_addr(g, ch)
+        }
+        0x0B8 | 0x0C4 | 0x0D0 | 0x0DC => {
+            let ch = (o - 0x0B8) / 12
+            dma_write_count(g, ch, value & 0xFFFF)
+            io_write16(g, o + 2, value >> 16)
+        }
+        0x100 | 0x104 | 0x108 | 0x10C => {
+            let ch = (o - 0x100) >> 2
+            timers_write_l(g, ch, value & 0xFFFF)
+            timers_write_h(g, ch, value >> 16)
+        }
+        _ => {
+            io_write16(g, o, value & 0xFFFF)
+            io_write16(g, o + 2, value >> 16)
+        }
+    }
+}
