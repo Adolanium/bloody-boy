@@ -99,6 +99,12 @@ fn run_cli() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, bba.core.Mem, std.U
     let asum: u64 = 0
     let anonzero: u64 = 0
     let acount: u64 = 0
+    let widx = find_arg(args, "--wav")
+    let wav_on = widx != 0xFFFF_FFFF_FFFF_FFFF && widx + 1 < args.len()
+    let wpath: str = if wav_on { args[widx + 1].clone() } else { "" }
+    let wfi = find_arg(args, "--wav-from")
+    let wav_from: u64 = if wfi != 0xFFFF_FFFF_FFFF_FFFF && wfi + 1 < args.len() { std.num.parse_u64(args[wfi + 1]) ?? 0 } else { 0 }
+    let wavbuf: Vec<u8> = []
     let i: u32 = 0
     while i < frames {
         let pressed: u32 = 0
@@ -119,6 +125,19 @@ fn run_cli() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, bba.core.Mem, std.U
                 if sv != 0 { anonzero += 1 }
                 ai += 1
                 acount += 1
+            }
+        }
+        if wav_on && i.to_u64() >= wav_from {
+            let an = bba.core.audio_frames(g)
+            let ab8 = std.ffi.MutPtr.from_raw<u8>(bba.core.audio_take(g).raw())
+            let ai: u32 = 0
+            while ai < an {
+                let so = (ai << 2).to_u64()
+                wavbuf.push_byte(ab8.read_at(so))
+                wavbuf.push_byte(ab8.read_at(so + 1))
+                wavbuf.push_byte(ab8.read_at(so + 2))
+                wavbuf.push_byte(ab8.read_at(so + 3))
+                ai += 1
             }
         }
         bba.core.audio_mark_clear(g)
@@ -143,6 +162,24 @@ fn run_cli() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, bba.core.Mem, std.U
     std.sys.Stdio.eprintln("frames=${frames} cycles=${total} pc=${bba.core.rget(g, 15).to_u64()} dispcnt=${bba.core.io_read16(g, 0)}")
     if astat {
         std.sys.Stdio.eprintln("audio_samples=${acount} nonzero=${anonzero} mean_abs=${if acount > 0 { asum / acount } else { 0 }}")
+    }
+    if wav_on {
+        let out: Vec<u8> = []
+        out.push_str("RIFF")
+        out.push_u32_le(36 + wavbuf.len().to_u32())
+        out.push_str("WAVEfmt ")
+        out.push_u32_le(16)
+        out.push_u16_le(1)
+        out.push_u16_le(2)
+        out.push_u32_le(32768)
+        out.push_u32_le(131072)
+        out.push_u16_le(4)
+        out.push_u16_le(16)
+        out.push_str("data")
+        out.push_u32_le(wavbuf.len().to_u32())
+        out.push_bytes(wavbuf)
+        try { std.sys.Fs.write(wpath, out)? } catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Cannot write $wpath"); bba.core.destroy(g); return } }
+        std.sys.Stdio.eprintln("wav_bytes=${out.len()} samples=${wavbuf.len() / 4}")
     }
     let so = find_arg(args, "--save-out")
     if so != 0xFFFF_FFFF_FFFF_FFFF && so + 1 < args.len() {

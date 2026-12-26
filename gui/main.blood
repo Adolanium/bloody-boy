@@ -82,6 +82,8 @@ const ST_AUD_WRITES: u64 = 0x44  // u32 successful waveOutWrite calls
 const ST_AUD_FAILS: u64 = 0x48   // u32 failed waveOutWrite calls
 const ST_AUD_ERR: u64 = 0x4C     // u32 last waveOutWrite error code
 
+const ST_AUD_EMPTY: u64 = 0x50   // queue drained unexpectedly between frames
+
 const OFF_WC: u64 = 0x0100       // WNDCLASSEXW (80 bytes)
 const OFF_MSG: u64 = 0x0180      // MSG (48 bytes)
 const OFF_RECT: u64 = 0x01C0     // RECT (16 bytes)
@@ -285,19 +287,25 @@ fn audio_init(m: std.ffi.MutPtr<u8>, st: u64) -> bool needs { W32, std.Unsafe } 
 fn audio_drain(m: std.ffi.MutPtr<u8>, st: u64) needs { W32, std.Unsafe } {
     let hwo = mr64(m, ST_HWO)
     if hwo == 0 { return }
+    // Prepared headers can be reused once Windows sets WHDR_DONE.
+    let pending = mr32(m, ST_INFLIGHT)
     let bi: u32 = 0
     while bi < 4 {
         let hdr = OFF_HDRS + bi.to_u64() * 48
+        if (mr32(m, hdr + 24) & 1) != 0 { pending &= ~(1 << bi) }
+        bi += 1
+    }
+    if pending == 0 && mr32(m, ST_INFLIGHT) != 0 {
+        mw32(m, ST_AUD_EMPTY, mr32(m, ST_AUD_EMPTY) + 1)
+    }
+    mw32(m, ST_INFLIGHT, pending)
+    // Start (or recover) with two contiguous buffers, giving one buffer of slack.
+    if pending == 0 && mr32(m, ST_RING_COUNT) < 2 * ABUF_FRAMES { return }
+    bi = 0
+    while bi < 4 {
+        let hdr = OFF_HDRS + bi.to_u64() * 48
         let bit: u32 = 1 << bi
-        let inflight = (mr32(m, ST_INFLIGHT) & bit) != 0
-        if inflight {
-            if (mr32(m, hdr + 24) & 1) != 0 { // WHDR_DONE
-                let _ = W32.waveOutUnprepareHeader(hwo, st + hdr, 48)
-                mw32(m, ST_INFLIGHT, mr32(m, ST_INFLIGHT) & ~bit)
-                mw32(m, hdr + 8, ABUF_BYTES)
-                let _ = W32.waveOutPrepareHeader(hwo, st + hdr, 48)
-            }
-        } else {
+        if (pending & bit) == 0 {
             let count = mr32(m, ST_RING_COUNT)
             if count >= ABUF_FRAMES {
                 let r = mr32(m, ST_RING_R)
@@ -618,7 +626,7 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
         let muted = if mute_mode == 1 { true } else if mute_mode == 2 { false } else { ff_active }
         if has_audio {
             let was = mr32(m, ST_MUTED) != 0
-            if muted && !was {
+            if ((muted || paused) && !was) || (cmd & 0x22) != 0 {
                 let _ = W32.waveOutReset(mr64(m, ST_HWO))
                 mw32(m, ST_INFLIGHT, 0)
                 mw32(m, ST_RING_COUNT, 0)
@@ -626,7 +634,7 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
                 mw32(m, ST_RING_W, 0)
                 mw32(m, ST_MUTED, 1)
             }
-            if !muted && was { mw32(m, ST_MUTED, 0) }
+            if !muted && !paused { mw32(m, ST_MUTED, 0) }
         }
 
         // Run emulated frames.
@@ -702,6 +710,7 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
 
     if g.dirty.read() != 0 { save_write(g, savp) }
     if has_audio {
+        std.sys.Stdio.eprintln("waveOut writes=${mr32(m, ST_AUD_WRITES)} failures=${mr32(m, ST_AUD_FAILS)} empty=${mr32(m, ST_AUD_EMPTY)}")
         let _ = W32.waveOutReset(mr64(m, ST_HWO))
         let i: u32 = 0
         while i < 4 {

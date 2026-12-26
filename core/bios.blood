@@ -58,7 +58,7 @@ fn swi_soft_reset(g: Gba) needs { std.Unsafe } {
 @overflow(wrap)
 fn swi_ram_reset(g: Gba, flags: u32) needs { std.Unsafe } {
     if (flags & 0x01) != 0 { zero_ram(g.ewram, 0x40000) }
-    if (flags & 0x02) != 0 { zero_ram(g.iwram, 0x8000) }
+    if (flags & 0x02) != 0 { zero_ram(g.iwram, 0x7E00) }
     if (flags & 0x04) != 0 { zero_ram(g.pal, 0x400) }
     if (flags & 0x08) != 0 { zero_ram(g.vram, 0x18000) }
     if (flags & 0x10) != 0 { zero_ram(g.oam, 0x400) }
@@ -78,6 +78,8 @@ fn swi_ram_reset(g: Gba, flags: u32) needs { std.Unsafe } {
         i = 0x100
         while i < 0x110 { io_w(g, i, 0); i += 1 }
     }
+    // RegisterRamReset always leaves the display in forced blank.
+    io_w16(g, R_DISPCNT.to_u64(), 0x0080)
 }
 
 @overflow(wrap)

@@ -82,6 +82,7 @@ pub fn dma_write_control(g: Gba, ch: u32, v: u32) needs { std.Unsafe } {
         d_set(g, ch, D_ON, 0)
         return
     }
+    // A fresh enable reloads the programmed addresses. Only internal cursors advance.
     d_set(g, ch, D_SRC, io_r32(g, d_reg(ch, 0)))
     d_set(g, ch, D_DST, io_r32(g, d_reg(ch, 1)))
     d_set(g, ch, D_CTRL, ctrl)
@@ -117,7 +118,6 @@ fn dma_run(g: Gba, ch: u32) needs { std.Unsafe } {
         }
         g.now.write(g.now.read() + 16)
         d_set(g, ch, D_SRC, fs)
-        io_w32raw(g, d_reg(ch, 0), fs)
         let repeat = (ctrl & 0x0200) != 0
         if repeat {
             d_set(g, ch, D_CUR, d_get(g, ch, D_LATCH))
@@ -161,8 +161,6 @@ fn dma_run(g: Gba, ch: u32) needs { std.Unsafe } {
         d_set(g, ch, D_SRC, src)
         let dst_next: u32 = if dst_ctrl == 3 { io_r32(g, d_reg(ch, 1)) & ~(unit - 1) } else { dst }
         d_set(g, ch, D_DST, dst_next)
-        io_w32raw(g, d_reg(ch, 0), src)
-        io_w32raw(g, d_reg(ch, 1), dst_next)
     } else {
         d_set(g, ch, D_CUR, 0)
         d_set(g, ch, D_SRC, src)
@@ -170,8 +168,6 @@ fn dma_run(g: Gba, ch: u32) needs { std.Unsafe } {
         d_set(g, ch, D_ON, 0)
         io_w16(g, d_reg(ch, 3), ctrl & 0x7FFF)
         io_w16(g, d_reg(ch, 2), 0)
-        io_w32raw(g, d_reg(ch, 0), src)
-        io_w32raw(g, d_reg(ch, 1), dst)
     }
 }
 

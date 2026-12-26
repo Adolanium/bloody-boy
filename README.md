@@ -12,7 +12,8 @@ No existing emulator core is wrapped or embedded; the core is implemented from h
   the cycle-driven scheduler. Memory lives in one VirtualAlloc arena reached through a copyable `Gba`
   handle.
 - `app/` (`bba.app`): headless CLI / test driver (`bba_rel.exe`) with tracing, dumps, scripted keys,
-  save in/out, PPM snapshots and audio statistics.
+  save in/out, PPM snapshots, audio statistics and optional PCM capture with `--wav output.wav`
+  and `--wav-from N` to skip the first N video frames. Capture buffers the whole clip in memory.
 - `gui/` (`bba.gui`): native Win32 frontend (`bba_gui.exe`) — raw Win32/winmm FFI, GDI `StretchDIBits`
   presentation, waveOut audio, keyboard input, file dialog, fast-forward, save write-back.
 - `tools/`: benchmark ROM generator, benchmark harness, GUI/multi-snapshot test helpers.

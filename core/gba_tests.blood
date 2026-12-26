@@ -223,7 +223,13 @@ test "sound fifo dma moves 16 bytes per request and leaves io intact" {
         assert ab.read_at(0x403) == 0x11
         assert ab.read_at(0x40C) == 0x00
         assert ab.read_at(0x40F) == 0xDD
-        assert read32(g, 0x040000BC) == 0x02000010 // SAD advanced by 16
+        dma_sound_request(g, 1)
+        assert ab.read_at(0x410) == 0x04 // second request advances the internal cursor
+        io_write16(g, 0x0C6, 0)
+        io_write16(g, 0x082, 0x0800)
+        io_write16(g, 0x0C6, 0xB600)
+        dma_sound_request(g, 1)
+        assert ab.read_at(0x400) == 0x44 // restart from programmed SAD
         assert read32(g, 0x040000C0) == 0x040000A0 // DAD fixed at FIFO_A
         assert io_read16(g, 0x084) == 0x80         // SOUNDCNT_X untouched
         assert (io_read16(g, 0x0C6) & 0x8000) != 0 // repeat keeps the channel enabled
@@ -350,6 +356,56 @@ test "lz77 vram variant writes packed bytes" {
         assert read16(g, 0x06000000) == 0x0201
         assert read16(g, 0x06000002) == 0x0403
         assert read16(g, 0x06000006) == 0x0807
+        destroy(g)
+    }
+}
+
+test "RegisterRamReset forces blank and preserves the BIOS work area" {
+    provide { Mem, std.Unsafe } {
+        let g = start(tiny_rom())
+        io_write16(g, 0, 0x403)
+        swi_ram_reset(g, 0)
+        assert io_read16(g, 0) == 0x80
+        write32(g, 0x03007DFC, 1)
+        write32(g, 0x03007E00, 2)
+        swi_ram_reset(g, 0xFF)
+        assert io_read16(g, 0) == 0x80
+        assert read32(g, 0x03007DFC) == 0
+        assert read32(g, 0x03007E00) == 2
+        destroy(g)
+    }
+}
+
+test "Direct Sound channels have independent gains and signed samples" {
+    provide { Mem, std.Unsafe } {
+        let g = start(tiny_rom())
+        io_write16(g, 0x084, 0x80)
+        io_write16(g, 0x082, 0x2104)
+        io_write8(g, 0x0A0, 32)
+        io_write8(g, 0x0A4, 224)
+        apu_timer_overflow(g, 0)
+        apu_step(g)
+        assert g.audio_buf.read_at(0) == -4096
+        assert g.audio_buf.read_at(1) == 8192
+        io_write16(g, 0x082, 0x2108)
+        apu_step(g)
+        assert g.audio_buf.read_at(2) == -8192
+        assert g.audio_buf.read_at(3) == 4096
+        destroy(g)
+    }
+}
+
+test "one tick of square length lasts until the first 512 Hz sequencer step" {
+    provide { Mem, std.Unsafe } {
+        let g = start(tiny_rom())
+        io_write16(g, 0x084, 0x80)
+        io_write16(g, 0x068, 0xF03F)
+        io_write16(g, 0x06C, 0xC000)
+        let i: u32 = 0
+        while i < 63 { apu_step(g); i += 1 }
+        assert apu_status(g) == 2
+        apu_step(g)
+        assert apu_status(g) == 0
         destroy(g)
     }
 }

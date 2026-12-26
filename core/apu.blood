@@ -122,7 +122,7 @@ pub fn apu_write16(g: Gba, off: u32, v: u32) needs { std.Unsafe } {
         return
     }
     if o == 0x082 {
-        io_w16(g, 0x082, v & 0x77FF)
+        io_w16(g, 0x082, v & 0x770F)
         if (v & 0x0800) != 0 {
             aws(g, W_FA_COUNT, 0)
             aws(g, W_FA_RD, 0)
@@ -504,7 +504,8 @@ pub fn apu_step(g: Gba) needs { std.Unsafe } {
     let wv = wave_sample(g)
     let ns = noise_sample(g)
     let sc = aw(g, W_SEQCOUNT) + 1
-    if sc >= 16 {
+    // 32768 Hz sample clock / 64 = 512 Hz PSG sequencer.
+    if sc >= 64 {
         aws(g, W_SEQCOUNT, 0)
         frame_sequencer(g)
     } else {
@@ -531,10 +532,11 @@ pub fn apu_step(g: Gba) needs { std.Unsafe } {
         let fa = aw(g, W_FA_LAST).to_i32()
         let fb = aw(g, W_FB_LAST).to_i32()
         let av: i32 = if (cnt_h & 4) != 0 { 4 } else { 2 }
+        let bv: i32 = if (cnt_h & 8) != 0 { 4 } else { 2 }
         if (cnt_h & 0x100) != 0 { right += fa * av }
         if (cnt_h & 0x200) != 0 { left += fa * av }
-        if (cnt_h & 0x1000) != 0 { right += fb * av }
-        if (cnt_h & 0x2000) != 0 { left += fb * av }
+        if (cnt_h & 0x1000) != 0 { right += fb * bv }
+        if (cnt_h & 0x2000) != 0 { left += fb * bv }
     }
     if g.audio_on.read() != 0 {
         let len = g.audio_len.read()

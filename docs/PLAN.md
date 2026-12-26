@@ -41,6 +41,7 @@ player open a ROM, play immediately, save, and fast-forward hard.
 ### Audio
 - [x] PSG channels: 2 square, wave, noise; envelope, sweep, length, frame sequencer.
 - [x] Direct Sound A/B FIFOs clocked by Timer 0/1, DMA refill, mixing and master volume.
+- [x] Correct PSG sequencer timing and independent FIFO gains. Prime waveOut with two buffers on start and recovery.
 - [ ] Audio sync and buffering in the frontend (best-effort ring buffer; no dynamic rate control yet).
 
 ### Timing, DMA, IRQ, input
