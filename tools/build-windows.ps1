@@ -3,7 +3,8 @@ $ErrorActionPreference='Stop'
 Push-Location "$PSScriptRoot/.."
 try {
     New-Item -ItemType Directory -Force build | Out-Null
-    blood build bba.gui.main --release -o build/bba_gui.exe
+    $executable = Join-Path (Get-Location) 'build/Bloody Boy.exe'
+    blood build bba.gui.main --release -o $executable
     if ($LASTEXITCODE) {throw 'Blood build failed'}
     if (-not ('BbaResources' -as [type])) {
         Add-Type @"
@@ -24,7 +25,7 @@ public static class BbaResources {
     $group=[IO.MemoryStream]::new()
     $writer=[IO.BinaryWriter]::new($group)
     $writer.Write($ico,0,6)
-    $handle=[BbaResources]::BeginUpdateResource((Resolve-Path build/bba_gui.exe).Path,$false)
+    $handle=[BbaResources]::BeginUpdateResource($executable,$false)
     if (!$handle) {throw 'Cannot update executable resources'}
     $discard=$true
     try {

@@ -57,7 +57,7 @@ player open a ROM, play immediately, save, and fast-forward hard.
 - [x] Save image load/erase/dirty tracking API for the frontend.
 - [ ] Write-back trigger policy and save file naming in the frontend.
 
-## Phase 3 — Frontend (native Windows, `gui/` -> `bba_gui.exe`)
+## Phase 3 — Frontend (native Windows, `gui/` -> `Bloody Boy.exe`)
 
 - [x] Win32 window, message loop, keyboard input mapping (Z=A, X=B, Backspace=Select, Enter=Start,
       arrows=D-pad, S=R, A=L).

@@ -4,7 +4,7 @@ from PIL import ImageGrab
 user32 = ctypes.windll.user32
 user32.SetProcessDPIAware()
 
-exe = r'E:\Dev\BBA\blood-boy-advanced\build\bba_gui.exe'
+exe = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'build', 'Bloody Boy.exe')
 proc = None
 hwnd = None
 

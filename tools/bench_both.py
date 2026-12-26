@@ -4,7 +4,7 @@ u = ctypes.windll.user32
 u.SetProcessDPIAware()
 ROM = os.path.abspath(sys.argv[3])
 SAV = os.path.splitext(ROM)[0] + '.sav'
-OURS = r'E:\Dev\BBA\blood-boy-advanced\build\bba_gui.exe'
+OURS = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'build', 'Bloody Boy.exe')
 VBA = r'E:\Dev\BBA\visualboyadvance-m.exe'
 
 def read_counter():

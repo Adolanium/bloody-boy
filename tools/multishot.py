@@ -28,7 +28,7 @@ for s in specs:
             keys.append((f, mask, dur)); f += step
     else:
         keys.append((int(parts[0]), int(parts[1]), int(parts[2])))
-exe = r'E:\Dev\BBA\blood-boy-advanced\build\bba_rel.exe'
+exe = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'build', 'bba_rel.exe')
 base = r'E:\Dev\BBA\analysis\%s' % name
 for p in glob.glob(base + '*.ppm') + glob.glob(base + '*.png') + [base + '.txt']:
     if os.path.exists(p): os.remove(p)
