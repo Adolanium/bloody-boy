@@ -19,6 +19,12 @@ pub extern service U32 {
     fn DestroyMenu(menu: u64) -> i32 = "DestroyMenu"
     fn CheckMenuItem(menu: u64, id: u32, flags: u32) -> u32 = "CheckMenuItem"
     fn MessageBoxW(hwnd: u64, text: u64, title: u64, flags: u32) -> i32 = "MessageBoxW"
+    fn GetMessageW(msg: u64, hwnd: u64, min: u32, max: u32) -> i32 = "GetMessageW"
+    fn DrawIconEx(dc: u64, x: i32, y: i32, icon: u64, w: i32, h: i32, index: u32, brush: u64, flags: u32) -> i32 = "DrawIconEx"
+    fn DrawTextW(dc: u64, text: u64, n: i32, rc: u64, format: u32) -> i32 = "DrawTextW"
+    fn DragAcceptFiles(hwnd: u64, enabled: i32) = "DragAcceptFiles"
+    fn DragQueryFileW(drop: u64, index: u32, path: u64, count: u32) -> u32 = "DragQueryFileW"
+    fn DragFinish(drop: u64) = "DragFinish"
     fn RegisterClassExW(wc: u64) -> u16 = "RegisterClassExW"
     fn CreateWindowExW(ex_style: u32, cls: u64, title: u64, style: u32, x: i32, y: i32, w: i32, h: i32, parent: u64, menu: u64, inst: u64, param: u64) -> u64 = "CreateWindowExW"
     fn DefWindowProcW(hwnd: u64, msg: u32, wp: u64, lp: u64) -> u64 = "DefWindowProcW"
@@ -48,6 +54,13 @@ pub extern service U32 {
 }
 
 pub extern service G32 {
+    fn CreateSolidBrush(color: u32) -> u64 = "CreateSolidBrush"
+    fn CreateFontW(h: i32, w: i32, angle: i32, orientation: i32, weight: i32, italic: u32, underline: u32, strike: u32, charset: u32, prec: u32, clip: u32, quality: u32, pitch: u32, name: u64) -> u64 = "CreateFontW"
+    fn SelectObject(dc: u64, object: u64) -> u64 = "SelectObject"
+    fn DeleteObject(object: u64) -> i32 = "DeleteObject"
+    fn SetBkMode(dc: u64, mode: i32) -> i32 = "SetBkMode"
+    fn SetTextColor(dc: u64, color: u32) -> u32 = "SetTextColor"
+    fn RoundRect(dc: u64, x: i32, y: i32, right: i32, bottom: i32, w: i32, h: i32) -> i32 = "RoundRect"
     fn StretchDIBits(hdc: u64, x: i32, y: i32, w: i32, h: i32, xsrc: i32, ysrc: i32, wsrc: i32, hsrc: i32, bits: u64, bmi: u64, usage: u32, rop: u32) -> i32 = "StretchDIBits"
     fn SetStretchBltMode(hdc: u64, mode: i32) -> i32 = "SetStretchBltMode"
     fn GetStockObject(index: i32) -> u64 = "GetStockObject"
@@ -305,11 +318,31 @@ fn on_key_up(st: u64, vk: u32) needs { std.Unsafe } {
     if vk == 0x20 { mw32(m, ST_HOT, mr32(m, ST_HOT) & ~1) }
 }
 
-fn wnd_inner(hwnd: u64, msg: u32, wp: u64, lp: u64) -> u64 needs { U32, W32, std.Unsafe } {
+fn wnd_inner(hwnd: u64, msg: u32, wp: u64, lp: u64) -> u64 needs { U32, G32, W32, std.Unsafe } {
     if msg == 0x0001 { return 0 } // WM_CREATE
     let st = U32.GetWindowLongPtrW(hwnd, 0xFFFF_FFFF_FFFF_FFEB) // GWLP_USERDATA
     if st == 0 { return U32.DefWindowProcW(hwnd, msg, wp, lp) }
     let m = std.ffi.MutPtr.from_raw<u8>(st)
+    if msg == 0x0233 { // WM_DROPFILES
+        let n = U32.DragQueryFileW(wp, 0, 0, 0)
+        if n > 0 && n < 1024 {
+            let _ = U32.DragQueryFileW(wp, 0, st + OFF_DROP, 1024)
+            mw32(m, ST_CMD, mr32(m, ST_CMD) | 256)
+        }
+        U32.DragFinish(wp)
+        return 0
+    }
+    if mr32(m, ST_HOME) != 0 {
+        if msg == 15 { home_paint(m, hwnd) }
+        if msg == 0x0202 {
+            let _ = U32.GetClientRect(hwnd, st + OFF_RECT)
+            let x = (lp & 65535).to_i32() - mr32(m, OFF_RECT + 8).to_i32() / 2
+            let y = ((lp >> 16) & 65535).to_i32() - mr32(m, OFF_RECT + 12).to_i32() / 2
+            if x >= -104 && x < 104 && y >= 78 && y < 126 { mw32(m, ST_CMD, 32) }
+            return 0
+        }
+        if msg == 0x0100 && (wp == 13 || wp == 32) { mw32(m, ST_CMD, 32); return 0 }
+    }
     if msg == 0x0111 { choose_command(m, (wp & 0xFFFF).to_u32()); return 0 }
     if msg == 0x0211 { // WM_ENTERMENULOOP
         flush_audio(m)
@@ -354,7 +387,7 @@ fn wnd_inner(hwnd: u64, msg: u32, wp: u64, lp: u64) -> u64 needs { U32, W32, std
 
 @c_fn("bba_wndproc")
 pub fn wnd_proc(hwnd: u64, msg: u32, wp: u64, lp: u64) -> u64 {
-    provide { U32, W32, std.Unsafe } {
+    provide { U32, G32, W32, std.Unsafe } {
         wnd_inner(hwnd, msg, wp, lp)
     }
 }
@@ -565,7 +598,7 @@ fn sav_path_for(rom_path: str) -> str {
     out.push_byte(0x73)
     out.push_byte(0x61)
     out.push_byte(0x76)
-    std.bytes.to_str_ascii(out) ?? ""
+    std.bytes.to_str(out) ?? ""
 }
 
 fn save_write(g: bba.core.Gba, sav_path: str) needs { std.sys.Fs, std.Unsafe } {
@@ -593,15 +626,7 @@ fn open_dialog(m: std.ffi.MutPtr<u8>, st: u64) -> str needs { U32, C32, std.Unsa
     mw64(m, ofn + 88, st + OFF_DLGTITLE)
     mw32(m, ofn + 96, 0x180C) // OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY
     if C32.GetOpenFileNameW(st + ofn) == 0 { return "" }
-    let out: Vec<u8> = []
-    let k: u64 = 0
-    let ch: u32 = mr16(m, fbuf)
-    while k < 1023 && ch != 0 {
-        if ch < 128 { out.push_byte(ch.to_u8()) } else { out.push_byte(0x3F) }
-        k += 1
-        ch = mr16(m, fbuf + k * 2)
-    }
-    std.bytes.to_str_ascii(out) ?? ""
+    selected_path(m, fbuf)
 }
 
 fn init_ui(m: std.ffi.MutPtr<u8>, st: u64) needs { K32, U32, std.Unsafe } {
@@ -634,6 +659,7 @@ fn init_ui(m: std.ffi.MutPtr<u8>, st: u64) needs { K32, U32, std.Unsafe } {
     mw64(m, wc + 8, std.ffi.CFn.raw(U32.wndproc_sym()))
     mw64(m, wc + 24, K32.GetModuleHandleW(0))
     let module = K32.GetModuleHandleW(0)
+    mw64(m, ST_LOGO, U32.LoadImageW(module, 1, 1, 128, 128, 0x8000))
     mw64(m, wc + 32, U32.LoadImageW(module, 1, 1, U32.GetSystemMetrics(11), U32.GetSystemMetrics(12), 0x8000))
     mw64(m, wc + 72, U32.LoadImageW(module, 1, 1, U32.GetSystemMetrics(49), U32.GetSystemMetrics(50), 0x8000))
     mw64(m, wc + 40, U32.LoadCursorW(0, 32512)) // IDC_ARROW
@@ -660,14 +686,14 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
     mw32(m, ST_RUN, 1)
     mw32(m, ST_INTSCALE, 1)
     let _ = U32.SetWindowLongPtrW(hwnd, 0xFFFF_FFFF_FFFF_FFEB, st)
+    U32.DragAcceptFiles(hwnd, 1)
     let _ = U32.ShowWindow(hwnd, 5)
     let _ = U32.UpdateWindow(hwnd)
     let _ = W32.timeBeginPeriod(1)
-    let has_audio = audio_init(m, st)
 
     // Pick the ROM: command line first, otherwise the native open dialog.
     let args = std.os.args()
-    let rom_path: str = if args.len() > 0 { args[0].clone() } else { open_dialog(m, st) }
+    let rom_path: str = if args.len() > 0 { args[0].clone() } else { home_open(m, st) }
     if rom_path.len() == 0 {
         let _ = U32.DestroyWindow(hwnd)
         let _ = W32.timeEndPeriod(1)
@@ -689,6 +715,7 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
         let _ = K32.VirtualFree(st, 0, 0x8000)
         return 4
     }
+    let has_audio = audio_init(m, st)
     let savp = sav_path_for(rom_path)
     let sv = std.sys.Fs.read(savp) ?? Vec.new()
     if sv.len() > 0 { bba.core.load_save(g, sv) }
@@ -728,7 +755,7 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
             mw32(m, ST_CHOICE, 0)
             if choice >= 100 && choice <= 104 { ff_idx = choice - 100 }
             if choice >= 110 && choice <= 112 { mute_mode = choice - 110 }
-            if choice == 93 || (cmd & 32) != 0 { flush_audio(m) }
+            if choice == 93 || (cmd & 0x120) != 0 { flush_audio(m) }
             if choice == 93 {
                 wstr(m, OFF_LABEL, "Arrows   D-pad\nZ / X   A / B\nA / S   L / R\nEnter / Backspace   Start / Select\n\nSpace   Hold for unlimited speed\nTab   Cycle speed\n+ / -   Volume\nM   Cycle mute mode\nP   Pause or resume\nF5   Reset\nF11   Fullscreen\nI   Integer scaling\nCtrl+O   Open ROM")
                 let _ = U32.MessageBoxW(hwnd, st + OFF_LABEL, st + OFF_TITLE, 0x40)
@@ -743,8 +770,8 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
             if (cmd & 8) != 0 { mute_mode = (mute_mode + 1) % 3 }
             if (cmd & 16) != 0 { toggle_fullscreen(m, st) }
             if (cmd & 64) != 0 { mw32(m, ST_INTSCALE, if mr32(m, ST_INTSCALE) != 0 { 0 } else { 1 }) }
-            if (cmd & 32) != 0 {
-                let np = open_dialog(m, st)
+            if (cmd & 0x120) != 0 {
+                let np = if (cmd & 256) != 0 { selected_path(m, OFF_DROP) } else { open_dialog(m, st) }
                 if np.len() > 0 {
                     if g.dirty.read() != 0 { save_write(g, savp) }
                     let nr = std.sys.Fs.read(np) ?? Vec.new()

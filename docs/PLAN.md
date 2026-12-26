@@ -61,7 +61,7 @@ player open a ROM, play immediately, save, and fast-forward hard.
 
 - [x] Win32 window, message loop, keyboard input mapping (Z=A, X=B, Backspace=Select, Enter=Start,
       arrows=D-pad, S=R, A=L).
-- [x] Native open-file dialog (`GetOpenFileNameW`, GBA filter); command-line ROM argument.
+- [x] Native GB/GBC/GBA picker, start screen, drag and drop, command-line cartridge path and Unicode save paths.
 - [x] DIB/GDI presentation (`StretchDIBits`) with integer scaling (toggle with I), resizing, fullscreen
       (F11 / Alt+Enter / Esc to leave).
 - [x] winmm waveOut audio output (32768 Hz stereo s16, 4 x 1024-frame ring buffers, 32768 Hz APU feed).

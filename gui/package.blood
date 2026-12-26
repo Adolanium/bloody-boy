@@ -15,6 +15,19 @@ Package {
             "DestroyMenu",
             "CheckMenuItem",
             "MessageBoxW",
+            "GetMessageW",
+            "DrawIconEx",
+            "DrawTextW",
+            "DragAcceptFiles",
+            "DragQueryFileW",
+            "DragFinish",
+            "CreateSolidBrush",
+            "CreateFontW",
+            "SelectObject",
+            "DeleteObject",
+            "SetBkMode",
+            "SetTextColor",
+            "RoundRect",
             "RegisterClassExW",
             "CreateWindowExW",
             "DefWindowProcW",
@@ -54,7 +67,7 @@ Package {
             "bba_wndproc",
         ]
         windows: Link {
-            libs: ["user32", "gdi32", "comdlg32", "winmm", "kernel32"]
+            libs: ["user32", "gdi32", "comdlg32", "winmm", "kernel32", "shell32"]
         }
     }
 }

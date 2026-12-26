@@ -8,7 +8,8 @@ No existing emulator core is wrapped or embedded; the core is implemented from h
 
 ## Cartridges
 
-Open a raw cartridge in the picker or pass its path on the command line.
+Open a raw cartridge in the picker, drop one onto the window or pass its path on the command line.
+Cancel the initial picker to see the start screen. Press Enter or Ctrl+O to reopen it.
 The header selects the system.
 
 | Files | Supported hardware |
