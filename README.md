@@ -1,43 +1,54 @@
+<a name="top"></a>
 <p align="center">
-  <img src="assets/icon.png" width="144" alt="Bloody Boy’s red droplet with an ivory D-pad">
-</p>
-
-<h1 align="center">Bloody Boy</h1>
-
-<p align="center">
-  <strong>Game Boy &nbsp;·&nbsp; Game Boy Color &nbsp;·&nbsp; Game Boy Advance</strong><br>
-  A native Windows emulator written in Blood.
+  <img src="assets/readme/banner.png" width="100%" alt="Bloody Boy">
 </p>
 
 <p align="center">
-  <a href="#quick-start">Quick start</a> &nbsp;·&nbsp;
-  <a href="#controls">Controls</a> &nbsp;·&nbsp;
-  <a href="#compatibility">Compatibility</a> &nbsp;·&nbsp;
-  <a href="LICENSE">MIT license</a>
+  <strong>Three generations of Game Boy on Windows, written in Blood.</strong><br>
+  Drop in a cartridge, pick up your save, and hold <kbd>Space</kbd> to fast-forward.
 </p>
 
----
+<p align="center">
+  <a href="#quick-start"><strong>Quick start</strong></a> &nbsp; • &nbsp;
+  <a href="#controls"><strong>Controls</strong></a> &nbsp; • &nbsp;
+  <a href="#compatibility"><strong>Compatibility</strong></a> &nbsp; • &nbsp;
+  <a href="docs/PLAN.md"><strong>Roadmap</strong></a>
+</p>
 
-Open a cartridge, pick up your save, and hold <kbd>Space</kbd> to fly through slow stretches. Release it to return to your selected speed. Bloody Boy mutes fast-forward by default, and you can change that in **Settings → Mute mode**.
+<div align="center">
+<table>
+  <tr>
+    <td align="center" width="260">
+      <img src="assets/readme/gb.svg" width="112" alt=""><br>
+      <strong>Game Boy</strong><br>
+      <code>.gb</code> <code>.sgb</code>
+    </td>
+    <td align="center" width="260">
+      <img src="assets/readme/gba.svg" width="112" alt=""><br>
+      <strong>Game Boy Advance</strong><br>
+      <code>.gba</code> <code>.agb</code>
+    </td>
+    <td align="center" width="260">
+      <img src="assets/readme/gbc.svg" width="112" alt=""><br>
+      <strong>Game Boy Color</strong><br>
+      <code>.gbc</code> <code>.gb</code>
+    </td>
+  </tr>
+</table>
+</div>
 
-## Quick start
+<a name="quick-start"></a>
+<h2 align="center">Quick start</h2>
 
-If you already have **Bloody Boy.exe**, double-click it and choose a ROM. You can also drop a cartridge onto the window or press <kbd>Ctrl</kbd> + <kbd>O</kbd> to switch games.
+<p align="center">
+  Launch <strong>Bloody Boy.exe</strong> and choose an uncompressed ROM.<br>
+  To switch games, drag a file onto the window or press <kbd>Ctrl</kbd> + <kbd>O</kbd>.
+</p>
 
 <details>
-<summary><strong>See the Windows start screen</strong></summary>
+<summary><strong>Build from source on Windows</strong></summary>
 
-<p align="center">
-  <img src="assets/welcome.png" width="680" alt="Bloody Boy start screen showing the cartridge picker button and drag-and-drop shortcut">
-</p>
-
-Cancel the initial file picker to see this screen. Press Enter to open it again.
-
-</details>
-
-### Build on Windows
-
-Install the Blood toolchain with Clang 16 or newer, then run these commands in PowerShell. The Windows build script embeds the icon in the executable.
+Install the Blood toolchain and Clang 16 or newer. Run the following in PowerShell to build and launch the Windows app with its embedded icon.
 
 ```powershell
 git clone https://github.com/Adolanium/bloody-boy.git
@@ -52,40 +63,69 @@ To launch a game directly, pass the ROM path as the first argument.
 & ".\build\Bloody Boy.exe" "C:\Games\My Game.gba"
 ```
 
-**Saves** load automatically from a matching `.sav` beside the ROM. Bloody Boy checks for changes about once a second and writes pending saves when you switch games or exit. Keep the folder writable and give each cartridge a distinct base name so two games never share a save by accident.
+</details>
 
-## Controls
+<details>
+<summary><strong>Preview the Windows start screen</strong></summary>
 
-| Action | Keyboard |
-|:--|:--|
-| D-pad | Arrow keys |
-| A / B | <kbd>Z</kbd> / <kbd>X</kbd> |
-| L / R | <kbd>A</kbd> / <kbd>S</kbd> |
-| Start / Select | <kbd>Enter</kbd> / <kbd>Backspace</kbd> |
-| Hold for unlimited speed | <kbd>Space</kbd> |
-| Cycle 1×, 2×, 4×, 8× and unlimited | <kbd>Tab</kbd> |
-| Pause or resume | <kbd>P</kbd> |
-| Reset | <kbd>F5</kbd> |
-| Raise or lower volume by 10% | <kbd>+</kbd> / <kbd>−</kbd> |
-| Cycle automatic, always or never mute | <kbd>M</kbd> |
-| Toggle fullscreen | <kbd>F11</kbd> or <kbd>Alt</kbd> + <kbd>Enter</kbd> |
-| Leave fullscreen | <kbd>Esc</kbd> |
-| Switch between integer scaling and aspect fit | <kbd>I</kbd> |
-| Open another cartridge | <kbd>Ctrl</kbd> + <kbd>O</kbd> |
-| Show keyboard controls | <kbd>F1</kbd> |
+<p align="center">
+  <img src="assets/welcome.png" width="620" alt="Bloody Boy start screen with the cartridge picker and drag-and-drop shortcut"><br>
+  Cancel the initial file picker to see this screen. Press <kbd>Enter</kbd> to reopen it.
+</p>
 
-Volume starts at **20%** each launch. A stereo limiter controls peaks before the app volume setting. The title bar shows the active system, frame rate, speed and audio status.
+</details>
 
-## Compatibility
+<details>
+<summary><strong>Find your saves</strong></summary>
 
-Bloody Boy reads the cartridge header to select the system. Use uncompressed ROM images.
+Bloody Boy loads the matching `.sav` beside each ROM. It checks for changes about once a second and writes pending saves when you switch games or exit. Keep the folder writable. Give each cartridge a distinct filename before the extension so two games never share a save.
 
-Raw `.bin` images also work with a recognized cartridge header. GB and GBC modes support ROM-only cartridges, MBC1, MBC2, MBC3 RAM and MBC5. Super Game Boy enhancements, real-time clocks, specialty controllers, link cables and compressed archives are unsupported. GBA EEPROM support is incomplete.
+</details>
 
+<a name="controls"></a>
+<h2 align="center">Controls</h2>
 
-## Under the hood
+<p align="center">
+  <kbd>1×</kbd> &nbsp;→&nbsp; <kbd>2×</kbd> &nbsp;→&nbsp; <kbd>4×</kbd> &nbsp;→&nbsp; <kbd>8×</kbd> &nbsp;→&nbsp; <kbd>Unlimited</kbd><br><br>
+  Tap <kbd>Tab</kbd> to cycle speeds. Hold <kbd>Space</kbd> for unlimited speed and release to return.
+</p>
 
-The [emulation core](core/) is an independent implementation. The ARM7TDMI and SM83 interpreters share audio and save infrastructure. The [Windows frontend](gui/) uses Win32, GDI and waveOut. The [headless runner](app/) supports scripted input, snapshots and audio capture.
+<div align="center">
+
+| Cartridge | Keys | Window & audio | Keys |
+|:--|:--:|:--|:--:|
+| D-pad | <kbd>←</kbd> <kbd>↑</kbd> <kbd>↓</kbd> <kbd>→</kbd> | Fullscreen | <kbd>F11</kbd> or <kbd>Alt</kbd> + <kbd>Enter</kbd> |
+| A / B | <kbd>Z</kbd> / <kbd>X</kbd> | Leave fullscreen | <kbd>Esc</kbd> |
+| L / R | <kbd>A</kbd> / <kbd>S</kbd> | Integer scale / aspect fit | <kbd>I</kbd> |
+| Start / Select | <kbd>Enter</kbd> / <kbd>Backspace</kbd> | Volume ±10% | <kbd>+</kbd> / <kbd>−</kbd> |
+| Pause / resume | <kbd>P</kbd> | Cycle mute mode | <kbd>M</kbd> |
+| Reset | <kbd>F5</kbd> | Keyboard help | <kbd>F1</kbd> |
+
+</div>
+
+<p align="center">
+  Volume starts at <strong>20%</strong>. A stereo limiter controls peaks before volume adjustment.<br>
+  <strong>Settings → Mute mode</strong> lets you mute during fast-forward only (default), always, or never.<br>
+  The title bar shows the system, frame rate, speed, and audio status.
+</p>
+
+<a name="compatibility"></a>
+<h2 align="center">Compatibility</h2>
+
+<p align="center">Bloody Boy identifies cartridges by their headers, including dual-mode <code>.gb</code> and raw <code>.bin</code> images.</p>
+
+**GB and GBC** support ROM-only cartridges, MBC1, MBC2, MBC3 RAM, and MBC5. Super Game Boy enhancements, real-time clocks, specialty controllers, link cables, and compressed archives are unsupported.
+
+<h2 align="center">Under the hood</h2>
+
+<div align="center">
+
+| [Emulation core](core/) | [Windows frontend](gui/) | [Headless runner](app/) |
+|:--:|:--:|:--:|
+| ARM7TDMI and SM83 interpreters | Win32, GDI, and waveOut | Scripted input and frame capture |
+| Shared audio and save handling | Scaling and live statistics | Raw and filtered audio capture |
+
+</div>
 
 <details>
 <summary><strong>Run tests and capture a frame</strong></summary>
@@ -100,3 +140,8 @@ blood build bba.app.main --release -o build/bba_rel.exe
 Use `--key 300 8 6` to press Start for six frames beginning at frame 300. Add `--wav audio.wav` to capture raw samples, `--wav-from 100` to skip the first 100 frames, or `--playback` to include filtering and limiting before volume adjustment. Audio capture keeps the entire clip in memory.
 
 </details>
+
+<p align="center">
+  <a href="#top"><img src="assets/icon.png" width="42" alt="Back to top"></a><br>
+  <strong>Bloody Boy</strong> &nbsp;·&nbsp; <a href="LICENSE">MIT license</a> &nbsp;·&nbsp; <a href="#top">Back to top ↑</a>
+</p>
