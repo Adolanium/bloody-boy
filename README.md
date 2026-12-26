@@ -42,14 +42,15 @@
 <h2 align="center">Quick start</h2>
 
 <p align="center">
-  Launch <strong>Bloody Boy.exe</strong> and choose an uncompressed ROM.<br>
+  Copy <strong>Bloody Boy.exe</strong> anywhere on Windows and choose an uncompressed ROM.<br>
+  No installer, companion DLLs, Blood toolchain, or separate Visual C++ runtime required.<br>
   To switch games, drag a file onto the window or press <kbd>Ctrl</kbd> + <kbd>O</kbd>.
 </p>
 
 <details>
 <summary><strong>Build from source on Windows</strong></summary>
 
-Install the Blood toolchain and Clang 16 or newer. Run the following in PowerShell to build and launch the Windows app with its embedded icon.
+For development, install the Blood toolchain, Clang 16 or newer with `llvm-objdump`, and the MSVC static runtime libraries. The build links the runtime into the executable and checks its imports. Run the following in PowerShell to build and launch the Windows app with its embedded icon.
 
 ```powershell
 git clone https://github.com/Adolanium/bloody-boy.git

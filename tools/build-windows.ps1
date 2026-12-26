@@ -4,8 +4,20 @@ Push-Location "$PSScriptRoot/.."
 try {
     New-Item -ItemType Directory -Force build | Out-Null
     $executable = Join-Path (Get-Location) 'build/Bloody Boy.exe'
-    blood build bba.gui.main --release -o $executable
-    if ($LASTEXITCODE) {throw 'Blood build failed'}
+    # lld-link processes LINK before Blood's default import libraries. Resolve
+    # runtime symbols from static archives first, including CRT startup.
+    $priorLink = $env:LINK
+    try {
+        $env:LINK = "libcmt.lib libvcruntime.lib libucrt.lib /NODEFAULTLIB:msvcrt /NODEFAULTLIB:vcruntime /NODEFAULTLIB:ucrt $priorLink"
+        blood build bba.gui.main --release -o $executable
+        if ($LASTEXITCODE) {throw 'Blood build failed'}
+    } finally {
+        $env:LINK = $priorLink
+    }
+    $imports = llvm-objdump -p $executable
+    if ($LASTEXITCODE -or !($imports -match 'DLL Name:')) {throw 'Cannot verify executable imports'}
+    $runtime = $imports -match 'DLL Name:\s+(vcruntime|msvcp|msvcr|ucrtbase|api-ms-win-crt)'
+    if ($runtime) {throw "Unexpected dynamic runtime dependency: $runtime"}
     if (-not ('BbaResources' -as [type])) {
         Add-Type @"
 using System;
