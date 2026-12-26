@@ -1,0 +1,52 @@
+Package {
+    name: "bba.gui"
+    version: "0.1.0"
+    entry: "bba.gui.main"
+    deps: [Dep { name: "bba.core", source: .Path { path: "../core" }, allow_ffi: true }]
+    ffi: Ffi {
+        symbols: [
+            "GetModuleHandleW",
+            "VirtualAlloc",
+            "VirtualFree",
+            "RegisterClassExW",
+            "CreateWindowExW",
+            "DefWindowProcW",
+            "ShowWindow",
+            "UpdateWindow",
+            "PeekMessageW",
+            "TranslateMessage",
+            "DispatchMessageW",
+            "PostQuitMessage",
+            "DestroyWindow",
+            "GetClientRect",
+            "GetWindowLongPtrW",
+            "SetWindowLongPtrW",
+            "SetWindowTextW",
+            "LoadCursorW",
+            "SetWindowPos",
+            "GetSystemMetrics",
+            "ValidateRect",
+            "GetDC",
+            "ReleaseDC",
+            "FillRect",
+            "GetKeyState",
+            "SetProcessDPIAware",
+            "StretchDIBits",
+            "SetStretchBltMode",
+            "GetStockObject",
+            "GetOpenFileNameW",
+            "waveOutOpen",
+            "waveOutPrepareHeader",
+            "waveOutWrite",
+            "waveOutUnprepareHeader",
+            "waveOutReset",
+            "waveOutClose",
+            "timeBeginPeriod",
+            "timeEndPeriod",
+            "bba_wndproc",
+        ]
+        windows: Link {
+            libs: ["user32", "gdi32", "comdlg32", "winmm", "kernel32"]
+        }
+    }
+}

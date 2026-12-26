@@ -1,0 +1,724 @@
+namespace bba.gui
+
+// ---------------------------------------------------------------------------
+// Win32 / winmm FFI (raw u64 handles and pointers; structs are laid out in a
+// native scratch block so the frontend needs no C shim).
+// ---------------------------------------------------------------------------
+
+pub extern service K32 {
+    fn GetModuleHandleW(name: u64) -> u64 = "GetModuleHandleW"
+    fn VirtualAlloc(at: u64, bytes: u64, kind: u32, protect: u32) -> u64 = "VirtualAlloc"
+    fn VirtualFree(at: u64, bytes: u64, kind: u32) -> i32 = "VirtualFree"
+}
+
+pub extern service U32 {
+    fn RegisterClassExW(wc: u64) -> u16 = "RegisterClassExW"
+    fn CreateWindowExW(ex_style: u32, cls: u64, title: u64, style: u32, x: i32, y: i32, w: i32, h: i32, parent: u64, menu: u64, inst: u64, param: u64) -> u64 = "CreateWindowExW"
+    fn DefWindowProcW(hwnd: u64, msg: u32, wp: u64, lp: u64) -> u64 = "DefWindowProcW"
+    fn ShowWindow(hwnd: u64, cmd: i32) -> i32 = "ShowWindow"
+    fn UpdateWindow(hwnd: u64) -> i32 = "UpdateWindow"
+    fn PeekMessageW(msg: u64, hwnd: u64, min: u32, max: u32, remove: u32) -> i32 = "PeekMessageW"
+    fn TranslateMessage(msg: u64) -> i32 = "TranslateMessage"
+    fn DispatchMessageW(msg: u64) -> u64 = "DispatchMessageW"
+    fn PostQuitMessage(code: i32) = "PostQuitMessage"
+    fn DestroyWindow(hwnd: u64) -> i32 = "DestroyWindow"
+    fn GetClientRect(hwnd: u64, rc: u64) -> i32 = "GetClientRect"
+    fn GetWindowLongPtrW(hwnd: u64, index: u64) -> u64 = "GetWindowLongPtrW"
+    fn SetWindowLongPtrW(hwnd: u64, index: u64, val: u64) -> u64 = "SetWindowLongPtrW"
+    fn SetWindowTextW(hwnd: u64, text: u64) -> i32 = "SetWindowTextW"
+    fn LoadCursorW(inst: u64, name: u64) -> u64 = "LoadCursorW"
+    fn SetWindowPos(hwnd: u64, after: u64, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32 = "SetWindowPos"
+    fn GetSystemMetrics(index: i32) -> i32 = "GetSystemMetrics"
+    fn ValidateRect(hwnd: u64, rc: u64) -> i32 = "ValidateRect"
+    fn GetDC(hwnd: u64) -> u64 = "GetDC"
+    fn ReleaseDC(hwnd: u64, hdc: u64) -> i32 = "ReleaseDC"
+    fn FillRect(hdc: u64, rc: u64, brush: u64) -> i32 = "FillRect"
+    fn GetKeyState(vk: i32) -> i32 = "GetKeyState"
+    fn SetProcessDPIAware() -> i32 = "SetProcessDPIAware"
+    @c_symbol("bba_wndproc")
+    fn wndproc_sym() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> u64>
+}
+
+pub extern service G32 {
+    fn StretchDIBits(hdc: u64, x: i32, y: i32, w: i32, h: i32, xsrc: i32, ysrc: i32, wsrc: i32, hsrc: i32, bits: u64, bmi: u64, usage: u32, rop: u32) -> i32 = "StretchDIBits"
+    fn SetStretchBltMode(hdc: u64, mode: i32) -> i32 = "SetStretchBltMode"
+    fn GetStockObject(index: i32) -> u64 = "GetStockObject"
+}
+
+pub extern service C32 {
+    fn GetOpenFileNameW(ofn: u64) -> i32 = "GetOpenFileNameW"
+}
+
+pub extern service W32 {
+    fn waveOutOpen(phwo: u64, device: u32, fmt: u64, cb: u64, inst: u64, flags: u32) -> u32 = "waveOutOpen"
+    fn waveOutPrepareHeader(hwo: u64, hdr: u64, bytes: u32) -> u32 = "waveOutPrepareHeader"
+    fn waveOutWrite(hwo: u64, hdr: u64, bytes: u32) -> u32 = "waveOutWrite"
+    fn waveOutUnprepareHeader(hwo: u64, hdr: u64, bytes: u32) -> u32 = "waveOutUnprepareHeader"
+    fn waveOutReset(hwo: u64) -> u32 = "waveOutReset"
+    fn waveOutClose(hwo: u64) -> u32 = "waveOutClose"
+    fn timeBeginPeriod(ms: u32) -> u32 = "timeBeginPeriod"
+    fn timeEndPeriod(ms: u32) -> u32 = "timeEndPeriod"
+}
+
+// ---------------------------------------------------------------------------
+// Native scratch block layout (allocated with VirtualAlloc, zero-initialised).
+// ---------------------------------------------------------------------------
+
+const ST_HWND: u64 = 0x00        // u64 window handle
+const ST_CMD: u64 = 0x08         // u32 pending commands (bits: 1 pause, 2 reset, 4 ff, 8 mute, 16 fs, 32 open, 64 scale)
+const ST_KEYS: u64 = 0x0C        // u32 held GBA key bitmask (active high)
+const ST_HOT: u64 = 0x10         // u32 held hotkeys (bit 0 = fast-forward hold)
+const ST_RUN: u64 = 0x14         // u32 window still alive
+const ST_INTSCALE: u64 = 0x18    // u32 integer scaling on/off
+const ST_FS: u64 = 0x1C          // u32 fullscreen on/off
+const ST_HWO: u64 = 0x20         // u64 waveOut device handle
+const ST_AUDIO: u64 = 0x28       // u32 audio device opened
+const ST_MUTED: u64 = 0x2C       // u32 audio currently flushed/muted
+const ST_INFLIGHT: u64 = 0x30    // u32 bitmask of waveOut headers in flight
+const ST_RING_R: u64 = 0x38      // u32 ring read index (frames)
+const ST_RING_W: u64 = 0x3C      // u32 ring write index (frames)
+const ST_RING_COUNT: u64 = 0x40  // u32 ring frames available
+const ST_AUD_WRITES: u64 = 0x44  // u32 successful waveOutWrite calls
+const ST_AUD_FAILS: u64 = 0x48   // u32 failed waveOutWrite calls
+const ST_AUD_ERR: u64 = 0x4C     // u32 last waveOutWrite error code
+
+const OFF_WC: u64 = 0x0100       // WNDCLASSEXW (80 bytes)
+const OFF_MSG: u64 = 0x0180      // MSG (48 bytes)
+const OFF_RECT: u64 = 0x01C0     // RECT (16 bytes)
+const OFF_BMI: u64 = 0x0200      // BITMAPINFOHEADER (40 bytes)
+const OFF_OFN: u64 = 0x0240      // OPENFILENAMEW (152 bytes)
+const OFF_FILEBUF: u64 = 0x0300  // 1024 WCHAR file dialog buffer
+const OFF_CLS: u64 = 0x0B00      // class name
+const OFF_TITLE: u64 = 0x0B40    // window title
+const OFF_FILTER: u64 = 0x0B80   // open dialog filter
+const OFF_DLGTITLE: u64 = 0x0C80 // open dialog caption
+const OFF_TXT: u64 = 0x0D00      // dynamic title text buffer (512 bytes)
+const OFF_WAVEFMT: u64 = 0x1000  // WAVEFORMATEX (20 bytes)
+const OFF_HDRS: u64 = 0x1040     // 4 x WAVEHDR (48 bytes each)
+const OFF_ABUF: u64 = 0x2000     // 4 x 4096 byte sample buffers
+const OFF_RING: u64 = 0x7000     // 16384 frames x 4 bytes staging ring
+const MEM_SIZE: u64 = 0x20000
+const RING_FRAMES: u32 = 16384
+const ABUF_FRAMES: u32 = 1024
+const ABUF_BYTES: u32 = 4096
+
+// ---------------------------------------------------------------------------
+// Small memory helpers over the scratch block.
+// ---------------------------------------------------------------------------
+
+@inline(always)
+fn m8(m: std.ffi.MutPtr<u8>, off: u64) -> u32 needs { std.Unsafe } { m.read_at(off).to_u32() }
+
+@inline(always)
+fn mw16(m: std.ffi.MutPtr<u8>, off: u64, v: u32) needs { std.Unsafe } {
+    m.write_at(off, (v & 0xFF).to_u8())
+    m.write_at(off + 1, ((v >> 8) & 0xFF).to_u8())
+}
+
+@inline(always)
+fn mw32(m: std.ffi.MutPtr<u8>, off: u64, v: u32) needs { std.Unsafe } {
+    m.write_at(off, (v & 0xFF).to_u8())
+    m.write_at(off + 1, ((v >> 8) & 0xFF).to_u8())
+    m.write_at(off + 2, ((v >> 16) & 0xFF).to_u8())
+    m.write_at(off + 3, ((v >> 24) & 0xFF).to_u8())
+}
+
+@inline(always)
+fn mw64(m: std.ffi.MutPtr<u8>, off: u64, v: u64) needs { std.Unsafe } {
+    mw32(m, off, v.to_u32())
+    mw32(m, off + 4, (v >> 32).to_u32())
+}
+
+@inline(always)
+fn mr16(m: std.ffi.MutPtr<u8>, off: u64) -> u32 needs { std.Unsafe } {
+    m8(m, off) | (m8(m, off + 1) << 8)
+}
+
+@inline(always)
+fn mr32(m: std.ffi.MutPtr<u8>, off: u64) -> u32 needs { std.Unsafe } {
+    m8(m, off) | (m8(m, off + 1) << 8) | (m8(m, off + 2) << 16) | (m8(m, off + 3) << 24)
+}
+
+@inline(always)
+fn mr64(m: std.ffi.MutPtr<u8>, off: u64) -> u64 needs { std.Unsafe } {
+    mr32(m, off).to_u64() | (mr32(m, off + 4).to_u64() << 32)
+}
+
+/// Writes an ASCII/UTF-8 Blood string as a NUL-terminated UTF-16LE string.
+fn wstr(m: std.ffi.MutPtr<u8>, off: u64, s: str) needs { std.Unsafe } {
+    let bs: [u8] = s
+    let i: u64 = 0
+    while i < bs.len() && i < 250 {
+        mw16(m, off + i * 2, bs[i].to_u32())
+        i += 1
+    }
+    mw16(m, off + i * 2, 0)
+}
+
+// ---------------------------------------------------------------------------
+// Window procedure: records input and hotkey edges; all emulation happens on
+// the main loop thread.
+// ---------------------------------------------------------------------------
+
+fn gba_bit(vk: u32) -> u32 {
+    match vk {
+        0x5A => 1        // Z -> A
+        0x58 => 2        // X -> B
+        0x08 => 4        // Backspace -> Select
+        0x0D => 8        // Enter -> Start
+        0x27 => 16       // Right
+        0x25 => 32       // Left
+        0x26 => 64       // Up
+        0x28 => 128      // Down
+        0x53 => 256      // S -> R
+        0x41 => 512      // A -> L
+        _ => 0
+    }
+}
+
+fn on_key_down(st: u64, vk: u32) needs { U32, std.Unsafe } {
+    let m = std.ffi.MutPtr.from_raw<u8>(st)
+    let gb = gba_bit(vk)
+    if gb != 0 {
+        mw32(m, ST_KEYS, mr32(m, ST_KEYS) | gb)
+        return
+    }
+    if vk == 0x20 { mw32(m, ST_HOT, mr32(m, ST_HOT) | 1); return }                 // Space: hold fast-forward
+    if vk == 0x50 { mw32(m, ST_CMD, mr32(m, ST_CMD) | 1); return }                 // P: pause / resume
+    if vk == 0x74 { mw32(m, ST_CMD, mr32(m, ST_CMD) | 2); return }                 // F5: reset
+    if vk == 0x09 { mw32(m, ST_CMD, mr32(m, ST_CMD) | 4); return }                 // Tab: cycle fast-forward
+    if vk == 0x4D { mw32(m, ST_CMD, mr32(m, ST_CMD) | 8); return }                 // M: cycle mute mode
+    if vk == 0x7A { mw32(m, ST_CMD, mr32(m, ST_CMD) | 16); return }                // F11: fullscreen
+    if vk == 0x49 { mw32(m, ST_CMD, mr32(m, ST_CMD) | 64); return }                // I: integer scaling
+    if vk == 0x1B {
+        if mr32(m, ST_FS) != 0 { mw32(m, ST_CMD, mr32(m, ST_CMD) | 16) }
+        return
+    }
+    if vk == 0x4F && (U32.GetKeyState(0x11) & 0x8000) != 0 { mw32(m, ST_CMD, mr32(m, ST_CMD) | 32) } // Ctrl+O: open ROM
+}
+
+fn on_key_up(st: u64, vk: u32) needs { std.Unsafe } {
+    let m = std.ffi.MutPtr.from_raw<u8>(st)
+    let gb = gba_bit(vk)
+    if gb != 0 { mw32(m, ST_KEYS, mr32(m, ST_KEYS) & ~gb); return }
+    if vk == 0x20 { mw32(m, ST_HOT, mr32(m, ST_HOT) & ~1) }
+}
+
+fn wnd_inner(hwnd: u64, msg: u32, wp: u64, lp: u64) -> u64 needs { U32, std.Unsafe } {
+    if msg == 0x0001 { return 0 } // WM_CREATE
+    let st = U32.GetWindowLongPtrW(hwnd, 0xFFFF_FFFF_FFFF_FFEB) // GWLP_USERDATA
+    if st == 0 { return U32.DefWindowProcW(hwnd, msg, wp, lp) }
+    let m = std.ffi.MutPtr.from_raw<u8>(st)
+    if msg == 0x0002 { // WM_DESTROY
+        mw32(m, ST_RUN, 0)
+        U32.PostQuitMessage(0)
+        return 0
+    }
+    if msg == 0x0008 { // WM_KILLFOCUS: drop held keys so nothing sticks
+        mw32(m, ST_KEYS, 0)
+        mw32(m, ST_HOT, 0)
+        return 0
+    }
+    if msg == 0x000F { // WM_PAINT: the main loop blits; just validate
+        let _ = U32.ValidateRect(hwnd, 0)
+        return 0
+    }
+    if msg == 0x0014 { return 1 } // WM_ERASEBKGND
+    if msg == 0x0100 { // WM_KEYDOWN
+        let vk = (wp & 0xFF).to_u32()
+        if (lp & 0x4000_0000) == 0 { on_key_down(st, vk) }
+        return 0
+    }
+    if msg == 0x0101 { // WM_KEYUP
+        let vk = (wp & 0xFF).to_u32()
+        on_key_up(st, vk)
+        return 0
+    }
+    if msg == 0x0104 { // WM_SYSKEYDOWN: Alt+Enter toggles fullscreen
+        let vk = (wp & 0xFF).to_u32()
+        if vk == 0x0D { mw32(m, ST_CMD, mr32(m, ST_CMD) | 16) }
+        return 0
+    }
+    U32.DefWindowProcW(hwnd, msg, wp, lp)
+}
+
+@c_fn("bba_wndproc")
+pub fn wnd_proc(hwnd: u64, msg: u32, wp: u64, lp: u64) -> u64 {
+    provide { U32, std.Unsafe } {
+        wnd_inner(hwnd, msg, wp, lp)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Audio: 32768 Hz stereo signed 16-bit via winmm waveOut with 4 ring buffers.
+// ---------------------------------------------------------------------------
+
+fn audio_init(m: std.ffi.MutPtr<u8>, st: u64) -> bool needs { W32, std.Unsafe } {
+    let fmt = OFF_WAVEFMT
+    mw16(m, fmt + 0, 1)             // WAVE_FORMAT_PCM
+    mw16(m, fmt + 2, 2)             // stereo
+    mw32(m, fmt + 4, 32768)         // sample rate
+    mw32(m, fmt + 8, 131072)        // avg bytes/sec
+    mw16(m, fmt + 12, 4)            // block align
+    mw16(m, fmt + 14, 16)           // bits per sample
+    mw16(m, fmt + 16, 0)
+    let r = W32.waveOutOpen(st + ST_HWO, 0xFFFF_FFFF, st + fmt, 0, 0, 0)
+    if r != 0 { return false }
+    let i: u32 = 0
+    while i < 4 {
+        let hdr = OFF_HDRS + i.to_u64() * 48
+        mw64(m, hdr + 0, st + OFF_ABUF + i.to_u64() * 4096)
+        mw32(m, hdr + 8, ABUF_BYTES)
+        mw32(m, hdr + 12, 0)
+        mw64(m, hdr + 16, 0)
+        mw32(m, hdr + 24, 0)
+        mw32(m, hdr + 28, 0)
+        mw64(m, hdr + 32, 0)
+        mw64(m, hdr + 40, 0)
+        let _ = W32.waveOutPrepareHeader(mr64(m, ST_HWO), st + hdr, 48)
+        i += 1
+    }
+    mw32(m, ST_AUDIO, 1)
+    true
+}
+
+fn audio_drain(m: std.ffi.MutPtr<u8>, st: u64) needs { W32, std.Unsafe } {
+    let hwo = mr64(m, ST_HWO)
+    if hwo == 0 { return }
+    let bi: u32 = 0
+    while bi < 4 {
+        let hdr = OFF_HDRS + bi.to_u64() * 48
+        let bit: u32 = 1 << bi
+        let inflight = (mr32(m, ST_INFLIGHT) & bit) != 0
+        if inflight {
+            if (mr32(m, hdr + 24) & 1) != 0 { // WHDR_DONE
+                let _ = W32.waveOutUnprepareHeader(hwo, st + hdr, 48)
+                mw32(m, ST_INFLIGHT, mr32(m, ST_INFLIGHT) & ~bit)
+                mw32(m, hdr + 8, ABUF_BYTES)
+                let _ = W32.waveOutPrepareHeader(hwo, st + hdr, 48)
+            }
+        } else {
+            let count = mr32(m, ST_RING_COUNT)
+            if count >= ABUF_FRAMES {
+                let r = mr32(m, ST_RING_R)
+                let dst = OFF_ABUF + bi.to_u64() * 4096
+                let k: u32 = 0
+                while k < ABUF_FRAMES {
+                    let soff = OFF_RING + (((r + k) & (RING_FRAMES - 1)) << 2).to_u64()
+                    let doff = (k << 2).to_u64()
+                    m.write_at(dst + doff, m.read_at(soff))
+                    m.write_at(dst + doff + 1, m.read_at(soff + 1))
+                    m.write_at(dst + doff + 2, m.read_at(soff + 2))
+                    m.write_at(dst + doff + 3, m.read_at(soff + 3))
+                    k += 1
+                }
+                mw32(m, ST_RING_R, (r + ABUF_FRAMES) & (RING_FRAMES - 1))
+                mw32(m, ST_RING_COUNT, count - ABUF_FRAMES)
+                mw32(m, hdr + 8, ABUF_BYTES)
+                let wr = W32.waveOutWrite(hwo, st + hdr, 48)
+                if wr == 0 {
+                    mw32(m, ST_INFLIGHT, mr32(m, ST_INFLIGHT) | bit)
+                    mw32(m, ST_AUD_WRITES, mr32(m, ST_AUD_WRITES) + 1)
+                } else {
+                    mw32(m, ST_AUD_FAILS, mr32(m, ST_AUD_FAILS) + 1)
+                    mw32(m, ST_AUD_ERR, wr)
+                }
+            }
+        }
+        bi += 1
+    }
+}
+
+fn audio_after_frame(g: bba.core.Gba, m: std.ffi.MutPtr<u8>, st: u64, muted: bool) needs { W32, std.Unsafe } {
+    let len = bba.core.audio_frames(g)
+    if mr32(m, ST_AUDIO) != 0 && !muted && len > 0 {
+        let src = std.ffi.MutPtr.from_raw<u8>(bba.core.audio_take(g).raw())
+        let count = mr32(m, ST_RING_COUNT)
+        let w = mr32(m, ST_RING_W)
+        let i: u32 = 0
+        while i < len && count < RING_FRAMES {
+            let so = (i << 2).to_u64()
+            let doff = OFF_RING + (((w + i) & (RING_FRAMES - 1)) << 2).to_u64()
+            m.write_at(doff, src.read_at(so))
+            m.write_at(doff + 1, src.read_at(so + 1))
+            m.write_at(doff + 2, src.read_at(so + 2))
+            m.write_at(doff + 3, src.read_at(so + 3))
+            i += 1
+            count += 1
+        }
+        mw32(m, ST_RING_W, (w + i) & (RING_FRAMES - 1))
+        mw32(m, ST_RING_COUNT, count)
+        audio_drain(m, st)
+    }
+    bba.core.audio_mark_clear(g)
+}
+
+// ---------------------------------------------------------------------------
+// Presentation.
+// ---------------------------------------------------------------------------
+
+fn blit(g: bba.core.Gba, m: std.ffi.MutPtr<u8>, st: u64) needs { U32, G32, std.Unsafe } {
+    let hwnd = mr64(m, ST_HWND)
+    let rc = OFF_RECT
+    if U32.GetClientRect(hwnd, st + rc) == 0 { return }
+    let cw = mr32(m, rc + 8).to_i32()
+    let ch = mr32(m, rc + 12).to_i32()
+    if cw <= 0 || ch <= 0 { return }
+    let hdc = U32.GetDC(hwnd)
+    if hdc == 0 { return }
+    let _ = U32.FillRect(hdc, st + rc, G32.GetStockObject(4)) // BLACK_BRUSH
+    let dw: i32 = 0
+    let dh: i32 = 0
+    if mr32(m, ST_INTSCALE) != 0 {
+        let sc_w = cw / 240
+        let sc_h = ch / 160
+        let sc = if sc_h < sc_w { sc_h } else { sc_w }
+        let s = if sc < 1 { 1 } else { sc }
+        dw = s * 240
+        dh = s * 160
+    } else if cw * 160 <= ch * 240 {
+        dw = cw
+        dh = cw * 160 / 240
+    } else {
+        dh = ch
+        dw = ch * 240 / 160
+    }
+    let dx = (cw - dw) / 2
+    let dy = (ch - dh) / 2
+    let _ = G32.SetStretchBltMode(hdc, 3) // COLORONCOLOR
+    let _ = G32.StretchDIBits(hdc, dx, dy, dw, dh, 0, 0, 240, 160, g.fb.raw(), st + OFF_BMI, 0, 0x00CC_0020)
+    let _ = U32.ReleaseDC(hwnd, hdc)
+}
+
+fn toggle_fullscreen(m: std.ffi.MutPtr<u8>, st: u64) needs { U32, std.Unsafe } {
+    let hwnd = mr64(m, ST_HWND)
+    if mr32(m, ST_FS) == 0 {
+        mw32(m, ST_FS, 1)
+        let _ = U32.SetWindowLongPtrW(hwnd, 0xFFFF_FFFF_FFFF_FFF0, 0x9000_0000) // WS_POPUP | WS_VISIBLE
+        let sw = U32.GetSystemMetrics(0)
+        let sh = U32.GetSystemMetrics(1)
+        let _ = U32.SetWindowPos(hwnd, 0, 0, 0, sw, sh, 0x0060)
+    } else {
+        mw32(m, ST_FS, 0)
+        let _ = U32.SetWindowLongPtrW(hwnd, 0xFFFF_FFFF_FFFF_FFF0, 0x10CF_0000) // WS_OVERLAPPEDWINDOW | WS_VISIBLE
+        let _ = U32.SetWindowPos(hwnd, 0, 80, 60, 760, 560, 0x0060)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ROM / save helpers.
+// ---------------------------------------------------------------------------
+
+fn sav_path_for(rom_path: str) -> str {
+    let bs: [u8] = rom_path
+    let out: Vec<u8> = []
+    let last_dot: u64 = 0xFFFF_FFFF_FFFF_FFFF
+    let i: u64 = 0
+    while i < bs.len() {
+        let b = bs[i]
+        if b == 0x2E { last_dot = i }
+        if b == 0x5C || b == 0x2F { last_dot = 0xFFFF_FFFF_FFFF_FFFF }
+        i += 1
+    }
+    let cut = if last_dot != 0xFFFF_FFFF_FFFF_FFFF { last_dot } else { bs.len() }
+    let j: u64 = 0
+    while j < cut { out.push_byte(bs[j]); j += 1 }
+    out.push_byte(0x2E)
+    out.push_byte(0x73)
+    out.push_byte(0x61)
+    out.push_byte(0x76)
+    std.bytes.to_str_ascii(out) ?? ""
+}
+
+fn save_write(g: bba.core.Gba, sav_path: str) needs { std.sys.Fs, std.Unsafe } {
+    let out: Vec<u8> = []
+    let slen = bba.core.save_view_len(g)
+    let k: u64 = 0
+    while k < slen {
+        out.push_byte(g.save.read_at(k))
+        k += 1
+    }
+    let _ = try { std.sys.Fs.write(sav_path, out)? } catch { std.sys.IoError { .. } => () }
+}
+
+fn open_dialog(m: std.ffi.MutPtr<u8>, st: u64) -> str needs { U32, C32, std.Unsafe } {
+    let ofn = OFF_OFN
+    let fbuf = OFF_FILEBUF
+    let i: u64 = 0
+    while i < 152 { m.write_at(ofn + i, 0); i += 1 }
+    mw16(m, fbuf, 0)
+    mw32(m, ofn + 0, 152)
+    mw64(m, ofn + 8, mr64(m, ST_HWND))
+    mw64(m, ofn + 24, st + OFF_FILTER)
+    mw64(m, ofn + 48, st + fbuf)
+    mw32(m, ofn + 56, 1024)
+    mw64(m, ofn + 88, st + OFF_DLGTITLE)
+    mw32(m, ofn + 96, 0x180C) // OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY
+    if C32.GetOpenFileNameW(st + ofn) == 0 { return "" }
+    let out: Vec<u8> = []
+    let k: u64 = 0
+    let ch: u32 = mr16(m, fbuf)
+    while k < 1023 && ch != 0 {
+        if ch < 128 { out.push_byte(ch.to_u8()) } else { out.push_byte(0x3F) }
+        k += 1
+        ch = mr16(m, fbuf + k * 2)
+    }
+    std.bytes.to_str_ascii(out) ?? ""
+}
+
+fn init_ui(m: std.ffi.MutPtr<u8>, st: u64) needs { K32, U32, std.Unsafe } {
+    wstr(m, OFF_CLS, "BloodBoyAdvance")
+    wstr(m, OFF_TITLE, "Blood Boy Advance")
+    // Filter string: "GBA ROMs (*.gba)\0*.gba\0All files (*.*)\0*.*\0\0"
+    let flt = "GBA ROMs (*.gba)"
+    wstr(m, OFF_FILTER, flt)
+    wstr(m, OFF_FILTER + (flt.len() + 1) * 2, "*.gba")
+    wstr(m, OFF_FILTER + (flt.len() + 7) * 2, "All files (*.*)")
+    wstr(m, OFF_FILTER + (flt.len() + 23) * 2, "*.*")
+    wstr(m, OFF_DLGTITLE, "Open GBA ROM")
+    // BITMAPINFOHEADER: 240x160, top-down, 32bpp BI_RGB.
+    let bmi = OFF_BMI
+    mw32(m, bmi + 0, 40)
+    mw32(m, bmi + 4, 240)
+    mw32(m, bmi + 8, 0xFFFF_FF60) // -160 (top-down)
+    mw16(m, bmi + 12, 1)
+    mw16(m, bmi + 14, 32)
+    mw32(m, bmi + 16, 0)
+    mw32(m, bmi + 20, 240 * 160 * 4)
+    // Window class.
+    let wc = OFF_WC
+    mw32(m, wc + 0, 80)
+    mw32(m, wc + 4, 3) // CS_HREDRAW | CS_VREDRAW
+    mw64(m, wc + 8, std.ffi.CFn.raw(U32.wndproc_sym()))
+    mw64(m, wc + 24, K32.GetModuleHandleW(0))
+    mw64(m, wc + 40, U32.LoadCursorW(0, 32512)) // IDC_ARROW
+    mw64(m, wc + 64, st + OFF_CLS)
+}
+
+// ---------------------------------------------------------------------------
+// Main loop.
+// ---------------------------------------------------------------------------
+
+fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, bba.core.Mem, std.Unsafe, K32, U32, G32, C32, W32 } {
+    let st = K32.VirtualAlloc(0, MEM_SIZE, 0x3000, 4)
+    if st == 0 { return 1 }
+    let m = std.ffi.MutPtr.from_raw<u8>(st)
+    let _ = U32.SetProcessDPIAware()
+    init_ui(m, st)
+    let _ = U32.RegisterClassExW(st + OFF_WC)
+    let hwnd = U32.CreateWindowExW(0, st + OFF_CLS, st + OFF_TITLE, 0x10CF_0000, 100, 100, 760, 560, 0, 0, K32.GetModuleHandleW(0), 0)
+    if hwnd == 0 {
+        let _ = K32.VirtualFree(st, 0, 0x8000)
+        return 2
+    }
+    mw64(m, ST_HWND, hwnd)
+    mw32(m, ST_RUN, 1)
+    mw32(m, ST_INTSCALE, 1)
+    let _ = U32.SetWindowLongPtrW(hwnd, 0xFFFF_FFFF_FFFF_FFEB, st)
+    let _ = U32.ShowWindow(hwnd, 5)
+    let _ = U32.UpdateWindow(hwnd)
+    let _ = W32.timeBeginPeriod(1)
+    let has_audio = audio_init(m, st)
+
+    // Pick the ROM: command line first, otherwise the native open dialog.
+    let args = std.os.args()
+    let rom_path: str = if args.len() > 0 { args[0].clone() } else { open_dialog(m, st) }
+    if rom_path.len() == 0 {
+        let _ = U32.DestroyWindow(hwnd)
+        let _ = W32.timeEndPeriod(1)
+        let _ = K32.VirtualFree(st, 0, 0x8000)
+        return 0
+    }
+    let rom = std.sys.Fs.read(rom_path) ?? Vec.new()
+    if rom.len() == 0 {
+        std.sys.Stdio.eprintln("bba: cannot read ROM: ${rom_path}")
+        let _ = U32.DestroyWindow(hwnd)
+        let _ = W32.timeEndPeriod(1)
+        let _ = K32.VirtualFree(st, 0, 0x8000)
+        return 3
+    }
+    let g = bba.core.start(rom)
+    if g.arena == 0 {
+        let _ = K32.VirtualFree(st, 0, 0x8000)
+        return 4
+    }
+    let savp = sav_path_for(rom_path)
+    let sv = std.sys.Fs.read(savp) ?? Vec.new()
+    if sv.len() > 0 { bba.core.load_save(g, sv) }
+
+    let frame_ns: u64 = 16_742_706
+    let t0 = std.sys.Clock.now()
+    let next_tick = t0
+    let fps_t0 = t0
+    let title_t = t0
+    let last_save_t = t0
+    let fps_frames: u64 = 0
+    let fps_x10: u64 = 0
+    let speed_pct: u64 = 0
+    let ff_idx: u32 = 0
+    let mute_mode: u32 = 0
+    let paused = false
+    let running = true
+
+    while running {
+        // Pump window messages.
+        let msg = OFF_MSG
+        while U32.PeekMessageW(st + msg, 0, 0, 0, 1) != 0 {
+            if mr32(m, msg + 8) == 0x0012 { running = false } // WM_QUIT
+            let _ = U32.TranslateMessage(st + msg)
+            let _ = U32.DispatchMessageW(st + msg)
+        }
+        if mr32(m, ST_RUN) == 0 { running = false }
+
+        // Consume pending commands from the window procedure.
+        let cmd = mr32(m, ST_CMD)
+        if cmd != 0 {
+            mw32(m, ST_CMD, 0)
+            if (cmd & 1) != 0 { paused = !paused }
+            if (cmd & 2) != 0 {
+                let _ = bba.core.reset(g)
+                bba.core.audio_mark_clear(g)
+                paused = false
+            }
+            if (cmd & 4) != 0 { ff_idx = (ff_idx + 1) % 5 }
+            if (cmd & 8) != 0 { mute_mode = (mute_mode + 1) % 3 }
+            if (cmd & 16) != 0 { toggle_fullscreen(m, st) }
+            if (cmd & 64) != 0 { mw32(m, ST_INTSCALE, if mr32(m, ST_INTSCALE) != 0 { 0 } else { 1 }) }
+            if (cmd & 32) != 0 {
+                let np = open_dialog(m, st)
+                if np.len() > 0 {
+                    if g.dirty.read() != 0 { save_write(g, savp) }
+                    bba.core.destroy(g)
+                    let nr = std.sys.Fs.read(np) ?? Vec.new()
+                    if nr.len() > 0 {
+                        g = bba.core.start(nr)
+                        rom_path = np
+                        savp = sav_path_for(rom_path)
+                        let ns = std.sys.Fs.read(savp) ?? Vec.new()
+                        if ns.len() > 0 { bba.core.load_save(g, ns) }
+                        paused = false
+                    }
+                }
+            }
+        }
+
+        // Input state and fast-forward / mute modes.
+        bba.core.set_keys(g, mr32(m, ST_KEYS))
+        let held = (mr32(m, ST_HOT) & 1) != 0
+        let speed: u32 = if held { 0 } else {
+            match ff_idx {
+                0 => 1
+                1 => 2
+                2 => 4
+                3 => 8
+                _ => 0
+            }
+        }
+        let ff_active = speed != 1
+        let muted = if mute_mode == 1 { true } else if mute_mode == 2 { false } else { ff_active }
+        if has_audio {
+            let was = mr32(m, ST_MUTED) != 0
+            if muted && !was {
+                let _ = W32.waveOutReset(mr64(m, ST_HWO))
+                mw32(m, ST_INFLIGHT, 0)
+                mw32(m, ST_RING_COUNT, 0)
+                mw32(m, ST_RING_R, 0)
+                mw32(m, ST_RING_W, 0)
+                mw32(m, ST_MUTED, 1)
+            }
+            if !muted && was { mw32(m, ST_MUTED, 0) }
+        }
+
+        // Run emulated frames.
+        let now = std.sys.Clock.now()
+        if !paused {
+            if speed == 0 {
+                // Unlimited: run as fast as possible for an ~8 ms wall-time slice, then pump/blit.
+                let t_end = now + 8_000_000
+                let guard: u32 = 0
+                while guard < 400 && std.sys.Clock.now() < t_end && mr32(m, ST_RUN) != 0 {
+                    let _ = bba.core.run_frame(g)
+                    audio_after_frame(g, m, st, muted)
+                    guard += 1
+                    fps_frames += 1
+                }
+            } else {
+                if now < next_tick { std.time.sleep(std.time.nanos(next_tick - now)) }
+                let k: u32 = 0
+                while k < speed {
+                    let _ = bba.core.run_frame(g)
+                    audio_after_frame(g, m, st, muted)
+                    k += 1
+                    fps_frames += 1
+                }
+                next_tick += frame_ns
+                let n2 = std.sys.Clock.now()
+                if next_tick + 100_000_000 < n2 { next_tick = n2 }
+            }
+        } else {
+            next_tick = now
+        }
+
+        blit(g, m, st)
+
+        // Periodic save write-back while the cartridge flash is dirty.
+        let t2 = std.sys.Clock.now()
+        if g.dirty.read() != 0 && t2 - last_save_t > 1_000_000_000 {
+            save_write(g, savp)
+            g.dirty.write(0)
+            last_save_t = t2
+        }
+
+        // Title bar: FPS, speed %, fast-forward, mute, pause.
+        if t2 - title_t > 250_000_000 {
+            let dt = t2 - fps_t0
+            if dt > 0 {
+                fps_x10 = fps_frames * 10_000_000_000 / dt
+                speed_pct = fps_x10 * 4000 / 23891
+            }
+            fps_t0 = t2
+            fps_frames = 0
+            title_t = t2
+            let ffname = match ff_idx {
+                0 => "1x"
+                1 => "2x"
+                2 => "4x"
+                3 => "8x"
+                _ => "max"
+            }
+            let mutname = match mute_mode {
+                0 => "auto"
+                1 => "on"
+                _ => "off"
+            }
+            let pstr = if paused { " | PAUSED" } else { "" }
+            let title = "BBA | ${fps_x10 / 10}.${fps_x10 % 10} FPS ${speed_pct}% | FF ${ffname} | Mute ${mutname}${pstr}"
+            wstr(m, OFF_TXT, title)
+            let _ = U32.SetWindowTextW(hwnd, st + OFF_TXT)
+        }
+
+        if paused { std.time.sleep(std.time.nanos(4_000_000)) }
+    }
+
+    if g.dirty.read() != 0 { save_write(g, savp) }
+    if has_audio {
+        let _ = W32.waveOutReset(mr64(m, ST_HWO))
+        let i: u32 = 0
+        while i < 4 {
+            let _ = W32.waveOutUnprepareHeader(mr64(m, ST_HWO), st + OFF_HDRS + i.to_u64() * 48, 48)
+            i += 1
+        }
+        let _ = W32.waveOutClose(mr64(m, ST_HWO))
+    }
+    let _ = W32.timeEndPeriod(1)
+    bba.core.destroy(g)
+    let _ = U32.DestroyWindow(hwnd)
+    let _ = K32.VirtualFree(st, 0, 0x8000)
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    provide { bba.core.Mem, std.Unsafe, K32, U32, G32, C32, W32 } {
+        gui_run()
+    }
+}

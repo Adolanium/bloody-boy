@@ -55,16 +55,22 @@ player open a ROM, play immediately, save, and fast-forward hard.
 - [x] Save image load/erase/dirty tracking API for the frontend.
 - [ ] Write-back trigger policy and save file naming in the frontend.
 
-## Phase 3 — Frontend (native Windows)
+## Phase 3 — Frontend (native Windows, `gui/` -> `bba_gui.exe`)
 
-- [ ] Win32 window, message loop, keyboard input mapping.
-- [ ] Native open-file dialog; command-line ROM argument.
-- [ ] DIB/GDI presentation with integer scaling, resizing, fullscreen.
-- [ ] WASAPI or waveOut audio output with low-latency buffering and dynamic rate control.
-- [ ] Frame pacing at 59.7275 Hz, FPS and emulation-speed readout.
-- [ ] Pause/resume/reset hotkeys and menu/keys.
-- [ ] Fast-forward hold and toggle; 2x/4x/8x/unlimited; automatic mute during fast-forward with opt-out.
-- [ ] Persistent saves: auto-load on ROM open, periodic and on-exit write-back.
+- [x] Win32 window, message loop, keyboard input mapping (Z=A, X=B, Backspace=Select, Enter=Start,
+      arrows=D-pad, S=R, A=L).
+- [x] Native open-file dialog (`GetOpenFileNameW`, GBA filter); command-line ROM argument.
+- [x] DIB/GDI presentation (`StretchDIBits`) with integer scaling (toggle with I), resizing, fullscreen
+      (F11 / Alt+Enter / Esc to leave).
+- [x] winmm waveOut audio output (32768 Hz stereo s16, 4 x 1024-frame ring buffers, 32768 Hz APU feed).
+- [x] Frame pacing at 59.7275 Hz, FPS and emulation-speed % readout in the title bar.
+- [x] Pause/resume (P), reset (F5), open ROM (Ctrl+O), mute cycle (M: auto/on/off).
+- [x] Fast-forward: Tab cycles 1x/2x/4x/8x/unlimited; hold Space for unlimited; automatic mute during
+      fast-forward (auto mode) with opt-out (Mute off).
+- [x] Persistent saves: `.sav` next to the ROM auto-loaded on open, written back when dirty (1 s debounce)
+      and on exit.
+- [ ] Dynamic audio rate control / underrun tuning (currently best-effort buffering).
+- [ ] UI niceties: menu bar, gamepad, remapping, save states (out of scope for now).
 
 ## Phase 4 — Game Boy / Game Boy Color
 
