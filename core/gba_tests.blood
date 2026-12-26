@@ -455,3 +455,62 @@ test "wave RAM writes address the bank opposite playback in single bank mode" {
         destroy(g)
     }
 }
+
+test "16 pixel sprite fetches all four tiles using 1D or 2D row pitch" {
+    provide { Mem, std.Unsafe } {
+        let g = start(tiny_rom())
+        write16(g, 0x07000000, 0)
+        write16(g, 0x07000002, 0x4000)
+        write16(g, 0x07000004, 4)
+        write16(g, 0x05000202, 0x001F)
+        write16(g, 0x05000204, 0x03E0)
+        write16(g, 0x06010080, 0x1111)
+        write16(g, 0x060100A0, 0x2222)
+        write16(g, 0x060100C0, 0x2222)
+        write16(g, 0x060100E0, 0x1111)
+        write16(g, 0x06010480, 0x1111)
+        write16(g, 0x060104A0, 0x2222)
+        render_obj_line(g, 0, 0x1040)
+        assert (g.obj_line.read_at(0) & 0x7FFF) == 0x001F
+        assert (g.obj_line.read_at(8) & 0x7FFF) == 0x03E0
+        render_obj_line(g, 8, 0x1040)
+        assert (g.obj_line.read_at(0) & 0x7FFF) == 0x03E0
+        assert (g.obj_line.read_at(8) & 0x7FFF) == 0x001F
+        render_obj_line(g, 8, 0x1000)
+        assert (g.obj_line.read_at(0) & 0x7FFF) == 0x001F
+        assert (g.obj_line.read_at(8) & 0x7FFF) == 0x03E0
+        destroy(g)
+    }
+}
+
+test "8bpp sprite wraps vertically and indexes tiles in 32 byte units" {
+    provide { Mem, std.Unsafe } {
+        let g = start(tiny_rom())
+        write16(g, 0x07000000, 0x20F8)
+        write16(g, 0x07000002, 0x4000)
+        write16(g, 0x07000004, 6)
+        write16(g, 0x05000202, 0x7C00)
+        write16(g, 0x06010180, 0x0101)
+        render_obj_line(g, 0, 0x1040)
+        assert (g.obj_line.read_at(8) & 0x7FFF) == 0x7C00
+        destroy(g)
+    }
+}
+
+test "BG0 and OBJ have independent blend target bits" {
+    provide { Mem, std.Unsafe } {
+        let g = start(tiny_rom())
+        io_write16(g, R_DISPCNT, 0x0100)
+        io_write16(g, R_BG0CNT, 0x0100)
+        write16(g, 0x06000000, 0x1111)
+        write16(g, 0x05000002, 0x001F)
+        io_write16(g, R_BLDY, 16)
+        io_write16(g, R_BLDCNT, 0x00D0)
+        render_line(g, 0)
+        assert g.fb.read_at(0) == 0xFFFF0000
+        io_write16(g, R_BLDCNT, 0x00C1)
+        render_line(g, 0)
+        assert g.fb.read_at(0) == 0xFF000000
+        destroy(g)
+    }
+}

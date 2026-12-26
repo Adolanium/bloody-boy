@@ -300,8 +300,9 @@ fn render_obj_line(g: Gba, y: u32, dispcnt: u32) needs { std.Unsafe } {
         let box_w = w
         let box_h = h
         if aff != 0 && aff == 3 { box_w = w * 2; box_h = h * 2 }
-        let yi = y.to_i32()
-        if yi < y0 || yi >= y0 + box_h.to_i32() { continue }
+        // OAM Y wraps at 256. A sprite above line zero can still be visible.
+        let local_y = (y.to_i32() - y0) & 255
+        if local_y >= box_h.to_i32() { continue }
         let xraw = a1 & 0x1FF
         let x0: i32 = if (xraw & 0x100) != 0 { xraw.to_i32() - 512 } else { xraw.to_i32() }
         let x_start = std.num.max(0, x0)
@@ -325,24 +326,31 @@ fn render_obj_line(g: Gba, y: u32, dispcnt: u32) needs { std.Unsafe } {
             pc = sx16(oam16(g, n * 16 + 11))
             pd = sx16(oam16(g, n * 16 + 15))
         }
+        let units: u32 = if bpp8 { 2 } else { 1 }
+        let pitch = if one_d { (w >> 3) * units } else { 32 }
+        let first = if !one_d && bpp8 { tile & ~1 } else { tile }
+        if mosaic {
+            let mv = ((mos >> 12) & 15).to_i32() + 1
+            local_y -= local_y % mv
+        }
         let px = x_start
         while px <= x_end {
             let pxe = px
             if mosaic {
                 let mh = ((mos >> 8) & 0xF).to_i32() + 1
-                if mh > 1 { pxe = px - (px % mh) }
+                if mh > 1 { pxe = px - ((px - x0) % mh) }
             }
             let tx: i32 = 0
             let ty: i32 = 0
             let inside = true
             if aff == 0 {
                 tx = pxe - x0
-                ty = yi - y0
+                ty = local_y
                 if (a1 & 0x1000) != 0 { tx = w.to_i32() - 1 - tx }
                 if (a1 & 0x2000) != 0 { ty = h.to_i32() - 1 - ty }
             } else {
-                let lx2 = (pxe - x0) * 2 - box_w.to_i32() + 1
-                let ly2 = (yi - y0) * 2 - box_h.to_i32() + 1
+                let lx2 = (pxe - x0) * 2 - box_w.to_i32()
+                let ly2 = local_y * 2 - box_h.to_i32()
                 tx = ((pa * lx2 + pb * ly2) >> 9) + (w.to_i32() >> 1)
                 ty = ((pc * lx2 + pd * ly2) >> 9) + (h.to_i32() >> 1)
                 if tx < 0 || ty < 0 || tx >= w.to_i32() || ty >= h.to_i32() { inside = false }
@@ -352,13 +360,18 @@ fn render_obj_line(g: Gba, y: u32, dispcnt: u32) needs { std.Unsafe } {
                 let tyu = ty.to_u32()
                 let idx: u32 = 0
                 let color: u32 = 0
-                if bpp8 {
-                    let base: u32 = if one_d { tile << 6 } else { ((tile >> 5) * 32 + (tile & 31)) << 6 }
-                    idx = v8(g, 0x10000 + base + (tyu << 3) + txu)
+                // Tile numbers always count 32-byte blocks. Within a tile,
+                // only the low three bits of each coordinate select a pixel.
+                let block = (first + (tyu >> 3) * pitch + (txu >> 3) * units) & 1023
+                let base = 0x10000 + (block << 5)
+                let pixel = ((tyu & 7) << 3) | (txu & 7)
+                if (dispcnt & 7) >= 3 && block < 512 {
+                    idx = 0
+                } else if bpp8 {
+                    idx = v8(g, base + pixel)
                     if idx != 0 { color = pal_color(g, 256 + idx) }
                 } else {
-                    let base: u32 = if one_d { tile << 5 } else { ((tile >> 5) * 32 + (tile & 31)) << 5 }
-                    let b = v8(g, 0x10000 + base + (tyu << 2) + (txu >> 1))
+                    let b = v8(g, base + (pixel >> 1))
                     idx = if (txu & 1) != 0 { b >> 4 } else { b & 15 }
                     if idx != 0 { color = pal_color(g, 256 + (pal_bank << 4) + idx) }
                 }
@@ -369,7 +382,7 @@ fn render_obj_line(g: Gba, y: u32, dispcnt: u32) needs { std.Unsafe } {
                         let old = g.obj_line.read_at(px.to_u64())
                         if old == 0 || prio <= ((old >> 16) & 3) {
                             let m: u32 = if semi { 1 } else { 0 }
-                            g.obj_line.write_at(px.to_u64(), PVALID | (m << 18) | (prio << 16) | color)
+                            g.obj_line.write_at(px.to_u64(), PVALID | (4 << 28) | (m << 18) | (prio << 16) | color)
                         }
                     }
                 }
@@ -493,31 +506,18 @@ fn render_line(g: Gba, y: u32) needs { std.Unsafe } {
 
         let out = backdrop
         if p1 != 0 {
-            let layer1: u32 = if p1 == g.obj_line.read_at(x.to_u64()) && (p1 & PVALID) != 0 && ((p1 >> 16) & 3) == ((p1 >> 16) & 3) && ((p1 >> 18) & 3) != 0 { 4 } else { 0 }
-            let _ = layer1
-            // Determine layer ids from the packed source values.
-            let id1: u32 = 0
-            let id2: u32 = 5
-            if (p1 & 0x7000_0000) == 0 {
-                id1 = 4
-            } else {
-                id1 = (p1 >> 28) & 7
-            }
-            if p2 != 0 { id2 = (p2 >> 28) & 7 }
+            let id1 = (p1 >> 28) & 7
+            let id2 = if p2 != 0 { (p2 >> 28) & 7 } else { 5 }
             let c1 = p1 & 0x7FFF
             let c2 = if p2 != 0 { p2 & 0x7FFF } else { backdrop }
             let is_semi = id1 == 4 && ((p1 >> 18) & 3) == 1
             out = c1
-            if special && effect != 0 {
-                if effect == 1 {
-                    if is_semi {
-                        out = alpha_mix(c1, c2, eva, evb)
-                    } else if (bldcnt & (1 << id1)) != 0 && (bldcnt & (1 << (8 + id2))) != 0 {
-                        out = alpha_mix(c1, c2, eva, evb)
-                    }
-                } else if (bldcnt & (1 << id1)) != 0 {
-                    if effect == 2 { out = brighten(c1, evy) } else { out = darken(c1, evy) }
-                }
+            let first_target = (bldcnt & (1 << id1)) != 0
+            let second_target = (bldcnt & (1 << (8 + id2))) != 0
+            if special && second_target && (is_semi || (effect == 1 && first_target)) {
+                out = alpha_mix(c1, c2, eva, evb)
+            } else if special && first_target && effect >= 2 {
+                if effect == 2 { out = brighten(c1, evy) } else { out = darken(c1, evy) }
             }
         } else if special && effect >= 2 && (bldcnt & 0x20) != 0 {
             if effect == 2 { out = brighten(backdrop, evy) } else { out = darken(backdrop, evy) }

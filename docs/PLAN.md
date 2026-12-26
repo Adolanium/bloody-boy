@@ -37,6 +37,7 @@ player open a ROM, play immediately, save, and fast-forward hard.
 - [x] OBJ renderer: normal/affine/double-size, flips, 4/8bpp, priorities, mosaic, semi-transparent, OBJ window.
 - [x] Windowing, blending (alpha, brighten, darken), forced blank.
 - [ ] Palette/VRAM/OAM access timing restrictions; green swap.
+- [x] Correct 1D/2D OBJ tile addressing, wrapped sprite Y and BG0/OBJ blend IDs.
 
 ### Audio
 - [x] PSG channels: 2 square, wave, noise; envelope, sweep, length, frame sequencer.
