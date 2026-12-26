@@ -95,6 +95,7 @@ fn run_cli() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, bba.core.Mem, std.U
     let pprefix: str = if has_ppm { args[pidx + 1].clone() } else { "" }
     let prevw: u64 = 0
     let total: u64 = 0
+    let playback = find_arg(args, "--playback") != 0xFFFF_FFFF_FFFF_FFFF
     let astat = find_arg(args, "--audio-stat") != 0xFFFF_FFFF_FFFF_FFFF
     let asum: u64 = 0
     let anonzero: u64 = 0
@@ -115,6 +116,7 @@ fn run_cli() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, bba.core.Mem, std.U
         }
         bba.core.set_keys(g, pressed)
         total += bba.core.run_frame(g)
+        if playback { bba.core.prepare_playback(g) }
         if astat {
             let an = bba.core.audio_frames(g)
             let ab = std.ffi.MutPtr.from_raw<i16>(bba.core.audio_take(g).raw())

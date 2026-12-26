@@ -416,8 +416,8 @@ fn audio_drain(m: std.ffi.MutPtr<u8>, st: u64) needs { W32, std.Unsafe } {
         mw32(m, ST_AUD_EMPTY, mr32(m, ST_AUD_EMPTY) + 1)
     }
     mw32(m, ST_INFLIGHT, pending)
-    // Start (or recover) with two contiguous buffers, giving one buffer of slack.
-    if pending == 0 && mr32(m, ST_RING_COUNT) < 2 * ABUF_FRAMES { return }
+    // Start (or recover) with three contiguous buffers, giving two buffers of slack.
+    if pending == 0 && mr32(m, ST_RING_COUNT) < 3 * ABUF_FRAMES { return }
     bi = 0
     while bi < 4 {
         let hdr = OFF_HDRS + bi.to_u64() * 48
@@ -461,6 +461,7 @@ fn scale_sample(sample: i16, volume: i32) -> i16 {
 fn audio_after_frame(g: bba.core.Gba, m: std.ffi.MutPtr<u8>, st: u64, muted: bool) needs { W32, std.Unsafe } {
     let len = bba.core.audio_frames(g)
     if mr32(m, ST_AUDIO) != 0 && !muted && len > 0 {
+        bba.core.prepare_playback(g)
         let src = bba.core.audio_take(g)
         let ring = std.ffi.MutPtr.from_raw<i16>(st + OFF_RING)
         let volume = mr32(m, ST_VOLUME).to_i32()
@@ -689,7 +690,7 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
     let ff_idx: u32 = 0
     let mute_mode: u32 = 0
     let paused = false
-    mw32(m, ST_VOLUME, 100)
+    mw32(m, ST_VOLUME, 20)
     build_menu(m)
     refresh_menu(m, paused, ff_idx, mute_mode)
     let running = true
@@ -773,7 +774,10 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
             if muted || paused || (cmd & 2) != 0 {
                 flush_audio(m)
             }
-            if !muted && !paused { mw32(m, ST_MUTED, 0) }
+            if !muted && !paused && mr32(m, ST_MUTED) != 0 {
+                bba.core.reset_playback(g)
+                mw32(m, ST_MUTED, 0)
+            }
         }
 
         // Run emulated frames.

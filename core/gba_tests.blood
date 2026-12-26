@@ -409,3 +409,49 @@ test "one tick of square length lasts until the first 512 Hz sequencer step" {
         destroy(g)
     }
 }
+
+test "playback limits loud transients with shared stereo gain and resets to silence" {
+    provide { Mem, std.Unsafe } {
+        let g = start(tiny_rom())
+        let i: u64 = 0
+        while i < 1024 {
+            let v: i16 = if (i & 16) == 0 { 32767 } else { -32767 }
+            g.audio_buf.write_at(i, v)
+            g.audio_buf.write_at(i + 1, -v)
+            i += 2
+        }
+        g.audio_len.write(512)
+        prepare_playback(g)
+        i = 0
+        let loud = false
+        while i < 1024 {
+            let l = g.audio_buf.read_at(i)
+            assert l >= -5800 && l <= 5800
+            assert l == -g.audio_buf.read_at(i + 1)
+            if l > 5000 { loud = true }
+            i += 2
+        }
+        assert loud
+        reset_playback(g)
+        g.audio_buf.write_at(0, 0)
+        g.audio_buf.write_at(1, 0)
+        g.audio_len.write(1)
+        prepare_playback(g)
+        assert g.audio_buf.read_at(0) == 0
+        assert g.audio_buf.read_at(1) == 0
+        destroy(g)
+    }
+}
+
+test "wave RAM writes address the bank opposite playback in single bank mode" {
+    provide { Mem, std.Unsafe } {
+        let g = start(tiny_rom())
+        apu_write16(g, 0x070, 0)
+        apu_write16(g, 0x090, 0x1234)
+        apu_write16(g, 0x070, 0x40)
+        assert apu_read16(g, 0x090) == 0
+        apu_write16(g, 0x070, 0)
+        assert apu_read16(g, 0x090) == 0x1234
+        destroy(g)
+    }
+}

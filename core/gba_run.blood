@@ -76,6 +76,7 @@ pub fn reset(g: Gba) -> u32 needs { std.Unsafe } {
     let _ = timers_reset(g)
     let _ = dma_reset(g)
     let _ = apu_reset(g)
+    reset_playback(g)
     let _ = ppu_reset(g)
     reschedule(g)
     cart_reset(g)

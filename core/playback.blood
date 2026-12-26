@@ -1,0 +1,50 @@
+namespace bba.core
+
+// Optional host playback stage. The unprocessed APU buffer remains the default
+// for hardware tests. Each instance owns two filter histories and one linked peak.
+const PLAYBACK_OFFSET: u64 = 0x1500
+
+pub fn reset_playback(g: Gba) needs { std.Unsafe } {
+    let state = std.ffi.MutPtr.from_raw<i64>(g.scratch.raw() + PLAYBACK_OFFSET)
+    let i: u64 = 0
+    while i < 11 { state.write_at(i, 0); i += 1 }
+}
+
+// DC blocker (~26 Hz) followed by a 6.8 kHz Butterworth low-pass at 32768 Hz.
+// Keep fractional precision through both stages. Coefficients are Q16.
+fn filter_sample(s: std.ffi.MutPtr<i64>, i: u64, sample: i16) -> i64 needs { std.Unsafe } {
+    let input = sample.to_i64() * 65536
+    let dc = s.read_at(i)
+    let x = input - dc
+    s.write_at(i, dc + x / 200)
+    let y = (14343 * (x + 2 * s.read_at(i + 1) + s.read_at(i + 2))
+        + 20553 * s.read_at(i + 3) - 12387 * s.read_at(i + 4)) / 65536
+    s.write_at(i + 2, s.read_at(i + 1))
+    s.write_at(i + 1, x)
+    s.write_at(i + 4, s.read_at(i + 3))
+    s.write_at(i + 3, y)
+    y / 65536
+}
+
+// Link both ears. Attack immediately and release over ~1 second, never raising
+// quiet material above half its input level. Ceiling is -15 dBFS before volume.
+pub fn prepare_playback(g: Gba) needs { std.Unsafe } {
+    let s = std.ffi.MutPtr.from_raw<i64>(g.scratch.raw() + PLAYBACK_OFFSET)
+    let peak = s.read_at(10)
+    let n = audio_frames(g).to_u64() * 2
+    let i: u64 = 0
+    while i < n {
+        let l = filter_sample(s, 0, g.audio_buf.read_at(i))
+        let r = filter_sample(s, 5, g.audio_buf.read_at(i + 1))
+        let al = if l < 0 { -l } else { l }
+        let ar = if r < 0 { -r } else { r }
+        let level = (if al > ar { al } else { ar }) * 65536
+        peak -= peak / 32768
+        if level > peak { peak = level }
+        let divisor = if peak < 11600 * 65536 { 11600 * 65536 } else { peak }
+        g.audio_buf.write_at(i, (l * 5800 * 65536 / divisor).to_i16())
+        g.audio_buf.write_at(i + 1, (r * 5800 * 65536 / divisor).to_i16())
+        i += 2
+    }
+    s.write_at(10, peak)
+}

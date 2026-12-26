@@ -43,7 +43,9 @@ and on exit.
 
 Use File to switch ROMs or exit, Emulation to pause, reset or select speed, and View to
 change scaling or fullscreen. Settings offers volume and mute options. Volume starts at
-100% each launch and affects only BBA. Help lists keyboard controls. Press Esc to restore
+20% each launch and affects only BBA. A stereo limiter caps peaks before the volume
+control. Headless captures use raw APU output unless you add `--playback` to apply
+the same filtering and limiting as the GUI, before the volume setting. Help lists keyboard controls. Press Esc to restore
 the menu bar in fullscreen.
 
 | Key | Action |

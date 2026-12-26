@@ -97,8 +97,7 @@ pub fn apu_read16(g: Gba, off: u32) -> u32 needs { std.Unsafe } {
     let o = off & 0x3FE
     if o >= 0x090 && o < 0x0A0 {
         let cnt = io_r16(g, R_SOUND3CNT_L.to_u64())
-        let two_bank = (cnt & 0x20) != 0
-        let access_bank: u32 = if two_bank { ((cnt >> 6) & 1) ^ 1 } else { 0 }
+        let access_bank = ((cnt >> 6) & 1) ^ 1
         let p = ab(g)
         let i = (o - 0x090) & 0xE
         let lo = p.read_at(B_WAVE + (access_bank * 16 + i).to_u64()).to_u32()
@@ -113,8 +112,7 @@ pub fn apu_write16(g: Gba, off: u32, v: u32) needs { std.Unsafe } {
     let o = off & 0x3FE
     if o >= 0x090 && o < 0x0A0 {
         let cnt = io_r16(g, R_SOUND3CNT_L.to_u64())
-        let two_bank = (cnt & 0x20) != 0
-        let access_bank: u32 = if two_bank { ((cnt >> 6) & 1) ^ 1 } else { 0 }
+        let access_bank = ((cnt >> 6) & 1) ^ 1
         let p = ab(g)
         let i = (o - 0x090) & 0xE
         p.write_at(B_WAVE + (access_bank * 16 + i).to_u64(), (v & 0xFF).to_u8())
@@ -456,20 +454,18 @@ fn wave_sample(g: Gba) -> i32 needs { std.Unsafe } {
     cws(g, 2, C_TIMER, t.to_u32())
     cws(g, 2, C_POS, pos)
     let h = io_r16(g, R_SOUND3CNT_H.to_u64())
-    let byte_index: u64 = (bank * 16 + (pos >> 1)).to_u64()
+    let byte_index: u64 = ((bank * 16 + (pos >> 1)) & 31).to_u64()
     let byte = ab(g).read_at(B_WAVE + byte_index).to_u32()
     let digit = if (pos & 1) == 0 { byte >> 4 } else { byte & 0xF }
-    let level: u32 = 0
-    if (h & 0x8000) != 0 {
-        level = (digit * 3) >> 2
-    } else {
-        let code = (h >> 13) & 3
-        if code == 0 { return 0 }
-        else if code == 1 { level = digit }
-        else if code == 2 { level = digit >> 1 }
-        else { level = digit >> 2 }
+    // Attenuate around the waveform midpoint to avoid a DC step on volume changes.
+    let centered = (digit * 2).to_i32() - 15
+    if (h & 0x8000) != 0 { return centered * 3 / 4 }
+    match (h >> 13) & 3 {
+        1 => centered
+        2 => centered / 2
+        3 => centered / 4
+        _ => 0
     }
-    (level * 2).to_i32() - 15
 }
 
 @overflow(wrap)
@@ -480,19 +476,25 @@ fn noise_sample(g: Gba) -> i32 needs { std.Unsafe } {
     let lfsr = cw(g, 3, C_POS)
     let h = io_r16(g, R_SOUND4CNT_H.to_u64())
     let width7 = (h & 8) != 0
-    t -= 512
-    while t <= 0 {
-        t += period
-        let carry = lfsr & 1
-        lfsr = lfsr >> 1
-        if carry != 0 {
-            if width7 { lfsr = lfsr ^ 0x60 } else { lfsr = lfsr ^ 0x6000 }
+    // Integrate all LFSR transitions within a 512-cycle output sample.
+    // Sampling just the last bit aliases high-rate percussion into loud hiss.
+    let remaining: i32 = 512
+    let area: i32 = 0
+    while remaining > 0 {
+        let span = if t < remaining { t } else { remaining }
+        if (lfsr & 1) == 0 { area += span } else { area -= span }
+        remaining -= span
+        t -= span
+        if t == 0 {
+            t = period
+            let feedback = (lfsr ^ (lfsr >> 1)) & 1
+            lfsr = (lfsr >> 1) | (feedback << 14)
+            if width7 { lfsr = (lfsr & ~0x40) | (feedback << 6) }
         }
     }
     cws(g, 3, C_TIMER, t.to_u32())
     cws(g, 3, C_POS, lfsr)
-    let vol = cw(g, 3, C_VOL).to_i32()
-    if (lfsr & 1) == 0 { vol } else { -vol }
+    area * cw(g, 3, C_VOL).to_i32() / 512
 }
 
 /// Produces one stereo sample at 32768 Hz and advances the PSG frame sequencer.
