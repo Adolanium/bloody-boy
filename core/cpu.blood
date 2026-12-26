@@ -105,15 +105,20 @@ pub fn enter_exception(g: Gba, mode: u32, vector: u32, lr_value: u32) needs { st
     rset(g, 15, vector + 8)
 }
 
+/// Recomputes the cached "an unmasked interrupt is pending" flag. Called whenever IE, IF or IME changes.
+@overflow(wrap)
+pub fn update_irq_line(g: Gba) needs { std.Unsafe } {
+    let line: u32 = if (io_r16(g, R_IME.to_u64()) & 1) != 0 && (io_r16(g, R_IE.to_u64()) & io_r16(g, R_IF.to_u64()) & 0x3FFF) != 0 { 1 } else { 0 }
+    g.irq_line.write(line)
+}
+
 /// Takes an IRQ the way the GBA BIOS does: saves {r0-r3,r12,lr} on the IRQ stack, sets
 /// LR_irq to the BIOS return thunk (0x13C), and branches to the user handler at 0x03007FFC.
 @overflow(wrap)
 pub fn check_irq(g: Gba) -> bool needs { std.Unsafe } {
+    if g.irq_line.read() == 0 { return false }
     let cpsr = g.cpsr.read()
     if (cpsr & CPSR_I) != 0 { return false }
-    if io_r16(g, R_IME.to_u64()) == 0 { return false }
-    let pend = io_r16(g, R_IE.to_u64()) & io_r16(g, R_IF.to_u64()) & 0x3FFF
-    if pend == 0 { return false }
     let handler = read32(g, 0x03007FFC)
     if handler == 0 || handler == 0xFFFF_FFFF { return false }
     let next_addr = rget(g, 15) - (if (cpsr & CPSR_T) != 0 { 4 } else { 8 })

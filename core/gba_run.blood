@@ -53,6 +53,7 @@ pub fn reset(g: Gba) -> u32 needs { std.Unsafe } {
     g.open_bus.write(0)
     g.hblank.write(0)
     g.dirty.write(0)
+    g.irq_line.write(0)
 
     // Clear memories to the BIOS's post-boot state.
     let k: u64 = 0
@@ -128,7 +129,9 @@ pub fn run_frame(g: Gba) -> u64 needs { std.Unsafe } {
                 continue
             }
         }
-        if check_irq(g) { continue }
+        if g.irq_line.read() != 0 && (g.cpsr.read() & CPSR_I) == 0 {
+            if check_irq(g) { continue }
+        }
         if (g.cpsr.read() & CPSR_T) != 0 { thumb_step(g) } else { arm_step(g) }
         if g.now.read() >= g.next.read() { let _ = advance_events(g) }
     }
@@ -190,7 +193,9 @@ pub fn step_instruction(g: Gba) needs { std.Unsafe } {
             return
         }
     }
-    if check_irq(g) { return }
+    if g.irq_line.read() != 0 && (g.cpsr.read() & CPSR_I) == 0 {
+        if check_irq(g) { return }
+    }
     if (g.cpsr.read() & CPSR_T) != 0 { thumb_step(g) } else { arm_step(g) }
     if g.now.read() >= g.next.read() { let _ = advance_events(g) }
 }

@@ -35,7 +35,8 @@ fn d_set(g: Gba, ch: u32, field: u64, v: u32) needs { std.Unsafe } {
 @inline(always)
 @overflow(wrap)
 fn d_reg(ch: u32, reg: u32) -> u64 {
-    (0x0B0 + ch * 12 + reg * 4).to_u64()
+    // Per channel: SAD (+0), DAD (+4), CNT_L (+8), CNT_H (+10).
+    if reg == 3 { (0x0B0 + ch * 12 + 10).to_u64() } else { (0x0B0 + ch * 12 + reg * 4).to_u64() }
 }
 
 @overflow(wrap)
@@ -120,6 +121,7 @@ fn dma_run(g: Gba, ch: u32) needs { std.Unsafe } {
     if irq {
         let cur = io_r16(g, R_IF.to_u64())
         io_w16(g, R_IF.to_u64(), cur | (1 << (8 + ch)))
+        update_irq_line(g)
     }
     let repeat = (ctrl & 0x0200) != 0
     if repeat {

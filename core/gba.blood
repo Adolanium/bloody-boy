@@ -52,6 +52,7 @@ pub const SC_EEPROM_READ_COUNT: u64 = 0x009C
 pub const SC_OPEN_BUS: u64 = 0x0028
 pub const SC_HBLANK: u64 = 0x002C
 pub const SC_SCALARS: u64 = 0x00A0
+pub const SC_IRQLINE: u64 = 0x00C0
 
 // PPU affine reference points and per-line scratch.
 pub const SC_BG2X: u64 = 0x0100
@@ -128,6 +129,7 @@ pub struct Gba {
     pub hblank: std.ffi.MutPtr<u32>
     pub frame: std.ffi.MutPtr<u32>
     pub scalars: std.ffi.MutPtr<u32>
+    pub irq_line: std.ffi.MutPtr<u32>
     pub ppu_next: std.ffi.MutPtr<u64>
     pub audio_next: std.ffi.MutPtr<u64>
     pub ppu_phase: std.ffi.MutPtr<u32>
@@ -196,6 +198,7 @@ pub fn create(rom: [u8]) -> Gba needs { Mem, std.Unsafe } {
         hblank: std.ffi.MutPtr.from_raw<u32>(scratch + SC_HBLANK)
         frame: std.ffi.MutPtr.from_raw<u32>(scratch + SC_FRAME)
         scalars: std.ffi.MutPtr.from_raw<u32>(scratch + SC_SCALARS)
+        irq_line: std.ffi.MutPtr.from_raw<u32>(scratch + SC_IRQLINE)
         ppu_next: std.ffi.MutPtr.from_raw<u64>(scratch + SC_PPU_NEXT)
         audio_next: std.ffi.MutPtr.from_raw<u64>(scratch + SC_AUDIO_NEXT)
         ppu_phase: std.ffi.MutPtr.from_raw<u32>(scratch + SC_PPU_DOT)

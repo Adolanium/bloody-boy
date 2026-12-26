@@ -74,6 +74,7 @@ pub fn timers_catch_up(g: Gba) needs { std.Unsafe } {
                     let bit = 3 + ch
                     let cur = io_r16(g, R_IF.to_u64())
                     io_w16(g, R_IF.to_u64(), cur | (1 << bit))
+                    update_irq_line(g)
                 }
                 if ch <= 1 {
                     let oi: u64 = 0

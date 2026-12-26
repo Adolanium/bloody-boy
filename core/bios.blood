@@ -50,6 +50,7 @@ fn swi_soft_reset(g: Gba) needs { std.Unsafe } {
     let a: u64 = 0x03007E00
     while a < 0x03008000 { write8(g, a.to_u32(), 0); a += 1 }
     io_w16(g, R_IME.to_u64(), 0)
+    update_irq_line(g)
     g.halted.write(0)
     g.halt_mode.write(0)
 }
@@ -93,6 +94,7 @@ fn swi_intr_wait(g: Gba, discard: u32, mask: u32) needs { std.Unsafe } {
     if discard != 0 {
         iflags &= ~m
         io_w16(g, R_IF.to_u64(), iflags)
+        update_irq_line(g)
     }
     if (iflags & m) != 0 { return }
     g.iw_mask.write(m)

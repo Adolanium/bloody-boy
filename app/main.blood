@@ -43,6 +43,10 @@ fn run_cli() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, bba.core.Mem, std.U
         findund_mode(args)
         return
     }
+    if args[0] == "--bench" {
+        bench_mode(args)
+        return
+    }
     if args[0] != "--headless" { return }
     let path = args[1].clone()
     let frames: u32 = 60
@@ -77,6 +81,18 @@ fn run_cli() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, bba.core.Mem, std.U
     let wm_on = wmi != 0xFFFF_FFFF_FFFF_FFFF && wmi + 2 < args.len()
     let wm_addr: u32 = if wm_on { (std.num.parse_u64(args[wmi + 1]) ?? 0).to_u32() } else { 0 }
     let wm_width: u32 = if wm_on { (std.num.parse_u64(args[wmi + 2]) ?? 2).to_u32() } else { 2 }
+    // Repeatable "--shot <frame>" snapshots to "<ppm>_<frame>.ppm" (requires --ppm as a prefix).
+    let sf: Vec<u64> = []
+    let shi: u64 = 3
+    while shi < args.len() {
+        if args[shi] == "--shot" && shi + 1 < args.len() {
+            sf.push(std.num.parse_u64(args[shi + 1]) ?? 0)
+            shi += 2
+        } else { shi += 1 }
+    }
+    let pidx = find_arg(args, "--ppm")
+    let has_ppm = pidx != 0xFFFF_FFFF_FFFF_FFFF && pidx + 1 < args.len()
+    let pprefix: str = if has_ppm { args[pidx + 1].clone() } else { "" }
     let prevw: u64 = 0
     let total: u64 = 0
     let i: u32 = 0
@@ -90,6 +106,15 @@ fn run_cli() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, bba.core.Mem, std.U
         bba.core.set_keys(g, pressed)
         total += bba.core.run_frame(g)
         bba.core.audio_mark_clear(g)
+        if has_ppm && sf.len() > 0 {
+            let fj: u64 = 0
+            while fj < sf.len() {
+                if sf[fj] == (i + 1).to_u64() {
+                    dump_ppm(g, "${pprefix}_${sf[fj]}.ppm")
+                }
+                fj += 1
+            }
+        }
         if wm_on {
             let val: u32 = if wm_width == 1 { bba.core.read8(g, wm_addr) } else if wm_width == 4 { bba.core.read32(g, wm_addr) } else { bba.core.read16(g, wm_addr) }
             if val.to_u64() != prevw {
@@ -111,9 +136,8 @@ fn run_cli() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, bba.core.Mem, std.U
         }
         let _ = try { std.sys.Fs.write(args[so + 1], out)? } catch { std.sys.IoError { .. } => () }
     }
-    let pidx = find_arg(args, "--ppm")
-    if pidx != 0xFFFF_FFFF_FFFF_FFFF && pidx + 1 < args.len() {
-        dump_ppm(g, args[pidx + 1])
+    if has_ppm && sf.len() == 0 {
+        dump_ppm(g, pprefix)
     }
     bba.core.destroy(g)
 }
@@ -267,12 +291,31 @@ fn findund_mode(args: Vec<str>) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, 
     if args.len() < 3 { return }
     let path = args[1].clone()
     let max_frames = (std.num.parse_u64(args[2]) ?? 1000).to_u32()
+    let kf: Vec<u64> = []
+    let km: Vec<u64> = []
+    let kd: Vec<u64> = []
+    let ai: u64 = 4
+    while ai + 3 < args.len() {
+        if args[ai] == "--key" {
+            kf.push(std.num.parse_u64(args[ai + 1]) ?? 0)
+            km.push(std.num.parse_u64(args[ai + 2]) ?? 0)
+            kd.push(std.num.parse_u64(args[ai + 3]) ?? 1)
+            ai += 4
+        } else { ai += 1 }
+    }
     let rom = std.sys.Fs.read(path) ?? Vec.new()
     let g = bba.core.start(rom)
     if g.arena == 0 { return }
     let f: u32 = 0
     let bad_frame: u32 = 0
     while f < max_frames && bad_frame == 0 {
+        let pressed: u32 = 0
+        let ki: u64 = 0
+        while ki < kf.len() {
+            if f.to_u64() >= kf[ki] && f.to_u64() < kf[ki] + kd[ki] { pressed |= km[ki].to_u32() }
+            ki += 1
+        }
+        bba.core.set_keys(g, pressed)
         let _ = bba.core.run_frame(g)
         bba.core.audio_mark_clear(g)
         f += 1
@@ -288,7 +331,17 @@ fn findund_mode(args: Vec<str>) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, 
     if g2.arena == 0 { return }
     let back = (std.num.parse_u64(args[3]) ?? 8).to_u32()
     let ff: u32 = 0
-    while ff + back < bad_frame { let _ = bba.core.run_frame(g2); ff += 1 }
+    while ff + back < bad_frame {
+        let pressed: u32 = 0
+        let ki: u64 = 0
+        while ki < kf.len() {
+            if ff.to_u64() >= kf[ki] && ff.to_u64() < kf[ki] + kd[ki] { pressed |= km[ki].to_u32() }
+            ki += 1
+        }
+        bba.core.set_keys(g2, pressed)
+        let _ = bba.core.run_frame(g2)
+        ff += 1
+    }
     std.sys.Stdio.eprintln("trace_start_frame=${ff} pc=${bba.core.rget(g2, 15).to_u64()}")
     let hist_pc: Vec<u64> = []
     let hist_c: Vec<u64> = []
@@ -327,6 +380,39 @@ fn findund_mode(args: Vec<str>) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, 
         k += 1
     }
     bba.core.destroy(g2)
+}
+
+fn bench_mode(args: Vec<str>) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, bba.core.Mem, std.Unsafe } {
+    if args.len() < 3 { return }
+    let frames = (std.num.parse_u64(args[1]) ?? 100).to_u32()
+    let kind = std.num.parse_u64(args[2]) ?? 0
+    let rom: Vec<u8> = Vec.filled(1024, 0)
+    if kind == 0 {
+        // 0: adds r0,#1 ; cmp r0,#0 ; bne -4
+        rom[0] = 0x01; rom[1] = 0x30
+        rom[2] = 0x00; rom[3] = 0x28
+        rom[4] = 0xFC; rom[5] = 0xD1
+    } else {
+        // 1: ldr r1,[r2] ; add r0,r1 ; str r0,[r2] ; b -8
+        rom[0] = 0x11; rom[1] = 0x68
+        rom[2] = 0x08; rom[3] = 0x18
+        rom[4] = 0x10; rom[5] = 0x60
+        rom[6] = 0xFA; rom[7] = 0xE7
+    }
+    let g = bba.core.start(rom)
+    if g.arena == 0 { return }
+    // jump to Thumb at 0x08000000: r15 = addr + 4 with T bit
+    bba.core.cpsr_set_raw(g, 0x3F)
+    bba.core.rset(g, 15, 0x08000004)
+    bba.core.rset(g, 2, 0x02000000)
+    let total: u64 = 0
+    let i: u32 = 0
+    while i < frames {
+        total += bba.core.run_frame(g)
+        i += 1
+    }
+    std.sys.Stdio.eprintln("bench kind=${kind} frames=${frames} cycles=${total}")
+    bba.core.destroy(g)
 }
 
 fn dump_mode(args: Vec<str>) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, bba.core.Mem, std.Unsafe } {

@@ -121,6 +121,7 @@ pub fn keyinput_value(g: Gba) -> u32 needs { std.Unsafe } {
 fn irq_raise(g: Gba, bit: u32) needs { std.Unsafe } {
     let o = io_r16(g, R_IF.to_u64())
     io_w16(g, R_IF.to_u64(), o | (1 << bit))
+    update_irq_line(g)
 }
 
 @overflow(wrap)
@@ -206,13 +207,14 @@ pub fn io_write16(g: Gba, off: u32, value: u32) needs { std.Unsafe } {
         0x128 | 0x12A | 0x120 | 0x122 | 0x124 | 0x126 | 0x134 => io_w16(g, o.to_u64(), v),
         0x130 => (),
         0x132 => { io_w16(g, 0x132, v & 0xC3FF); key_irq_check(g) }
-        0x200 => io_w16(g, 0x200, v & 0x3FFF),
+        0x200 => { io_w16(g, 0x200, v & 0x3FFF); update_irq_line(g) },
         0x202 => {
             let cur = io_r16(g, 0x202)
             io_w16(g, 0x202, (cur & ~v) & 0x3FFF)
+            update_irq_line(g)
         }
         0x204 => { io_w16(g, 0x204, v & 0x7FFF); g.scalars.write_at(4, v) }
-        0x208 => io_w16(g, 0x208, v & 1),
+        0x208 => { io_w16(g, 0x208, v & 1); update_irq_line(g) },
         0x300 => {
             io_w16(g, 0x300, (io_r16(g, 0x300) & 0xFF00) | (v & 1))
         }

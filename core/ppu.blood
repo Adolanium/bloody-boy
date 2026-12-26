@@ -601,6 +601,7 @@ pub fn ppu_event(g: Gba) -> bool needs { std.Unsafe } {
         if irq != 0 {
             let cur = io_r16(g, R_IF.to_u64())
             io_w16(g, R_IF.to_u64(), cur | irq)
+            update_irq_line(g)
         }
         if line < 160 {
             g.hblank.write(0)
@@ -620,6 +621,7 @@ pub fn ppu_event(g: Gba) -> bool needs { std.Unsafe } {
         if (dispstat & 0x10) != 0 {
             let cur = io_r16(g, R_IF.to_u64())
             io_w16(g, R_IF.to_u64(), cur | 2)
+            update_irq_line(g)
         }
         g.hblank.write(1)
         dma_trigger(g, 2)

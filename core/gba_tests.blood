@@ -163,6 +163,51 @@ test "dma 32-bit immediate transfer copies full words" {
     }
 }
 
+test "dma3 16-bit 4KB copy from ewram to vram does not touch iwram stack" {
+    provide { Mem, std.Unsafe } {
+        let g = start(tiny_rom())
+        write32(g, 0x03007CE0, 0x08000E7F)
+        let i: u32 = 0
+        while i < 0x1000 { write16(g, 0x02009CF0 + i, 0x1234 + (i >> 1)); i += 2 }
+        write16(g, 0x06009900, 0)
+        io_write32(g, 0x0D4, 0x02009CF0)
+        io_write32(g, 0x0D8, 0x06009900)
+        io_write32(g, 0x0DC, 0x80000800)
+        assert read32(g, 0x03007CE0) == 0x08000E7F
+        assert read16(g, 0x06009900) == 0x1234
+        assert read16(g, 0x0600A8FE) == (0x1234 + 0x7FF)
+        destroy(g)
+    }
+}
+
+test "dma control register does not alias the next channel's source address" {
+    provide { Mem, std.Unsafe } {
+        let g = start(tiny_rom())
+        write32(g, 0x02000000, 0xABCD1234)
+        write32(g, 0x02001000, 0)
+        io_write32(g, 0x0B0, 0x02000000)
+        io_write32(g, 0x0B4, 0x02001000)
+        io_write32(g, 0x0B8, 0x80000002)
+        // Channel 0 immediate 16-bit transfer: must not touch DMA1SAD (0x0BC) or leave CNT_H set.
+        assert read32(g, 0x02001000) == 0xABCD1234
+        assert read32(g, 0x040000BC) == 0
+        assert read32(g, 0x040000B8) == 0
+        // Channel 0 vblank-timed: enabled in CNT_H (0x0BA) until the trigger.
+        write32(g, 0x02001000, 0)
+        write32(g, 0x02000000, 0x55667788)
+        io_write32(g, 0x0B0, 0x02000000)
+        io_write32(g, 0x0B4, 0x02001000)
+        io_write32(g, 0x0B8, 0x90000002)
+        assert (io_read16(g, 0x0BA) & 0x8000) != 0
+        assert read32(g, 0x040000BC) == 0
+        assert read32(g, 0x02001000) == 0
+        dma_trigger(g, 1)
+        assert read32(g, 0x02001000) == 0x55667788
+        assert (io_read16(g, 0x0BA) & 0x8000) == 0
+        destroy(g)
+    }
+}
+
 test "dma waits for vblank trigger when timing is vblank" {
     provide { Mem, std.Unsafe } {
         let g = start(tiny_rom())
