@@ -408,8 +408,7 @@ fn arm_halfword(g: Gba, instr: u32, addr: u32) needs { std.Unsafe } {
         }
     } else {
         let val = if rd == 15 { addr + 12 } else { rget(g, rd) }
-        let rot = (ea & 1) * 8
-        write16(g, ea & 0xFFFFFFFE, ror32(val, rot) & 0xFFFF)
+        write16(g, ea & 0xFFFFFFFE, val & 0xFFFF)
         if wb && rn != 15 { rset(g, rn, wbv) }
     }
 }
@@ -470,8 +469,8 @@ fn arm_ldrstr(g: Gba, instr: u32, cpsr: u32, addr: u32) needs { std.Unsafe } {
     } else {
         let val = if rd == 15 { addr + 12 } else { rget(g, rd) }
         if b {
-            let sh = (ea & 3) * 8
-            write8(g, ea, (val >> sh) & 0xFF)
+            // STRB always stores the low byte; only word transfers rotate by the address bits.
+            write8(g, ea, val & 0xFF)
         } else {
             write32(g, ea & 0xFFFFFFFC, ror32(val, (ea & 3) * 8))
         }

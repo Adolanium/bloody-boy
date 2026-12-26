@@ -139,6 +139,36 @@ test "thumb neg uses the source register and sets flags" {
     }
 }
 
+test "arm strb stores the low byte at unaligned addresses and strh the low halfword" {
+    provide { Mem, std.Unsafe } {
+        let rom: Vec<u8> = Vec.filled(64, 0)
+        let g = start(rom)
+        write32(g, 0x03001000, 0x11223344)
+        write32(g, 0x03001004, 0x55667788)
+        // 0x03001000: strb r0, [r1, #1]   E5C10001
+        // 0x03001004: strb r0, [r1, #3]   E5C10003
+        // 0x03001008: strh r0, [r1, #4]   E1C100B4
+        // 0x0300100C: b .                  EAFFFFFE
+        write32(g, 0x03001000, 0xE5C10001)
+        write32(g, 0x03001004, 0xE5C10003)
+        write32(g, 0x03001008, 0xE1C100B4)
+        write32(g, 0x0300100C, 0xEAFFFFFE)
+        cpsr_set_raw(g, 0x1F)
+        rset(g, 0, 0xABCD)
+        rset(g, 1, 0x03001020)
+        rset(g, 15, 0x03001008)
+        arm_step(g)
+        assert read8(g, 0x03001021) == 0xCD
+        assert read8(g, 0x03001020) == 0
+        arm_step(g)
+        assert read8(g, 0x03001023) == 0xCD
+        arm_step(g)
+        assert read16(g, 0x03001024) == 0xABCD
+        assert read16(g, 0x03001026) == 0
+        destroy(g)
+    }
+}
+
 test "dma 32-bit immediate transfer copies full words" {
     provide { Mem, std.Unsafe } {
         let g = start(tiny_rom())
