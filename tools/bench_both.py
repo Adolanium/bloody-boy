@@ -2,10 +2,8 @@ import subprocess, sys, time, os, ctypes, ctypes.wintypes as wt, struct
 
 u = ctypes.windll.user32
 u.SetProcessDPIAware()
-ROM = os.path.abspath(sys.argv[3])
-SAV = os.path.splitext(ROM)[0] + '.sav'
 OURS = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'build', 'Bloody Boy.exe')
-VBA = r'E:\Dev\BBA\visualboyadvance-m.exe'
+
 
 def read_counter():
     try:
@@ -50,9 +48,6 @@ def run_ours(T):
     return t1 - t0
 
 def run_vba(T):
-    # kill any existing VBA-M
-    subprocess.run(['taskkill', '/F', '/IM', 'visualboyadvance-m.exe'], capture_output=True)
-    time.sleep(0.3)
     p = subprocess.Popen([VBA, ROM])
     h = None
     for _ in range(100):
@@ -89,12 +84,17 @@ def run_vba(T):
     return t1 - t0
 
 if __name__ == '__main__':
+    if len(sys.argv) < 4 or sys.argv[1] not in ('ours', 'reference') or (sys.argv[1] == 'reference' and len(sys.argv) != 5):
+        sys.exit('Usage: bench_both.py ours|reference seconds cartridge [reference-exe]')
+    ROM = os.path.abspath(sys.argv[3])
+    SAV = os.path.splitext(ROM)[0] + '.sav'
     which = sys.argv[1]
     T = float(sys.argv[2])
     c0 = read_counter()
     if which == 'ours':
         dt = run_ours(T)
     else:
+        VBA = os.path.abspath(sys.argv[4])
         dt = run_vba(T)
     c1 = read_counter()
     print('%s T=%.2f wall=%.2f counter %d -> %d delta=%d fps=%.1f' % (which, T, dt, c0, c1, c1 - c0, (c1 - c0) / dt))

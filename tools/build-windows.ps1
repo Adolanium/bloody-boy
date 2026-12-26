@@ -68,6 +68,14 @@ public static class BbaResources {
         $xml = $xml.Replace('</assembly>', $dependency)
     }
     $manifest = [Text.Encoding]::UTF8.GetBytes($xml)
+    # RT_RCDATA / 101 travels with the standalone executable. Preserve notices
+    # for the entire upstream toolchain without assuming every package is linked.
+    $parts = foreach ($file in 'LICENSE','notices/LICENSE','notices/THIRD-PARTY-NOTICES.md','notices/UNICODE-LICENSE.txt') {
+        $body = [IO.File]::ReadAllText((Resolve-Path -LiteralPath $file))
+        if ([string]::IsNullOrWhiteSpace($body)) { throw "Empty notice file $file" }
+        "=== $file ===`r`n$body"
+    }
+    $notices = [Text.Encoding]::UTF8.GetBytes("Bloody Boy and Blood v0.0.19 license notices`r`n`r`n" + ($parts -join "`r`n`r`n"))
     $handle=[BbaResources]::BeginUpdateResource($executable,$false)
     if (!$handle) {throw 'Cannot update executable resources'}
     $discard=$true
@@ -84,6 +92,7 @@ public static class BbaResources {
         }
         if (![BbaResources]::UpdateResource($handle,14,1,0,$group.ToArray(),$group.Length)) {throw 'Cannot embed icon group'}
         if (![BbaResources]::UpdateResource($handle,24,1,1033,$manifest,$manifest.Length)) {throw 'Cannot embed visual styles manifest'}
+        if (![BbaResources]::UpdateResource($handle,10,101,0,$notices,$notices.Length)) {throw 'Cannot embed license notices'}
         $discard=$false
     } finally {
         $writer.Dispose()

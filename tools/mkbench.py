@@ -1,7 +1,9 @@
 import struct, sys
 # Build a tiny GBA SRAM-save benchmark ROM: every VBlank it runs a busy loop of
 # BUSY_ITERS iterations and writes a 32-bit frame counter to SRAM offset 0.
-BUSY = int(sys.argv[1]) if len(sys.argv) > 1 else 50000
+if len(sys.argv) < 3:
+    sys.exit('Usage: mkbench.py iterations output-path [disassemble]')
+BUSY = int(sys.argv[1])
 OUT = sys.argv[2]
 ROM_SIZE = 0x10000
 rom = bytearray(b'\x00' * ROM_SIZE)

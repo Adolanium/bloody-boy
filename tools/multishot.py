@@ -1,4 +1,4 @@
-import subprocess, sys, time, os, glob
+import subprocess, sys, time, os
 from PIL import Image
 # usage: multishot.py cartridge name frames spec... --shot N [--shot N ...] [--save-in path] [--save-out path]
 cartridge, name, n = sys.argv[1:4]
@@ -29,9 +29,15 @@ for s in specs:
     else:
         keys.append((int(parts[0]), int(parts[1]), int(parts[2])))
 exe = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'build', 'bba_rel.exe')
-base = r'E:\Dev\BBA\analysis\%s' % name
-for p in glob.glob(base + '*.ppm') + glob.glob(base + '*.png') + [base + '.txt']:
-    if os.path.exists(p): os.remove(p)
+if not name or not all(c.isalnum() or c in '-_' for c in name):
+    sys.exit('Use a simple output name without directories.')
+os.makedirs('analysis', exist_ok=True)
+base = os.path.abspath(os.path.join('analysis', name))
+for shot in shots:
+    for ext in ('ppm', 'png'):
+        path = f'{base}_{shot}.{ext}'
+        if os.path.isfile(path):
+            os.remove(path)
 cmd = [exe, '--headless', cartridge, n, '--ppm', base]
 for (f, m, d) in keys:
     cmd += ['--key', str(f), str(m), str(d)]

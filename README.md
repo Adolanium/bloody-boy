@@ -12,8 +12,8 @@
   <a href="#quick-start"><strong>Quick start</strong></a> &nbsp; • &nbsp;
   <a href="#settings"><strong>Settings</strong></a> &nbsp; • &nbsp;
   <a href="#controls"><strong>Controls</strong></a> &nbsp; • &nbsp;
-  <a href="#compatibility"><strong>Compatibility</strong></a> &nbsp; • &nbsp;
-  <a href="docs/PLAN.md"><strong>Roadmap</strong></a>
+  <a href="#cartridge-formats"><strong>Cartridge formats</strong></a> &nbsp; • &nbsp;
+  <a href="#disclaimer"><strong>Disclaimer</strong></a>
 </p>
 
 <div align="center">
@@ -138,12 +138,13 @@ Preferences live in `%LOCALAPPDATA%\BloodyBoy-v1.settings`. Changes to speed, vo
   The title bar shows the system, frame rate, speed, and audio status.
 </p>
 
-<a name="compatibility"></a>
-<h2 align="center">Compatibility</h2>
+<a name="cartridge-formats"></a>
+<h2 align="center">Cartridge formats</h2>
 
 <p align="center">Bloody Boy identifies cartridges by their headers, including dual-mode <code>.gb</code> and raw <code>.bin</code> images.</p>
 
-**GB and GBC** support ROM-only cartridges, MBC1, MBC2, MBC3 RAM, and MBC5. Super Game Boy enhancements, real-time clocks, specialty controllers, link cables, and compressed archives are unsupported.
+<p align="center">Use uncompressed images. Classic cartridge types include ROM-only, MBC1, MBC2, MBC3 RAM, and MBC5.<br>
+GBA EEPROM support is incomplete. Keep backups of your saves.</p>
 
 <h2 align="center">Under the hood</h2>
 
@@ -169,6 +170,20 @@ blood build bba.app.main --release -o build/bba_rel.exe
 Use `--key 300 8 6` to press Start for six frames beginning at frame 300. Add `--wav audio.wav` to capture raw samples, `--wav-from 100` to skip the first 100 frames, or `--playback` to include filtering and limiting before volume adjustment. Audio capture keeps the entire clip in memory.
 
 </details>
+
+<a name="disclaimer"></a>
+<h2 align="center">Disclaimer</h2>
+
+<p align="center">
+  Bloody Boy is an independently developed emulator. It is not affiliated with, endorsed by, or sponsored by Nintendo.
+  All trademarks belong to their respective owners. No copyrighted games or proprietary BIOS files are included.
+  Users are responsible for ensuring they have the legal right to use their game files.
+</p>
+
+<p align="center">
+  <a href="LICENSE">Project license</a> &nbsp; • &nbsp;
+  <a href="docs/LICENSING.md">Third-party notices and distribution</a>
+</p>
 
 <p align="center">
   <a href="#top"><img src="assets/icon.png" width="42" alt="Back to top"></a><br>
