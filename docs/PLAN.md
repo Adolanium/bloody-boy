@@ -77,4 +77,7 @@ player open a ROM, play immediately, save, and fast-forward hard.
 
 ## Phase 4 — Game Boy / Game Boy Color
 
-- [ ] DMG/CGB CPU, PPU, APU, MBC mappers, save handling.
+- [x] SM83 instruction decoder, interrupts, timers, joypad, color speed switch and banked RAM.
+- [x] DMG/CGB background, window, sprite priorities, palettes, OAM and VRAM DMA.
+- [x] Basic PSG mapping and cartridge RAM for ROM-only, MBC1, MBC2, MBC3 and MBC5.
+- [ ] Exact LCD mode timing, timer edge cases, serial link, RTC persistence and specialty mappers.

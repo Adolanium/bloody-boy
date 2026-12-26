@@ -1,0 +1,98 @@
+namespace bba.core
+
+@overflow(wrap)
+fn gb_fixture(color: bool, kind: u8) -> Vec<u8> {
+    let rom: Vec<u8> = Vec.filled(65536, 0)
+    rom[0x100] = 0xC3
+    rom[0x101] = 0x50
+    rom[0x102] = 1
+    rom[0x143] = if color { 0x80 } else { 0 }
+    rom[0x147] = kind
+    rom[0x148] = 1
+    rom[0x149] = 3
+    let sum: u32 = 0
+    let i: u64 = 0x134
+    while i < 0x14D { sum -= rom[i].to_u32() + 1; i += 1 }
+    rom[0x14D] = (sum & 255).to_u8()
+    rom[0x4000] = 17
+    rom[0x8000] = 42
+    rom
+}
+
+test "DMG executes ALU, CB and stack instructions then stores battery RAM" {
+    provide { Mem, std.Unsafe } {
+        let rom = gb_fixture(false, 3)
+        let code: Vec<u8> = [0x3E,10,0xEA,0,0,0x3E,2,0xEA,0,0x20,0xFA,0,0x40,0xC6,1,0xF5,0xC1,0xCB,0,0x78,0xEA,0,0xA0,0x76]
+        let i: u64 = 0
+        while i < code.len() { rom[0x150 + i] = code[i]; i += 1 }
+        let g = start(rom)
+        assert g.system == 1
+        let _ = run_frame(g)
+        assert g.halted.read() == 1
+        assert g.save.read_at(0) == 86
+        assert g.dirty.read() == 1
+        assert audio_frames(g) == 548
+        let _ = reset(g)
+        assert g.save.read_at(0) == 86
+        destroy(g)
+    }
+}
+
+test "CGB palettes, window tiles, VRAM banks and color DMA" {
+    provide { Mem, std.Unsafe } {
+        let g = start(gb_fixture(true, 27))
+        assert g.system == 2
+        gb_write(g, 0xFF68, 0x82)
+        gb_write(g, 0xFF69, 31)
+        gb_write(g, 0xFF69, 0)
+        gb_write(g, 0xFF4F, 1)
+        gb_write(g, 0x9800, 8)
+        gb_write(g, 0xC000, 128)
+        gb_write(g, 0xFF51, 0xC0)
+        gb_write(g, 0xFF55, 0)
+        gb_write(g, 0xFF4F, 0)
+        assert gb_read(g, 0x8000) == 0
+        gb_write(g, 0xFF4B, 7)
+        gb_write(g, 0xFF40, 0xB1)
+        gb_render(g, 0)
+        assert g.fb.read_at(0) == 0xFFFF0000
+        assert g.fb.read_at(1) == 0xFFFFFFFF
+        destroy(g)
+    }
+}
+
+test "joypad matrix, interrupt, WRAM echo, banked saves and timer reload" {
+    provide { Mem, std.Unsafe } {
+        let g = start(gb_fixture(true, 19))
+        gb_write(g, 0xFF00, 0x10)
+        set_keys(g, 1)
+        assert gb_read(g, 0xFF00) == 0xDE
+        assert (gb_read(g, 0xFF0F) & 16) != 0
+        gb_write(g, 0xFF70, 4)
+        gb_write(g, 0xD123, 56)
+        assert gb_read(g, 0xF123) == 56
+        gb_write(g, 0xFF70, 1)
+        assert gb_read(g, 0xD123) == 0
+        gb_write(g, 0, 10)
+        gb_write(g, 0x4000, 1)
+        gb_write(g, 0xA000, 42)
+        gb_write(g, 0x4000, 0)
+        assert gb_read(g, 0xA000) == 255
+        gb_write(g, 0x4000, 1)
+        assert gb_read(g, 0xA000) == 42
+        gb_write(g, 0xFF05, 255)
+        gb_write(g, 0xFF06, 99)
+        gb_write(g, 0xFF07, 5)
+        gb_tick(g, 16)
+        assert gb_read(g, 0xFF05) == 99
+        assert (gb_read(g, 0xFF0F) & 4) != 0
+        destroy(g)
+    }
+}
+
+test "cartridge routing checks headers and rejects unsupported mappers" {
+    assert cartridge_ok("demo.GBC", gb_fixture(true, 27))
+    assert cartridge_ok("demo.sgb", gb_fixture(false, 1))
+    assert !cartridge_ok("bad.gb", gb_fixture(false, 0xFC))
+    assert !cartridge_ok("bad.gb", tiny_rom())
+}

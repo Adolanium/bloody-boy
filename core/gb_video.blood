@@ -1,0 +1,154 @@
+namespace bba.core
+
+@overflow(wrap)
+fn gb_color(g: Gba, obj: bool, palette: u32, index: u32) -> u32 needs { std.Unsafe } {
+    if g.system == 2 {
+        let off = (if obj { 64 } else { 0 }) + palette * 8 + index * 2
+        return rgb555_to_fb(le16(g.pal, off.to_u64()))
+    }
+    let reg = if obj { 0x48 + palette } else { 0x47 }
+    match (gb_io(g, reg) >> (index * 2)) & 3 {
+        0 => 0xFFE8F8C8
+        1 => 0xFF9FC889
+        2 => 0xFF48745D
+        _ => 0xFF162F36
+    }
+}
+
+@overflow(wrap)
+fn gb_tile(g: Gba, base: u32, attr: u32, col: u32, row: u32) -> u32 needs { std.Unsafe } {
+    let y = if (attr & 64) == 0 { row } else { 7 - row }
+    let bit = if (attr & 32) == 0 { 7 - col } else { col }
+    let off = (base + y * 2 + ((attr & 8) << 10)).to_u64()
+    let lo = g.vram.read_at(off).to_u32()
+    let hi = g.vram.read_at(off + 1).to_u32()
+    ((lo >> bit) & 1) | (((hi >> bit) & 1) << 1)
+}
+
+@overflow(wrap)
+fn gb_render(g: Gba, y: u32) needs { std.Unsafe } {
+    let lcd = gb_io(g, 0x40)
+    let color = g.system == 2
+    let show_bg = color || (lcd & 1) != 0
+    let sx = gb_io(g, 0x43)
+    let sy = gb_io(g, 0x42)
+    let wx = gb_io(g, 0x4B)
+    let win = show_bg && (lcd & 32) != 0 && y >= gb_io(g, 0x4A) && wx < 167
+    let wy = g.bg_buf.read_at(2)
+    if win { g.bg_buf.write_at(2, wy + 1) }
+    let x: u32 = 0
+    while x < 160 {
+        let w = win && x + 7 >= wx
+        let px = if w { x + 7 - wx } else { (x + sx) & 255 }
+        let py = if w { wy } else { (y + sy) & 255 }
+        let map: u32 = if (lcd & (if w { 64 } else { 8 })) != 0 { 0x1C00 } else { 0x1800 }
+        let entry = (map + (py >> 3) * 32 + (px >> 3)).to_u64()
+        let tile = g.vram.read_at(entry).to_u32()
+        let attr = if color { g.vram.read_at(entry + 8192).to_u32() } else { 0 }
+        let base: u32 = if (lcd & 16) == 0 && tile < 128 { 4096 } else { 0 }
+        let idx = if show_bg { gb_tile(g, base + tile * 16, attr, px & 7, py & 7) } else { 0 }
+        let rgb = if show_bg { gb_color(g, false, attr & 7, idx) } else { 0xFFE8F8C8 }
+        g.fb.write_at((y * 160 + x).to_u64(), rgb)
+        g.bg_buf.write_at(64 + x.to_u64(), rgb)
+        g.obj_win.write_at(x.to_u64(), ((attr & 128) | idx).to_u8())
+        g.obj_line.write_at(x.to_u64(), 512)
+        x += 1
+    }
+    if (lcd & 2) == 0 { return }
+    let height: u32 = if (lcd & 4) != 0 { 16 } else { 8 }
+    let i: u64 = 0
+    let count: u32 = 0
+    while i < 160 && count < 10 {
+        let row = y + 16 - g.oam.read_at(i).to_u32()
+        let left = g.oam.read_at(i + 1).to_u32()
+        let tile = g.oam.read_at(i + 2).to_u32()
+        let attr = g.oam.read_at(i + 3).to_u32()
+        i += 4
+        if row >= height { continue }
+        count += 1
+        if (attr & 64) != 0 { row = height - 1 - row }
+        if height == 16 { tile &= 254 }
+        let priority = if color && (gb_io(g, 0x6C) & 1) == 0 { 0 } else { left }
+        let palette = if color { attr & 7 } else { (attr >> 4) & 1 }
+        let col: u32 = 0
+        while col < 8 {
+            let dx = left + col - 8
+            let tx = col
+            col += 1
+            if dx >= 160 || g.obj_line.read_at(dx.to_u64()) <= priority { continue }
+            let idx = gb_tile(g, tile * 16, attr & (if color { 40 } else { 32 }), tx, row)
+            if idx == 0 { continue }
+            g.obj_line.write_at(dx.to_u64(), priority)
+            let bg = g.obj_win.read_at(dx.to_u64()).to_u32()
+            let behind = (lcd & 1) != 0 && (bg & 3) != 0 && ((bg | attr) & 128) != 0
+            let pos = (y * 160 + dx).to_u64()
+            if behind { g.fb.write_at(pos, g.bg_buf.read_at(64 + dx.to_u64())) }
+            else { g.fb.write_at(pos, gb_color(g, true, palette, idx)) }
+        }
+    }
+}
+
+// CPU cycles are counted separately from LCD dots in CGB double-speed mode.
+@overflow(wrap)
+fn gb_tick(g: Gba, cycles: u32) needs { std.Unsafe } {
+    let div = g.bg_buf.read_at(1)
+    g.bg_buf.write_at(1, (div + cycles) & 65535)
+    let tac = gb_io(g, 7)
+    if (tac & 4) != 0 {
+        let shift: u32 = match tac & 3 { 0 => 10, 1 => 4, 2 => 6, _ => 8 }
+        let ticks = ((div + cycles) >> shift) - (div >> shift)
+        let j: u32 = 0
+        while j < ticks {
+            let n = gb_io(g, 5) + 1
+            if n == 256 { gb_set_io(g, 5, gb_io(g, 6)); gb_irq(g, 4) }
+            else { gb_set_io(g, 5, n) }
+            j += 1
+        }
+    }
+    let dots = if (gb_io(g, 0x4D) & 128) != 0 { cycles >> 1 } else { cycles }
+    g.now.write(g.now.read() + dots.to_u64())
+    if g.now.read() >= g.audio_next.read() {
+        apu_step(g)
+        g.audio_next.write(g.audio_next.read() - 384)
+    }
+    if (gb_io(g, 0x40) & 128) == 0 {
+        g.line.write(0)
+        g.bg_buf.write_at(2, 0)
+        g.bg_buf.write_at(3, 0)
+        g.bg_buf.write_at(4, 0)
+        gb_set_io(g, 0x44, 0)
+        gb_set_io(g, 0x41, gb_io(g, 0x41) & 120)
+        return
+    }
+    let y = g.line.read()
+    let dot = g.bg_buf.read_at(3) + dots
+    if dot >= 456 {
+        dot -= 456
+        y += 1
+        if y == 144 { gb_irq(g, 1) }
+        if y == 154 { y = 0; g.bg_buf.write_at(2, 0) }
+        g.line.write(y)
+        gb_set_io(g, 0x44, y)
+    }
+    g.bg_buf.write_at(3, dot)
+    let mode: u32 = if y >= 144 { 1 } else if dot < 80 { 2 } else if dot < 252 { 3 } else { 0 }
+    let stat = gb_io(g, 0x41)
+    if mode == 0 && (stat & 3) != 0 {
+        gb_render(g, y)
+        if g.system == 2 && gb_io(g, 0x55) < 128 { gb_hdma(g) }
+    }
+    let same = y == gb_io(g, 0x45)
+    gb_set_io(g, 0x41, (stat & 120) | mode | (if same { 4 } else { 0 }))
+    let signal = (same && (stat & 64) != 0) || (mode != 3 && (stat & (8 << mode)) != 0)
+    if signal && g.bg_buf.read_at(4) == 0 { gb_irq(g, 2) }
+    g.bg_buf.write_at(4, if signal { 1 } else { 0 })
+}
+
+@overflow(wrap)
+fn gb_frame(g: Gba) -> u64 needs { std.Unsafe } {
+    let begin = g.now.read()
+    let target = (g.frame.read().to_u64() + 1) * 70224
+    while g.now.read() < target { gb_tick(g, gb_step(g)) }
+    g.frame.write(g.frame.read() + 1)
+    g.now.read() - begin
+}

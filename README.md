@@ -2,9 +2,25 @@
 
 # Bloody Boy
 
-A standalone, native Windows Game Boy Advance emulator written in Blood (core + Win32 frontend).
+A standalone, native Windows Game Boy, Game Boy Color and Game Boy Advance emulator written in Blood (core + Win32 frontend).
 No existing emulator core is wrapped or embedded; the core is implemented from hardware documentation
 (GBATEK and independent knowledge).
+
+## Cartridges
+
+Open a raw cartridge in the picker or pass its path on the command line.
+The header selects the system.
+
+| Files | Supported hardware |
+|---|---|
+| `.gba`, `.agb` | Game Boy Advance |
+| `.gb`, `.gbc`, `.sgb` | Game Boy or Game Boy Color, including dual-mode cartridges |
+| `.bin` | Raw cartridge with a recognized header |
+
+GB and GBC support ROM-only cartridges, MBC1, MBC2, MBC3 RAM and MBC5.
+Battery RAM uses a sibling `.sav`. Super Game Boy borders, specialty controllers,
+real-time clocks, link cables and compressed archives are unsupported.
+Use distinct filenames for cartridges that would otherwise share a save path.
 
 ## Layout
 
@@ -13,6 +29,7 @@ No existing emulator core is wrapped or embedded; the core is implemented from h
   PPU (text/affine/bitmap BG, OBJ, windows, blending), APU (PSG + Direct Sound FIFOs + mixer), and
   the cycle-driven scheduler. Memory lives in one VirtualAlloc arena reached through a copyable `Gba`
   handle.
+- `core/gb_*.blood` implements the SM83, cartridge controllers, timers, interrupts, LCD and sound register mapping. It reuses the PSG, host audio and save storage.
 - `app/` (`bba.app`): headless CLI / test driver (`bba_rel.exe`) with tracing, dumps, scripted keys,
   save in/out, PPM snapshots, audio statistics and optional PCM capture with `--wav output.wav`
   and `--wav-from N` to skip the first N video frames. Capture buffers the whole clip in memory.

@@ -1,0 +1,318 @@
+namespace bba.core
+
+// DMG/CGB mode reuses the arena, save store and host buffers. The FFxx
+// register page is separate from the GBA PSG registers used by the mixer.
+fn gb_io(g: Gba, i: u32) -> u32 needs { std.Unsafe } {
+    g.ewram.read_at((0xFF00 | (i & 255)).to_u64()).to_u32()
+}
+
+fn gb_set_io(g: Gba, i: u32, v: u32) needs { std.Unsafe } {
+    g.ewram.write_at((0xFF00 | (i & 255)).to_u64(), (v & 255).to_u8())
+}
+
+fn gb_irq(g: Gba, mask: u32) needs { std.Unsafe } { gb_set_io(g, 15, gb_io(g, 15) | mask) }
+
+fn gb_mapper(kind: u32) -> u32 {
+    match kind {
+        0 | 8 | 9 => 0
+        1 | 2 | 3 => 1
+        5 | 6 => 2
+        15 | 16 | 17 | 18 | 19 => 3
+        25 | 26 | 27 | 28 | 29 | 30 => 5
+        _ => 255
+    }
+}
+
+@overflow(wrap)
+pub fn gb_header(rom: [u8]) -> bool {
+    if rom.len() < 0x150 { return false }
+    let check: u32 = 0
+    let i: u64 = 0x134
+    while i < 0x14D { check -= rom[i].to_u32() + 1; i += 1 }
+    (check & 255) == rom[0x14D].to_u32()
+}
+
+// A valid GBA header wins over a coincidental checksum in the GB header area.
+@overflow(wrap)
+fn advance_header(rom: [u8]) -> bool {
+    if rom.len() < 192 || rom[0xB2] != 0x96 { return false }
+    let sum: u32 = 0x19
+    let i: u64 = 0xA0
+    while i <= 0xBD { sum += rom[i].to_u32(); i += 1 }
+    (sum & 255) == 0
+}
+
+pub fn cartridge_ok(path: str, rom: [u8]) -> bool {
+    let name = std.text.ascii_lower_str(path)
+    if std.text.ends_with(name, ".gb") || std.text.ends_with(name, ".gbc") || std.text.ends_with(name, ".sgb") {
+        return gb_supported(rom)
+    }
+    if rom.len() < 192 || rom.len() > MAX_ROM { return false }
+    if advance_header(rom) { return true }
+    if gb_header(rom) { return gb_supported(rom) }
+    // Accept unlicensed homebrew with an ARM branch at the normal entry point.
+    (std.text.ends_with(name, ".gba") || std.text.ends_with(name, ".agb")) && ((rom[3] & 0xFE) == 0xEA || rom[3] == 0xE5)
+}
+
+pub fn gb_supported(rom: [u8]) -> bool {
+    if advance_header(rom) || !gb_header(rom) || rom.len() < 32768 || rom.len() > 8388608 { return false }
+    gb_mapper(rom[0x147].to_u32()) != 255 && rom[0x148] <= 8 && rom.len() >= (32768 << rom[0x148].to_u64())
+}
+
+fn gb_setup(g: Gba) -> Gba needs { std.Unsafe } {
+    let out = g
+    out.system = if (g.rom.read_at(0x143) & 128) != 0 { 2 } else { 1 }
+    out.mapper = gb_mapper(g.rom.read_at(0x147).to_u32())
+    out.save_len = if out.mapper == 2 { 512 } else {
+        match g.rom.read_at(0x149) {
+            1 => 2048
+            2 => 8192
+            3 => 32768
+            4 => 131072
+            5 => 65536
+            _ => 0
+        }
+    }
+    save_erase_all(out)
+    gb_reset(out)
+    out
+}
+
+@overflow(wrap)
+fn gb_reset(g: Gba) needs { std.Unsafe } {
+    zero_ram(g.ewram, 65536)
+    zero_ram(g.vram, 16384)
+    zero_ram(g.oam, 160)
+    zero_ram(g.io, 1024)
+    let i: u64 = 0
+    while i < 128 { g.pal.write_at(i, 255); i += 1 }
+    i = 0
+    while i < 32 { g.bg_buf.write_at(i, 0); i += 1 }
+    i = 0
+    while i < 16 { g.r.write_at(i, 0); i += 1 }
+    let color = g.system == 2
+    rset(g, 7, if color { 17 } else { 1 })
+    rset(g, 6, if color { 128 } else { 176 })
+    gb_set_pair(g, 0, if color { 0 } else { 19 })
+    gb_set_pair(g, 1, if color { 0xFF56 } else { 216 })
+    gb_set_pair(g, 2, if color { 13 } else { 333 })
+    rset(g, 8, 0xFFFE)
+    rset(g, 9, 0x100)
+    rset(g, 13, 1)
+    rset(g, 15, if g.mapper == 0 { 1 } else { 0 })
+    gb_set_io(g, 0, 0xCF)
+    gb_set_io(g, 15, 1)
+    gb_set_io(g, 0x40, 0x91)
+    gb_set_io(g, 0x47, 0xFC)
+    gb_set_io(g, 0x48, 255)
+    gb_set_io(g, 0x49, 255)
+    gb_set_io(g, 0x55, 255)
+    gb_set_io(g, 0x24, 0x77)
+    gb_set_io(g, 0x25, 0xF3)
+    gb_set_io(g, 0x26, 0x80)
+    g.now.write(0)
+    g.frame.write(0)
+    g.line.write(0)
+    g.halted.write(0)
+    g.keyinput.write(0)
+    g.audio_len.write(0)
+    g.audio_next.write(128)
+    g.audio_on.write(1)
+    apu_reset(g)
+    reset_playback(g)
+    apu_write16(g, 0x84, 128)
+    apu_write16(g, 0x82, 2)
+    apu_write16(g, 0x80, 0xF377)
+}
+
+@overflow(wrap)
+fn gb_bank_write(g: Gba, a: u32, v: u32) needs { std.Unsafe } {
+    let m = g.mapper
+    if m == 0 { return }
+    if m == 2 {
+        if a < 0x4000 {
+            if (a & 256) == 0 { rset(g, 15, if (v & 15) == 10 { 1 } else { 0 }) }
+            else { rset(g, 13, if (v & 15) == 0 { 1 } else { v & 15 }) }
+        }
+        return
+    }
+    if a < 0x2000 { rset(g, 15, if (v & 15) == 10 { 1 } else { 0 }) }
+    else if a < 0x4000 {
+        if m == 5 {
+            if a < 0x3000 { rset(g, 13, (rget(g, 13) & 256) | v) }
+            else { rset(g, 13, (rget(g, 13) & 255) | ((v & 1) << 8)) }
+        } else {
+            let bank = v & (if m == 1 { 31 } else { 127 })
+            rset(g, 13, if bank == 0 { 1 } else { bank })
+        }
+    } else if a < 0x6000 {
+        rset(g, 14, v & (if m == 1 { 3 } else if m == 5 && g.rom.read_at(0x147) >= 28 { 7 } else { 15 }))
+    } else if m == 1 { g.bg_buf.write_at(0, v & 1) }
+}
+
+@overflow(wrap)
+fn gb_save_offset(g: Gba, a: u32) -> u64 needs { std.Unsafe } {
+    let bank = if g.mapper == 1 && g.bg_buf.read_at(0) == 0 { 0 } else { rget(g, 14) }
+    ((bank * 8192 + (a & 8191)) & (g.save_len - 1)).to_u64()
+}
+
+@overflow(wrap)
+fn gb_wram(g: Gba, addr: u32) -> u64 needs { std.Unsafe } {
+    let bank = if g.system == 2 { gb_io(g, 0x70) & 7 } else { 1 }
+    if (addr & 4096) == 0 { (addr & 4095).to_u64() }
+    else { ((if bank == 0 { 1 } else { bank }) * 4096 + (addr & 4095)).to_u64() }
+}
+
+fn gb_pad(g: Gba) -> u32 needs { std.Unsafe } {
+    let sel = gb_io(g, 0) & 48
+    let k = g.keyinput.read()
+    let bits: u32 = 15
+    if (sel & 16) == 0 { bits &= ~((k >> 4) & 15) }
+    if (sel & 32) == 0 { bits &= ~(k & 15) }
+    192 | sel | bits
+}
+
+@overflow(wrap)
+pub fn gb_read(g: Gba, addr: u32) -> u32 needs { std.Unsafe } {
+    let a = addr & 65535
+    if a < 0x8000 {
+        let bank = if a < 16384 { 0 } else { rget(g, 13) }
+        if g.mapper == 1 && (a >= 16384 || g.bg_buf.read_at(0) != 0) { bank |= rget(g, 14) << 5 }
+        return g.rom.read_at(((bank * 16384 + (a & 16383)) & g.rom_mask).to_u64()).to_u32()
+    }
+    if a < 0xA000 { return g.vram.read_at(((gb_io(g, 0x4F) & 1) * 8192 + (a & 8191)).to_u64()).to_u32() }
+    if a < 0xC000 {
+        if rget(g, 15) == 0 || g.save_len == 0 || (g.mapper == 3 && rget(g, 14) >= 8) { return 255 }
+        let byte = g.save.read_at(gb_save_offset(g, a)).to_u32()
+        return if g.mapper == 2 { byte | 240 } else { byte }
+    }
+    if a < 0xFE00 { return g.ewram.read_at(gb_wram(g, a)).to_u32() }
+    if a < 0xFEA0 { return g.oam.read_at((a & 255).to_u64()).to_u32() }
+    if a < 0xFF00 { return 255 }
+    let i = a & 255
+    let v = gb_io(g, i)
+    match i {
+        0 => gb_pad(g)
+        4 => (g.bg_buf.read_at(1) >> 8) & 255
+        7 => v | 248
+        15 => v | 224
+        0x26 => (v & 128) | 112 | apu_status(g)
+        0x41 => v | 128
+        0x4D => if g.system == 2 { v | 126 } else { 255 }
+        0x4F => if g.system == 2 { v | 254 } else { 255 }
+        0x69 | 0x6B => g.pal.read_at(((gb_io(g, i - 1) & 63) + (if i == 0x69 { 0 } else { 64 })).to_u64()).to_u32()
+        0x70 => if g.system == 2 { v | 248 } else { 255 }
+        _ => v
+    }
+}
+
+@overflow(wrap)
+fn gb_hdma(g: Gba) needs { std.Unsafe } {
+    let src = (gb_io(g, 0x51) << 8) | (gb_io(g, 0x52) & 240)
+    let dst = ((gb_io(g, 0x53) & 31) << 8) | (gb_io(g, 0x54) & 240)
+    let base = (gb_io(g, 0x4F) & 1) * 8192
+    let i: u32 = 0
+    while i < 16 {
+        g.vram.write_at((base + dst + i).to_u64(), gb_read(g, src + i).to_u8())
+        i += 1
+    }
+    gb_set_io(g, 0x51, (src + 16) >> 8)
+    gb_set_io(g, 0x52, src + 16)
+    gb_set_io(g, 0x53, ((dst + 16) >> 8) & 31)
+    gb_set_io(g, 0x54, dst + 16)
+    gb_set_io(g, 0x55, gb_io(g, 0x55) - 1)
+}
+
+@overflow(wrap)
+fn gb_sound_write(g: Gba, i: u32, v: u32) needs { std.Unsafe } {
+    let offset: u32 = match i {
+        0x10 => 0x60
+        0x11 | 0x12 => 0x62
+        0x13 | 0x14 => 0x64
+        0x16 | 0x17 => 0x68
+        0x18 | 0x19 => 0x6C
+        0x1A => 0x70
+        0x1B | 0x1C => 0x72
+        0x1D | 0x1E => 0x74
+        0x20 | 0x21 => 0x78
+        0x22 | 0x23 => 0x7C
+        0x24 | 0x25 => 0x80
+        0x26 => 0x84
+        _ => 0
+    }
+    if i >= 0x30 {
+        // DMG wave RAM has one bank shared by the CPU and DAC.
+        ab(g).write_at(B_WAVE + (i - 0x30).to_u64(), v.to_u8())
+        return
+    }
+    if offset == 0 { return }
+    let high = i == 0x12 || i == 0x14 || i == 0x17 || i == 0x19 || i == 0x1C || i == 0x1E || i == 0x21 || i == 0x23 || i == 0x25
+    let old = io_r16(g, offset.to_u64())
+    let val = if high { (old & 255) | (v << 8) } else { (old & 0x7F00) | v }
+    apu_write16(g, offset, if i == 0x1A { v & 128 } else { val })
+    if (i == 0x12 || i == 0x17 || i == 0x21) && (v & 248) == 0 {
+        cws(g, if i == 0x12 { 0 } else if i == 0x17 { 1 } else { 3 }, C_ACTIVE, 0)
+    }
+}
+
+@overflow(wrap)
+fn gb_write(g: Gba, addr: u32, value: u32) needs { std.Unsafe } {
+    let a = addr & 65535
+    let v = value & 255
+    if a < 0x8000 { gb_bank_write(g, a, v); return }
+    if a < 0xA000 {
+        g.vram.write_at(((gb_io(g, 0x4F) & 1) * 8192 + (a & 8191)).to_u64(), v.to_u8())
+        return
+    }
+    if a < 0xC000 {
+        if rget(g, 15) != 0 && g.save_len != 0 && (g.mapper != 3 || rget(g, 14) < 8) {
+            g.save.write_at(gb_save_offset(g, a), (if g.mapper == 2 { v & 15 } else { v }).to_u8())
+            g.dirty.write(1)
+        }
+        return
+    }
+    if a < 0xFE00 { g.ewram.write_at(gb_wram(g, a), v.to_u8()); return }
+    if a < 0xFEA0 { g.oam.write_at((a & 255).to_u64(), v.to_u8()); return }
+    if a < 0xFF00 { return }
+    let i = a & 255
+    if g.system == 1 && i >= 0x4D && i < 0x80 { return }
+    match i {
+        0x02 => {
+            if (v & 0x81) == 0x81 {
+                gb_set_io(g, 1, 255)
+                gb_set_io(g, 2, v & 127)
+                gb_irq(g, 8)
+                return
+            }
+        }
+        4 => { g.bg_buf.write_at(1, 0); return }
+        0x41 => { gb_set_io(g, i, (v & 0x78) | (gb_io(g, i) & 7)); return }
+        0x44 => { return }
+        0x46 => {
+            let k: u32 = 0
+            while k < 160 {
+                g.oam.write_at(k.to_u64(), gb_read(g, (v << 8) + k).to_u8())
+                k += 1
+            }
+        }
+        0x4D => { gb_set_io(g, i, (gb_io(g, i) & 128) | (v & 1)); return }
+        0x55 => {
+            if (gb_io(g, i) & 128) == 0 && v < 128 { gb_set_io(g, i, gb_io(g, i) | 128); return }
+            gb_set_io(g, i, v & 127)
+            if v < 128 || (gb_io(g, 0x40) & 128) == 0 {
+                while gb_io(g, i) < 128 { gb_hdma(g) }
+            }
+            return
+        }
+        0x69 | 0x6B => {
+            let index = gb_io(g, i - 1)
+            let base: u32 = if i == 0x69 { 0 } else { 64 }
+            g.pal.write_at((base + (index & 63)).to_u64(), v.to_u8())
+            if (index & 128) != 0 { gb_set_io(g, i - 1, 128 | ((index + 1) & 63)) }
+            return
+        }
+        _ => ()
+    }
+    gb_set_io(g, i, v)
+    if i >= 0x10 && i <= 0x3F { gb_sound_write(g, i, v) }
+}

@@ -1,6 +1,9 @@
 # Local ROMs and saves (never commit copyrighted ROMs)
 *.gba
 *.gbc
+*.sgb
+*.agb
+*.bin
 *.gb
 *.sav
 *.sa1

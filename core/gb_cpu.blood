@@ -1,0 +1,304 @@
+namespace bba.core
+
+// SM83 byte registers follow opcode order B C D E H L (HL) A.
+// Slot 6 holds flags, 8 SP, 9 PC, 10 IME, 11 delayed EI, 12 HALT bug.
+@overflow(wrap)
+fn gb_pair(g: Gba, p: u32) -> u32 needs { std.Unsafe } {
+    if p == 3 { return rget(g, 8) }
+    (rget(g, p * 2) << 8) | rget(g, p * 2 + 1)
+}
+
+@overflow(wrap)
+fn gb_set_pair(g: Gba, p: u32, v: u32) needs { std.Unsafe } {
+    if p == 3 { rset(g, 8, v & 65535); return }
+    rset(g, p * 2, (v >> 8) & 255)
+    rset(g, p * 2 + 1, v & 255)
+}
+
+@overflow(wrap)
+fn gb_fetch(g: Gba) -> u32 needs { std.Unsafe } {
+    let pc = rget(g, 9)
+    rset(g, 9, (pc + 1) & 65535)
+    gb_read(g, pc)
+}
+
+@overflow(wrap)
+fn gb_word(g: Gba) -> u32 needs { std.Unsafe } {
+    let lo = gb_fetch(g)
+    lo | (gb_fetch(g) << 8)
+}
+
+@overflow(wrap)
+fn gb_push(g: Gba, v: u32) needs { std.Unsafe } {
+    let sp = (rget(g, 8) - 2) & 65535
+    gb_write(g, sp + 1, v >> 8)
+    gb_write(g, sp, v)
+    rset(g, 8, sp)
+}
+
+@overflow(wrap)
+fn gb_pop(g: Gba) -> u32 needs { std.Unsafe } {
+    let sp = rget(g, 8)
+    rset(g, 8, (sp + 2) & 65535)
+    gb_read(g, sp) | (gb_read(g, sp + 1) << 8)
+}
+
+fn gb_operand(g: Gba, n: u32) -> u32 needs { std.Unsafe } {
+    if n == 6 { gb_read(g, gb_pair(g, 2)) } else { rget(g, n) }
+}
+
+fn gb_store(g: Gba, n: u32, v: u32) needs { std.Unsafe } {
+    if n == 6 { gb_write(g, gb_pair(g, 2), v) } else { rset(g, n, v & 255) }
+}
+
+fn gb_z(v: u32) -> u32 { if (v & 255) == 0 { 128 } else { 0 } }
+
+@overflow(wrap)
+fn gb_alu(g: Gba, op: u32, b: u32) needs { std.Unsafe } {
+    let a = rget(g, 7)
+    let c = if op == 1 || op == 3 { (rget(g, 6) >> 4) & 1 } else { 0 }
+    let f: u32 = 0
+    let v: u32 = 0
+    if op < 2 {
+        v = a + b + c
+        if (a & 15) + (b & 15) + c > 15 { f |= 32 }
+        if v > 255 { f |= 16 }
+    } else if op < 4 || op == 7 {
+        v = a - b - c
+        f = 64
+        if (a & 15) < (b & 15) + c { f |= 32 }
+        if a < b + c { f |= 16 }
+    } else if op == 4 { v = a & b; f = 32 }
+    else if op == 5 { v = a ^ b }
+    else { v = a | b }
+    if op != 7 { rset(g, 7, v & 255) }
+    rset(g, 6, f | gb_z(v))
+}
+
+@overflow(wrap)
+fn gb_rot(g: Gba, op: u32, v: u32, cb: bool) -> u32 needs { std.Unsafe } {
+    let carry = (rget(g, 6) >> 4) & 1
+    let out = match op {
+        0 => (v << 1) | (v >> 7)
+        1 => (v >> 1) | (v << 7)
+        2 => (v << 1) | carry
+        3 => (v >> 1) | (carry << 7)
+        4 => v << 1
+        5 => (v >> 1) | (v & 128)
+        6 => (v >> 4) | (v << 4)
+        _ => v >> 1
+    }
+    let bit = if op == 6 { 0 } else if (op & 1) == 0 { v >> 7 } else { v & 1 }
+    rset(g, 6, (bit << 4) | (if cb { gb_z(out) } else { 0 }))
+    out & 255
+}
+
+@overflow(wrap)
+fn gb_cb(g: Gba) -> u32 needs { std.Unsafe } {
+    let op = gb_fetch(g)
+    let z = op & 7
+    let y = (op >> 3) & 7
+    let v = gb_operand(g, z)
+    let mask: u32 = 1 << y
+    match op >> 6 {
+        0 => gb_store(g, z, gb_rot(g, y, v, true))
+        1 => rset(g, 6, (rget(g, 6) & 16) | 32 | gb_z(v & mask))
+        2 => gb_store(g, z, v & ~mask)
+        _ => gb_store(g, z, v | mask)
+    }
+    if z != 6 { 8 } else if (op >> 6) == 1 { 12 } else { 16 }
+}
+
+@overflow(wrap)
+fn gb_daa(g: Gba) needs { std.Unsafe } {
+    let a = rget(g, 7)
+    let f = rget(g, 6)
+    let sub = (f & 64) != 0
+    let adjust: u32 = 0
+    if (f & 32) != 0 || (!sub && (a & 15) > 9) { adjust |= 6 }
+    if (f & 16) != 0 || (!sub && a > 0x99) { adjust |= 0x60; f |= 16 }
+    let v = if sub { a - adjust } else { a + adjust }
+    rset(g, 7, v & 255)
+    rset(g, 6, (f & 0x50) | gb_z(v))
+}
+
+@overflow(wrap)
+fn gb_relative(v: u32) -> u32 { (v ^ 128) - 128 }
+
+@overflow(wrap)
+fn gb_step(g: Gba) -> u32 needs { std.Unsafe } {
+    let pending = gb_io(g, 0xFF) & gb_io(g, 15) & 31
+    if pending != 0 {
+        g.halted.write(0)
+        if rget(g, 10) != 0 {
+            let n: u32 = 0
+            while (pending & (1 << n)) == 0 { n += 1 }
+            gb_set_io(g, 15, gb_io(g, 15) & ~(1 << n))
+            rset(g, 10, 0)
+            rset(g, 11, 0)
+            gb_push(g, rget(g, 9))
+            rset(g, 9, 0x40 + n * 8)
+            return 20
+        }
+    }
+    if g.halted.read() != 0 { return 4 }
+    let op = gb_fetch(g)
+    if rget(g, 12) != 0 { rset(g, 9, (rget(g, 9) - 1) & 65535); rset(g, 12, 0) }
+    if rget(g, 11) != 0 { rset(g, 10, 1); rset(g, 11, 0) }
+    let y = (op >> 3) & 7
+    let z = op & 7
+    let p = y >> 1
+    let q = y & 1
+    let f = rget(g, 6)
+    let a = rget(g, 7)
+    let cond = ((f & (if (y & 2) == 0 { 128 } else { 16 })) != 0) == (q != 0)
+    if op < 64 {
+        match z {
+            0 => {
+                if y == 0 { return 4 }
+                if y == 1 {
+                    let addr = gb_word(g)
+                    gb_write(g, addr, rget(g, 8))
+                    gb_write(g, addr + 1, rget(g, 8) >> 8)
+                    return 20
+                }
+                if y == 2 {
+                    let _ = gb_fetch(g)
+                    if g.system == 2 && (gb_io(g, 0x4D) & 1) != 0 {
+                        gb_set_io(g, 0x4D, (gb_io(g, 0x4D) ^ 128) & 128)
+                    }
+                    return 4
+                }
+                let offset = gb_relative(gb_fetch(g))
+                if y == 3 || cond { rset(g, 9, (rget(g, 9) + offset) & 65535); return 12 }
+                return 8
+            }
+            1 => {
+                if q == 0 { gb_set_pair(g, p, gb_word(g)); return 12 }
+                let hl = gb_pair(g, 2)
+                let b = gb_pair(g, p)
+                let flags = f & 128
+                if (hl & 4095) + (b & 4095) > 4095 { flags |= 32 }
+                if hl + b > 65535 { flags |= 16 }
+                rset(g, 6, flags)
+                gb_set_pair(g, 2, hl + b)
+                return 8
+            }
+            2 => {
+                let addr = gb_pair(g, if p < 2 { p } else { 2 })
+                if q == 0 { gb_write(g, addr, a) } else { rset(g, 7, gb_read(g, addr)) }
+                if p == 2 { gb_set_pair(g, 2, addr + 1) }
+                if p == 3 { gb_set_pair(g, 2, addr - 1) }
+                return 8
+            }
+            3 => {
+                let v = gb_pair(g, p)
+                gb_set_pair(g, p, if q == 0 { v + 1 } else { v - 1 })
+                return 8
+            }
+            4 | 5 => {
+                let v = gb_operand(g, y)
+                let out = if z == 4 { v + 1 } else { v - 1 }
+                let flags = (f & 16) | gb_z(out)
+                if z == 5 { flags |= 64 }
+                if (v & 15) == (if z == 4 { 15 } else { 0 }) { flags |= 32 }
+                rset(g, 6, flags)
+                gb_store(g, y, out)
+                return if y == 6 { 12 } else { 4 }
+            }
+            6 => { gb_store(g, y, gb_fetch(g)); return if y == 6 { 12 } else { 8 } }
+            _ => {
+                if y < 4 { rset(g, 7, gb_rot(g, y, a, false)) }
+                else if y == 4 { gb_daa(g) }
+                else if y == 5 { rset(g, 7, a ^ 255); rset(g, 6, f | 96) }
+                else if y == 6 { rset(g, 6, (f & 128) | 16) }
+                else { rset(g, 6, (f & 128) | ((f ^ 16) & 16)) }
+                return 4
+            }
+        }
+    }
+    if op < 128 {
+        if op == 0x76 {
+            if pending != 0 && rget(g, 10) == 0 { rset(g, 12, 1) } else { g.halted.write(1) }
+            return 4
+        }
+        gb_store(g, y, gb_operand(g, z))
+        return if y == 6 || z == 6 { 8 } else { 4 }
+    }
+    if op < 192 {
+        gb_alu(g, y, gb_operand(g, z))
+        return if z == 6 { 8 } else { 4 }
+    }
+    match z {
+        0 => {
+            if y < 4 {
+                if !cond { return 8 }
+                rset(g, 9, gb_pop(g))
+                return 20
+            }
+            let n = gb_fetch(g)
+            if y == 4 { gb_write(g, 0xFF00 | n, a); return 12 }
+            if y == 6 { rset(g, 7, gb_read(g, 0xFF00 | n)); return 12 }
+            let sp = rget(g, 8)
+            let v = (sp + gb_relative(n)) & 65535
+            let flags: u32 = 0
+            if (sp & 15) + (n & 15) > 15 { flags |= 32 }
+            if (sp & 255) + n > 255 { flags |= 16 }
+            rset(g, 6, flags)
+            if y == 5 { rset(g, 8, v); return 16 }
+            gb_set_pair(g, 2, v)
+            return 12
+        }
+        1 => {
+            if q == 0 {
+                let v = gb_pop(g)
+                if p == 3 { rset(g, 7, v >> 8); rset(g, 6, v & 240) } else { gb_set_pair(g, p, v) }
+                return 12
+            }
+            if p == 2 { rset(g, 9, gb_pair(g, 2)); return 4 }
+            if p == 3 { rset(g, 8, gb_pair(g, 2)); return 8 }
+            rset(g, 9, gb_pop(g))
+            if p == 1 { rset(g, 10, 1) }
+            return 16
+        }
+        2 => {
+            if y < 4 {
+                let target = gb_word(g)
+                if !cond { return 12 }
+                rset(g, 9, target)
+                return 16
+            }
+            let addr = if q == 0 { 0xFF00 | rget(g, 1) } else { gb_word(g) }
+            if y < 6 { gb_write(g, addr, a) } else { rset(g, 7, gb_read(g, addr)) }
+            return if q == 0 { 8 } else { 16 }
+        }
+        3 => {
+            if y == 0 { rset(g, 9, gb_word(g)); return 16 }
+            if y == 1 { return gb_cb(g) }
+            if y == 6 { rset(g, 10, 0); rset(g, 11, 0) }
+            if y == 7 { rset(g, 11, 1) }
+            return 4
+        }
+        4 => {
+            if y >= 4 { return 4 }
+            let target = gb_word(g)
+            if !cond { return 12 }
+            gb_push(g, rget(g, 9))
+            rset(g, 9, target)
+            return 24
+        }
+        5 => {
+            if q == 0 {
+                gb_push(g, if p == 3 { (a << 8) | f } else { gb_pair(g, p) })
+                return 16
+            }
+            if p != 0 { return 4 }
+            let target = gb_word(g)
+            gb_push(g, rget(g, 9))
+            rset(g, 9, target)
+            return 24
+        }
+        6 => { gb_alu(g, y, gb_fetch(g)); return 8 }
+        _ => { gb_push(g, rget(g, 9)); rset(g, 9, y * 8); return 16 }
+    }
+}

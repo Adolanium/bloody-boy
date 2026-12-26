@@ -105,7 +105,7 @@ const OFF_OFN: u64 = 0x0240      // OPENFILENAMEW (152 bytes)
 const OFF_FILEBUF: u64 = 0x0300  // 1024 WCHAR file dialog buffer
 const OFF_CLS: u64 = 0x0B00      // class name
 const OFF_TITLE: u64 = 0x0B40    // window title
-const OFF_FILTER: u64 = 0x0B80   // open dialog filter
+const OFF_FILTER: u64 = 0x1500   // open dialog filter
 const OFF_DLGTITLE: u64 = 0x0C80 // open dialog caption
 const OFF_TXT: u64 = 0x0D00      // dynamic title text buffer (512 bytes)
 const OFF_WAVEFMT: u64 = 0x1000  // WAVEFORMATEX (20 bytes)
@@ -498,26 +498,31 @@ fn blit(g: bba.core.Gba, m: std.ffi.MutPtr<u8>, st: u64) needs { U32, G32, std.U
     let hdc = U32.GetDC(hwnd)
     if hdc == 0 { return }
     let _ = U32.FillRect(hdc, st + rc, G32.GetStockObject(4)) // BLACK_BRUSH
+    let sw: i32 = if g.system == 0 { 240 } else { 160 }
+    let sh: i32 = if g.system == 0 { 160 } else { 144 }
+    mw32(m, OFF_BMI + 4, sw.to_u32())
+    mw32(m, OFF_BMI + 8, (-sh).to_u32())
+    mw32(m, OFF_BMI + 20, (sw * sh * 4).to_u32())
     let dw: i32 = 0
     let dh: i32 = 0
-    if mr32(m, ST_INTSCALE) != 0 && cw >= 240 && ch >= 160 {
-        let sc_w = cw / 240
-        let sc_h = ch / 160
+    if mr32(m, ST_INTSCALE) != 0 && cw >= sw && ch >= sh {
+        let sc_w = cw / sw
+        let sc_h = ch / sh
         let sc = if sc_h < sc_w { sc_h } else { sc_w }
         let s = if sc < 1 { 1 } else { sc }
-        dw = s * 240
-        dh = s * 160
-    } else if cw * 160 <= ch * 240 {
+        dw = s * sw
+        dh = s * sh
+    } else if cw * sh <= ch * sw {
         dw = cw
-        dh = cw * 160 / 240
+        dh = cw * sh / sw
     } else {
         dh = ch
-        dw = ch * 240 / 160
+        dw = ch * sw / sh
     }
     let dx = (cw - dw) / 2
     let dy = (ch - dh) / 2
     let _ = G32.SetStretchBltMode(hdc, 3) // COLORONCOLOR
-    let _ = G32.StretchDIBits(hdc, dx, dy, dw, dh, 0, 0, 240, 160, g.fb.raw(), st + OFF_BMI, 0, 0x00CC_0020)
+    let _ = G32.StretchDIBits(hdc, dx, dy, dw, dh, 0, 0, sw, sh, g.fb.raw(), st + OFF_BMI, 0, 0x00CC_0020)
     let _ = U32.ReleaseDC(hwnd, hdc)
 }
 
@@ -602,13 +607,17 @@ fn open_dialog(m: std.ffi.MutPtr<u8>, st: u64) -> str needs { U32, C32, std.Unsa
 fn init_ui(m: std.ffi.MutPtr<u8>, st: u64) needs { K32, U32, std.Unsafe } {
     wstr(m, OFF_CLS, "BloodyBoy")
     wstr(m, OFF_TITLE, "Bloody Boy")
-    // Filter string: "GBA ROMs (*.gba)\0*.gba\0All files (*.*)\0*.*\0\0"
-    let flt = "GBA ROMs (*.gba)"
-    wstr(m, OFF_FILTER, flt)
-    wstr(m, OFF_FILTER + (flt.len() + 1) * 2, "*.gba")
-    wstr(m, OFF_FILTER + (flt.len() + 7) * 2, "All files (*.*)")
-    wstr(m, OFF_FILTER + (flt.len() + 23) * 2, "*.*")
-    wstr(m, OFF_DLGTITLE, "Open GBA ROM")
+    // OPENFILENAMEW expects pairs of terminated strings and an extra NUL.
+    let filters: Vec<str> = ["Game cartridges", "*.gba;*.agb;*.gb;*.gbc;*.sgb;*.bin", "Game Boy Advance", "*.gba;*.agb;*.bin", "Game Boy Color", "*.gbc", "Game Boy", "*.gb;*.sgb", "All files", "*.*"]
+    let at = OFF_FILTER
+    let n: u64 = 0
+    while n < filters.len() {
+        wstr(m, at, filters[n])
+        at += (filters[n].len() + 1) * 2
+        n += 1
+    }
+    mw16(m, at, 0)
+    wstr(m, OFF_DLGTITLE, "Open cartridge")
     // BITMAPINFOHEADER: 240x160, top-down, 32bpp BI_RGB.
     let bmi = OFF_BMI
     mw32(m, bmi + 0, 40)
@@ -666,7 +675,9 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
         return 0
     }
     let rom = std.sys.Fs.read(rom_path) ?? Vec.new()
-    if rom.len() == 0 {
+    if !bba.core.cartridge_ok(rom_path, rom) {
+        wstr(m, OFF_LABEL, "Unsupported or invalid cartridge. Choose a raw GB, GBC or GBA ROM.")
+        let _ = U32.MessageBoxW(hwnd, st + OFF_LABEL, st + OFF_TITLE, 0x10)
         std.sys.Stdio.eprintln("bba: cannot read ROM: ${rom_path}")
         let _ = U32.DestroyWindow(hwnd)
         let _ = W32.timeEndPeriod(1)
@@ -737,7 +748,7 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
                 if np.len() > 0 {
                     if g.dirty.read() != 0 { save_write(g, savp) }
                     let nr = std.sys.Fs.read(np) ?? Vec.new()
-                    if nr.len() > 0 {
+                    if bba.core.cartridge_ok(np, nr) {
                         let replacement = bba.core.start(nr)
                         if replacement.arena == 0 {
                             wstr(m, OFF_LABEL, "Could not load the selected ROM.")
@@ -752,7 +763,7 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
                         if ns.len() > 0 { bba.core.load_save(g, ns) }
                         paused = false
                     } else {
-                        wstr(m, OFF_LABEL, "Could not read the selected ROM.")
+                        wstr(m, OFF_LABEL, "Unsupported or invalid cartridge. Choose a raw GB, GBC or GBA ROM.")
                         let _ = U32.MessageBoxW(hwnd, st + OFF_LABEL, st + OFF_TITLE, 0x10)
                     }
                 }
@@ -844,7 +855,8 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
             let sound = if !has_audio { "No audio" } else if muted { "Muted" } else { "Vol ${mr32(m, ST_VOLUME)}%" }
             let status = if paused { "Paused" } else { "${fps_x10 / 10}.${fps_x10 % 10} FPS  ${speed_pct}%" }
             let rate = if held { "  |  Turbo" } else if ff_idx != 0 { "  |  ${ffname}" } else { "" }
-            let title = "Bloody Boy  |  GBA  |  ${status}${rate}  |  ${sound}"
+            let console = if g.system == 2 { "GBC" } else if g.system == 1 { "GB" } else { "GBA" }
+            let title = "Bloody Boy  |  ${console}  |  ${status}${rate}  |  ${sound}"
             wstr(m, OFF_TXT, title)
             let _ = U32.SetWindowTextW(hwnd, st + OFF_TXT)
         }

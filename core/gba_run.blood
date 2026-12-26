@@ -20,6 +20,7 @@ pub fn reschedule(g: Gba) needs { std.Unsafe } {
 /// Brings the emulated machine to its power-on state, ready to execute the cartridge.
 @overflow(wrap)
 pub fn reset(g: Gba) -> u32 needs { std.Unsafe } {
+    if g.system != 0 { gb_reset(g); return 0 }
     // CPU registers and banks.
     let i: u32 = 0
     while i < 16 { rset(g, i, 0); i += 1 }
@@ -111,6 +112,7 @@ pub fn advance_events(g: Gba) -> bool needs { std.Unsafe } {
 /// Runs the CPU and peripherals until one full video frame has been completed. Returns cycles elapsed.
 @overflow(wrap)
 pub fn run_frame(g: Gba) -> u64 needs { std.Unsafe } {
+    if g.system != 0 { return gb_frame(g) }
     let start_cycle = g.now.read()
     let target = g.frame.read() + 1
     while g.frame.read() < target {
@@ -159,6 +161,7 @@ pub fn frame_count(g: Gba) -> u32 needs { std.Unsafe } { g.frame.read() }
 pub fn start(rom: [u8]) -> Gba needs { Mem, std.Unsafe } {
     let g0 = create(rom)
     if g0.arena == 0 { return g0 }
+    if gb_supported(rom) { return gb_setup(g0) }
     let g1 = cart_setup(g0)
     let _ = reset(g1)
     g1
@@ -179,6 +182,7 @@ pub fn loaded_rom_size(g: Gba) -> u32 { g.rom_mask + 1 }
 /// Executes a single CPU instruction (including pending interrupts and events). Used by tracing and tests.
 @overflow(wrap)
 pub fn step_instruction(g: Gba) needs { std.Unsafe } {
+    if g.system != 0 { gb_tick(g, gb_step(g)); return }
     if g.halted.read() != 0 {
         let iflags = io_r16(g, R_IF.to_u64())
         let ie = io_r16(g, R_IE.to_u64())

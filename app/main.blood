@@ -55,6 +55,10 @@ fn run_cli() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, bba.core.Mem, std.U
         frames = parsed.to_u32()
     }
     let rom = std.sys.Fs.read(path) ?? Vec.new()
+    if !bba.core.cartridge_ok(path, rom) {
+        std.sys.Stdio.eprintln("Unsupported or invalid cartridge: $path")
+        return
+    }
     let g = bba.core.start(rom)
     if g.arena == 0 { return }
     let si = find_arg(args, "--save-in")
@@ -161,7 +165,11 @@ fn run_cli() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, bba.core.Mem, std.U
         }
         i += 1
     }
-    std.sys.Stdio.eprintln("frames=${frames} cycles=${total} pc=${bba.core.rget(g, 15).to_u64()} dispcnt=${bba.core.io_read16(g, 0)}")
+    if g.system == 0 {
+        std.sys.Stdio.eprintln("frames=${frames} cycles=${total} pc=${bba.core.rget(g, 15).to_u64()} dispcnt=${bba.core.io_read16(g, 0)}")
+    } else {
+        std.sys.Stdio.eprintln("frames=${frames} dots=${total} pc=${bba.core.rget(g, 9)} lcdc=${bba.core.gb_read(g, 0xFF40)}")
+    }
     if astat {
         std.sys.Stdio.eprintln("audio_samples=${acount} nonzero=${anonzero} mean_abs=${if acount > 0 { asum / acount } else { 0 }}")
     }
@@ -522,9 +530,10 @@ fn dump_mode(args: Vec<str>) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, bba
 
 fn dump_ppm(g: bba.core.Gba, path: str) needs { std.sys.Fs, std.Unsafe } {
     let out: Vec<u8> = []
-    out.push_str("P6\n240 160\n255\n")
+    let classic = g.system != 0
+    out.push_str(if classic { "P6\n160 144\n255\n" } else { "P6\n240 160\n255\n" })
     let i: u64 = 0
-    while i < 240 * 160 {
+    while i < (if classic { 160 * 144 } else { 240 * 160 }) {
         let px = g.fb.read_at(i)
         out.push_byte(((px >> 16) & 0xFF).to_u8())
         out.push_byte(((px >> 8) & 0xFF).to_u8())

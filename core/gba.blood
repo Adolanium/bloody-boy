@@ -86,6 +86,8 @@ pub const SAVE_EEPROM: u32 = 4
 pub struct Gba {
     pub arena: u64
     pub base: u64
+    pub system: u32 // 0 GBA, 1 DMG, 2 CGB
+    pub mapper: u32
     pub rom_mask: u32
     pub save_kind: u32
     pub save_len: u32
@@ -158,6 +160,8 @@ pub fn create(rom: [u8]) -> Gba needs { Mem, std.Unsafe } {
     let g = Gba {
         arena: at
         base: at
+        system: 0
+        mapper: 0
         rom_mask: mask
         save_kind: SAVE_NONE
         save_len: 0

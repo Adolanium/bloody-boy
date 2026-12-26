@@ -137,6 +137,12 @@ fn key_irq_check(g: Gba) needs { std.Unsafe } {
 /// Sets the key state. `pressed` uses the GBA KEYINPUT bit order: A B Select Start Right Left Up Down R L.
 @overflow(wrap)
 pub fn set_keys(g: Gba, pressed: u32) needs { std.Unsafe } {
+    if g.system != 0 {
+        let old = gb_pad(g)
+        g.keyinput.write(pressed & 255)
+        if (old & ~gb_pad(g) & 15) != 0 { gb_irq(g, 16) }
+        return
+    }
     g.keyinput.write(pressed & 0x3FF)
     key_irq_check(g)
 }
