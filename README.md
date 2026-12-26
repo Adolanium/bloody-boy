@@ -41,6 +41,11 @@ and on exit.
 
 ### GUI controls
 
+Use File to switch ROMs or exit, Emulation to pause, reset or select speed, and View to
+change scaling or fullscreen. Settings offers volume and mute options. Volume starts at
+100% each launch and affects only BBA. Help lists keyboard controls. Press Esc to restore
+the menu bar in fullscreen.
+
 | Key | Action |
 |---|---|
 | Z / X | A / B |
@@ -51,9 +56,11 @@ and on exit.
 | Space (hold) | Temporary unlimited fast-forward |
 | P | Pause / resume |
 | F5 | Reset console |
+| + / - | Raise or lower volume by 10 percentage points (0–100%) |
+| F1 | Show keyboard controls |
 | M | Cycle mute mode: auto (mute only during fast-forward) / on / off |
 | F11 or Alt+Enter | Toggle fullscreen (Esc leaves fullscreen) |
 | I | Toggle integer scaling vs aspect-fit scaling |
 | Ctrl+O | Open another ROM (native file dialog) |
 
-The title bar shows live FPS, speed %, fast-forward mode, mute mode and pause state.
+The title bar shows live FPS, speed %, fast-forward mode, volume, mute mode and pause state.
