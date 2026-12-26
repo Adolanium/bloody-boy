@@ -44,6 +44,7 @@ fn advance_header(rom: [u8]) -> bool {
 
 pub fn cartridge_ok(path: str, rom: [u8]) -> bool {
     let name = std.text.ascii_lower_str(path)
+    if std.text.ends_with(name, ".sav") { return false }
     if std.text.ends_with(name, ".gb") || std.text.ends_with(name, ".gbc") || std.text.ends_with(name, ".sgb") {
         return gb_supported(rom)
     }

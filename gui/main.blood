@@ -349,6 +349,7 @@ fn wnd_inner(hwnd: u64, msg: u32, wp: u64, lp: u64) -> u64 needs { U32, G32, W32
         mw32(m, ST_KEYS, 0)
         mw32(m, ST_HOT, 0)
     }
+    if msg == 0x0010 { mw32(m, ST_RUN, 0); return 0 } // defer closing until saves are flushed
     if msg == 0x0002 { // WM_DESTROY
         mw32(m, ST_RUN, 0)
         U32.PostQuitMessage(0)
@@ -601,7 +602,7 @@ fn sav_path_for(rom_path: str) -> str {
     std.bytes.to_str(out) ?? ""
 }
 
-fn save_write(g: bba.core.Gba, sav_path: str) needs { std.sys.Fs, std.Unsafe } {
+fn save_write(g: bba.core.Gba, sav_path: str) -> bool needs { std.sys.Fs, std.Unsafe } {
     let out: Vec<u8> = []
     let slen = bba.core.save_view_len(g)
     let k: u64 = 0
@@ -609,7 +610,9 @@ fn save_write(g: bba.core.Gba, sav_path: str) needs { std.sys.Fs, std.Unsafe } {
         out.push_byte(g.save.read_at(k))
         k += 1
     }
-    let _ = try { std.sys.Fs.write(sav_path, out)? } catch { std.sys.IoError { .. } => () }
+    try { std.sys.Fs.write(sav_path, out)? } catch { std.sys.IoError { .. } => { return false } }
+    g.dirty.write(0)
+    true
 }
 
 fn open_dialog(m: std.ffi.MutPtr<u8>, st: u64) -> str needs { U32, C32, std.Unsafe } {
@@ -725,6 +728,7 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
     let next_tick = t0
     let fps_t0 = t0
     let title_t = t0
+    let save_failed = false
     let last_save_t = t0
     let fps_frames: u64 = 0
     let fps_x10: u64 = 0
@@ -745,7 +749,15 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
             let _ = U32.TranslateMessage(st + msg)
             let _ = U32.DispatchMessageW(st + msg)
         }
-        if !running || mr32(m, ST_RUN) == 0 { break }
+        if !running || mr32(m, ST_RUN) == 0 {
+            if g.dirty.read() != 0 && !save_write(g, savp) {
+                flush_audio(m)
+                wstr(m, OFF_LABEL, "Save failed. Exit anyway and lose unsaved progress?")
+                let answer = U32.MessageBoxW(hwnd, st + OFF_LABEL, st + OFF_TITLE, 0x134)
+                if answer != 6 && running { mw32(m, ST_RUN, 1); continue }
+            }
+            break
+        }
 
         // Consume pending commands from the window procedure.
         let cmd = mr32(m, ST_CMD)
@@ -762,7 +774,9 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
             }
             if (cmd & 1) != 0 { paused = !paused }
             if (cmd & 2) != 0 {
+                let pending_save = g.dirty.read()
                 let _ = bba.core.reset(g)
+                g.dirty.write(pending_save)
                 bba.core.audio_mark_clear(g)
                 paused = false
             }
@@ -773,7 +787,11 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
             if (cmd & 0x120) != 0 {
                 let np = if (cmd & 256) != 0 { selected_path(m, OFF_DROP) } else { open_dialog(m, st) }
                 if np.len() > 0 {
-                    if g.dirty.read() != 0 { save_write(g, savp) }
+                    if g.dirty.read() != 0 && !save_write(g, savp) {
+                        wstr(m, OFF_LABEL, "Save failed. The current cartridge is still open. Check that its folder is writable.")
+                        let _ = U32.MessageBoxW(hwnd, st + OFF_LABEL, st + OFF_TITLE, 0x10)
+                        continue
+                    }
                     let nr = std.sys.Fs.read(np) ?? Vec.new()
                     if bba.core.cartridge_ok(np, nr) {
                         let replacement = bba.core.start(nr)
@@ -784,6 +802,7 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
                         }
                         bba.core.destroy(g)
                         g = replacement
+                        save_failed = false
                         rom_path = np
                         savp = sav_path_for(rom_path)
                         let ns = std.sys.Fs.read(savp) ?? Vec.new()
@@ -857,8 +876,7 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
         // Periodic save write-back while the cartridge flash is dirty.
         let t2 = std.sys.Clock.now()
         if g.dirty.read() != 0 && t2 - last_save_t > 1_000_000_000 {
-            save_write(g, savp)
-            g.dirty.write(0)
+            save_failed = !save_write(g, savp)
             last_save_t = t2
         }
 
@@ -879,7 +897,7 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
                 3 => "8x"
                 _ => "max"
             }
-            let sound = if !has_audio { "No audio" } else if muted { "Muted" } else { "Vol ${mr32(m, ST_VOLUME)}%" }
+            let sound = if save_failed { "Save failed" } else if !has_audio { "No audio" } else if muted { "Muted" } else { "Vol ${mr32(m, ST_VOLUME)}%" }
             let status = if paused { "Paused" } else { "${fps_x10 / 10}.${fps_x10 % 10} FPS  ${speed_pct}%" }
             let rate = if held { "  |  Turbo" } else if ff_idx != 0 { "  |  ${ffname}" } else { "" }
             let console = if g.system == 2 { "GBC" } else if g.system == 1 { "GB" } else { "GBA" }
@@ -891,7 +909,6 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
         if paused { std.time.sleep(std.time.nanos(4_000_000)) }
     }
 
-    if g.dirty.read() != 0 { save_write(g, savp) }
     if has_audio {
         std.sys.Stdio.eprintln("waveOut writes=${mr32(m, ST_AUD_WRITES)} failures=${mr32(m, ST_AUD_FAILS)} empty=${mr32(m, ST_AUD_EMPTY)}")
         let _ = W32.waveOutReset(mr64(m, ST_HWO))

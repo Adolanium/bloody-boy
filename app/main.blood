@@ -157,7 +157,7 @@ fn run_cli() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, bba.core.Mem, std.U
             }
         }
         if wm_on {
-            let val: u32 = if wm_width == 1 { bba.core.read8(g, wm_addr) } else if wm_width == 4 { bba.core.read32(g, wm_addr) } else { bba.core.read16(g, wm_addr) }
+            let val: u32 = if g.system != 0 { classic_value(g, wm_addr, wm_width) } else if wm_width == 1 { bba.core.read8(g, wm_addr) } else if wm_width == 4 { bba.core.read32(g, wm_addr) } else { bba.core.read16(g, wm_addr) }
             if val.to_u64() != prevw {
                 std.sys.Stdio.eprintln("f=${i + 1} val=${val}")
                 prevw = val.to_u64()
@@ -200,7 +200,7 @@ fn run_cli() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, bba.core.Mem, std.U
             out.push_byte(g.save.read_at(sk))
             sk += 1
         }
-        let _ = try { std.sys.Fs.write(args[so + 1], out)? } catch { std.sys.IoError { .. } => () }
+        try { std.sys.Fs.write(args[so + 1], out)? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("Cannot write ${args[so + 1]}") }
     }
     if has_ppm && sf.len() == 0 {
         dump_ppm(g, pprefix)
@@ -521,14 +521,15 @@ fn dump_mode(args: Vec<str>) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, bba
     let out: Vec<u8> = []
     let k: u64 = 0
     while k < len {
-        out.push_byte((bba.core.read8(g, (addr + k).to_u32()) & 0xFF).to_u8())
+        let byte = if g.system != 0 { bba.core.gb_read(g, (addr + k).to_u32()) } else { bba.core.read8(g, (addr + k).to_u32()) }
+        out.push_byte((byte & 255).to_u8())
         k += 1
     }
-    let _ = try { std.sys.Fs.write(outpath, out)? } catch { std.sys.IoError { .. } => () }
+    try { std.sys.Fs.write(outpath, out)? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("Cannot write ${outpath}") }
     bba.core.destroy(g)
 }
 
-fn dump_ppm(g: bba.core.Gba, path: str) needs { std.sys.Fs, std.Unsafe } {
+fn dump_ppm(g: bba.core.Gba, path: str) needs { std.sys.Stdio, std.sys.Fs, std.Unsafe } {
     let out: Vec<u8> = []
     let classic = g.system != 0
     out.push_str(if classic { "P6\n160 144\n255\n" } else { "P6\n240 160\n255\n" })
@@ -540,5 +541,17 @@ fn dump_ppm(g: bba.core.Gba, path: str) needs { std.sys.Fs, std.Unsafe } {
         out.push_byte((px & 0xFF).to_u8())
         i += 1
     }
-    let _ = try { std.sys.Fs.write(path, out)? } catch { std.sys.IoError { .. } => () }
+    try { std.sys.Fs.write(path, out)? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("Cannot write ${path}") }
+}
+
+@overflow(wrap)
+fn classic_value(g: bba.core.Gba, addr: u32, width: u32) -> u32 needs { std.Unsafe } {
+    let n: u32 = if width == 4 { 4 } else if width == 1 { 1 } else { 2 }
+    let value: u32 = 0
+    let i: u32 = 0
+    while i < n {
+        value |= bba.core.gb_read(g, addr + i) << (i * 8)
+        i += 1
+    }
+    value
 }
