@@ -169,6 +169,68 @@ test "arm strb stores the low byte at unaligned addresses and strh the low halfw
     }
 }
 
+test "iwram byte store does not touch sound registers" {
+    provide { Mem, std.Unsafe } {
+        let g = start(tiny_rom())
+        io_write16(g, 0x084, 0x80)
+        write8(g, 0x03007180, 0)
+        assert io_read16(g, 0x084) == 0x80
+        destroy(g)
+    }
+}
+
+test "thumb strb immediate stores to iwram without touching io" {
+    provide { Mem, std.Unsafe } {
+        let rom: Vec<u8> = Vec.filled(1024, 0)
+        let g = start(rom)
+        io_write16(g, 0x084, 0x80)
+        write32(g, 0x03001000, 0x11223344)
+        // 0x7031 = strb r1, [r6, #0]
+        write16(g, 0x03002000, 0x7031)
+        write16(g, 0x03002002, 0xE7FE) // b .
+        cpsr_set_raw(g, 0x3F)
+        rset(g, 1, 0)
+        rset(g, 6, 0x03007180)
+        rset(g, 15, 0x03002004)
+        thumb_step(g)
+        assert read8(g, 0x03007180) == 0
+        assert io_read16(g, 0x084) == 0x80
+        destroy(g)
+    }
+}
+
+test "sound fifo dma moves 16 bytes per request and leaves io intact" {
+    provide { Mem, std.Unsafe } {
+        let g = start(tiny_rom())
+        io_write16(g, 0x084, 0x80)
+        write32(g, 0x02000000, 0x11223344)
+        write32(g, 0x02000004, 0x55667788)
+        write32(g, 0x02000008, 0x99AABBCC)
+        write32(g, 0x0200000C, 0xDDEEFF00)
+        write32(g, 0x02000010, 0x01020304)
+        io_write32(g, 0x0BC, 0x02000000) // DMA1SAD
+        io_write32(g, 0x0C0, 0x040000A0) // DMA1DAD = FIFO_A
+        // enable | special timing | 32-bit | repeat, word count left at 0, dst control increment
+        io_write16(g, 0x0C6, 0xB600)
+        assert (io_read16(g, 0x0C6) & 0x8000) != 0
+        dma_sound_request(g, 1)
+        // One request pushes 4 x 32-bit units into FIFO_A (16 bytes) without touching IO registers.
+        assert g.apu.read_at(5) == 16 // W_FA_COUNT
+        let ab = std.ffi.MutPtr.from_raw<u8>(g.apu.raw())
+        assert ab.read_at(0x400) == 0x44
+        assert ab.read_at(0x401) == 0x33
+        assert ab.read_at(0x402) == 0x22
+        assert ab.read_at(0x403) == 0x11
+        assert ab.read_at(0x40C) == 0x00
+        assert ab.read_at(0x40F) == 0xDD
+        assert read32(g, 0x040000BC) == 0x02000010 // SAD advanced by 16
+        assert read32(g, 0x040000C0) == 0x040000A0 // DAD fixed at FIFO_A
+        assert io_read16(g, 0x084) == 0x80         // SOUNDCNT_X untouched
+        assert (io_read16(g, 0x0C6) & 0x8000) != 0 // repeat keeps the channel enabled
+        destroy(g)
+    }
+}
+
 test "dma 32-bit immediate transfer copies full words" {
     provide { Mem, std.Unsafe } {
         let g = start(tiny_rom())

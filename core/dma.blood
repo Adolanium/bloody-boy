@@ -103,6 +103,36 @@ fn dma_run(g: Gba, ch: u32) needs { std.Unsafe } {
     let dst_ctrl = (ctrl >> 5) & 3
     let src = d_get(g, ch, D_SRC) & ~(unit - 1)
     let dst = d_get(g, ch, D_DST) & ~(unit - 1)
+    let timing = (ctrl >> 12) & 3
+    if timing == 3 && (ch == 1 || ch == 2) {
+        // Sound FIFO DMA: each request moves 4 x 32-bit units (16 bytes) to the fixed FIFO
+        // destination, regardless of the word count register and transfer type bit.
+        let fs = d_get(g, ch, D_SRC) & 0x0FFFFFFC
+        let fd = d_get(g, ch, D_DST) & 0x0FFFFFFC
+        let k: u32 = 0
+        while k < 4 {
+            write32(g, fd, read32(g, fs))
+            fs = (fs + 4) & 0x0FFFFFFF
+            k += 1
+        }
+        g.now.write(g.now.read() + 16)
+        d_set(g, ch, D_SRC, fs)
+        io_w32raw(g, d_reg(ch, 0), fs)
+        let repeat = (ctrl & 0x0200) != 0
+        if repeat {
+            d_set(g, ch, D_CUR, d_get(g, ch, D_LATCH))
+        } else {
+            d_set(g, ch, D_ON, 0)
+            io_w16(g, d_reg(ch, 3), ctrl & 0x7FFF)
+        }
+        let irq = (ctrl & 0x4000) != 0
+        if irq {
+            let cur = io_r16(g, R_IF.to_u64())
+            io_w16(g, R_IF.to_u64(), cur | (1 << (8 + ch)))
+            update_irq_line(g)
+        }
+        return
+    }
     let left = d_get(g, ch, D_CUR)
     let total = left
     if left == 0 { left = count_normalize(ch, 0) }

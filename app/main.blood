@@ -95,6 +95,10 @@ fn run_cli() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, bba.core.Mem, std.U
     let pprefix: str = if has_ppm { args[pidx + 1].clone() } else { "" }
     let prevw: u64 = 0
     let total: u64 = 0
+    let astat = find_arg(args, "--audio-stat") != 0xFFFF_FFFF_FFFF_FFFF
+    let asum: u64 = 0
+    let anonzero: u64 = 0
+    let acount: u64 = 0
     let i: u32 = 0
     while i < frames {
         let pressed: u32 = 0
@@ -105,6 +109,18 @@ fn run_cli() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, bba.core.Mem, std.U
         }
         bba.core.set_keys(g, pressed)
         total += bba.core.run_frame(g)
+        if astat {
+            let an = bba.core.audio_frames(g)
+            let ab = std.ffi.MutPtr.from_raw<i16>(bba.core.audio_take(g).raw())
+            let ai: u32 = 0
+            while ai < an * 2 {
+                let sv = ab.read_at(ai.to_u64()).to_i32()
+                if sv < 0 { asum += (0 - sv).to_u64() } else { asum += sv.to_u64() }
+                if sv != 0 { anonzero += 1 }
+                ai += 1
+                acount += 1
+            }
+        }
         bba.core.audio_mark_clear(g)
         if has_ppm && sf.len() > 0 {
             let fj: u64 = 0
@@ -125,6 +141,9 @@ fn run_cli() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, bba.core.Mem, std.U
         i += 1
     }
     std.sys.Stdio.eprintln("frames=${frames} cycles=${total} pc=${bba.core.rget(g, 15).to_u64()} dispcnt=${bba.core.io_read16(g, 0)}")
+    if astat {
+        std.sys.Stdio.eprintln("audio_samples=${acount} nonzero=${anonzero} mean_abs=${if acount > 0 { asum / acount } else { 0 }}")
+    }
     let so = find_arg(args, "--save-out")
     if so != 0xFFFF_FFFF_FFFF_FFFF && so + 1 < args.len() {
         let out: Vec<u8> = []

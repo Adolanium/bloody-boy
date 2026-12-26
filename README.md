@@ -1,0 +1,58 @@
+# Blood Boy Advance
+
+A standalone, native Windows Game Boy Advance emulator written in Blood (core + Win32 frontend).
+No existing emulator core is wrapped or embedded; the core is implemented from hardware documentation
+(GBATEK and independent knowledge).
+
+## Layout
+
+- `core/` (`bba.core`): GBA hardware core — ARM7TDMI interpreter (ARM + Thumb), HLE BIOS SWI set,
+  memory map and cartridge saves (SRAM, Flash 64K/128K, EEPROM stub), DMA, timers, IRQ controller,
+  PPU (text/affine/bitmap BG, OBJ, windows, blending), APU (PSG + Direct Sound FIFOs + mixer), and
+  the cycle-driven scheduler. Memory lives in one VirtualAlloc arena reached through a copyable `Gba`
+  handle.
+- `app/` (`bba.app`): headless CLI / test driver (`bba_rel.exe`) with tracing, dumps, scripted keys,
+  save in/out, PPM snapshots and audio statistics.
+- `gui/` (`bba.gui`): native Win32 frontend (`bba_gui.exe`) — raw Win32/winmm FFI, GDI `StretchDIBits`
+  presentation, waveOut audio, keyboard input, file dialog, fast-forward, save write-back.
+- `tools/`: benchmark ROM generator, benchmark harness, GUI/multi-snapshot test helpers.
+
+## Build
+
+Requires the Blood toolchain (Clang 16+ in `$BLOOD_CC`) on Windows.
+
+```
+cd blood-boy-advanced
+blood build bba.app.main --release -o build/bba_rel.exe      # headless core CLI
+blood build bba.gui.main --release -o build/bba_gui.exe      # Win32 frontend
+blood test bba.core --dev                                     # core unit tests
+```
+
+## Run
+
+```
+build\bba_gui.exe path\to\game.gba        # opens the GUI; no argument opens the file dialog
+build\bba_rel.exe --headless path\to\game.gba 600 --ppm out.ppm --key 3000 8 6
+```
+
+Saves: `<rom>.sav` next to the ROM is loaded on open, written back ~1 s after the game dirties flash
+and on exit.
+
+### GUI controls
+
+| Key | Action |
+|---|---|
+| Z / X | A / B |
+| Backspace / Enter | Select / Start |
+| Arrow keys | D-pad |
+| S / A | R / L |
+| Tab | Cycle fast-forward: 1x -> 2x -> 4x -> 8x -> unlimited |
+| Space (hold) | Temporary unlimited fast-forward |
+| P | Pause / resume |
+| F5 | Reset console |
+| M | Cycle mute mode: auto (mute only during fast-forward) / on / off |
+| F11 or Alt+Enter | Toggle fullscreen (Esc leaves fullscreen) |
+| I | Toggle integer scaling vs aspect-fit scaling |
+| Ctrl+O | Open another ROM (native file dialog) |
+
+The title bar shows live FPS, speed %, fast-forward mode, mute mode and pause state.
