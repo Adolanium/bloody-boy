@@ -1,0 +1,212 @@
+namespace bba.gui
+
+// Logical canvas shared by painting and hit testing.
+const PW: i32 = 744
+const PH: i32 = 520
+const HOVER: u64 = 0x19C10
+
+// Use one aspect-preserving transform for both drawing and mouse input.
+fn canvas_width(w: i32, h: i32) -> i32 {
+    if w * PH <= h * PW { w } else { h * PW / PH }
+}
+
+fn hover_id(page: u32, x: i32, y: i32) -> u32 {
+    if x >= 354 && x < 723 && y >= 18 && y < 62 { return 1 + (x - 354).to_u32() / 123 }
+    if y >= 462 && y < 503 {
+        if x >= 568 && x < 720 { return 6 }
+        if x >= 456 && x < 558 { return 5 }
+        if x >= 24 && x < 160 { return 4 }
+    }
+    if x < 24 || x >= 720 { return 0 }
+    if page != 1 && y >= 120 && y < 430 {
+        return 10 + (y - 120).to_u32() / 62 * 2 + (x - 24).to_u32() / 352
+    }
+    if page == 1 && y >= 88 && y < 430 && x >= 274 && x < 704 {
+        let row = (y - 88).to_u32() / 57
+        if row == 0 { return 20 }
+        return 20 + row * 5 + (x - 274).to_u32() / (430 / option_count(row))
+    }
+    0
+}
+
+const PAPER: u32 = 0x191419
+const CARD: u32 = 0x272026
+const LIT: u32 = 0x4C394E
+const CHIP: u32 = 0x393036
+const RUBY: u32 = 0x4231D6
+const ROSE: u32 = 0x897DFF
+const IVORY: u32 = 0xECF6FF
+const ASH: u32 = 0xC3B8C8
+
+fn tile(dc: u64, x: i32, y: i32, w: i32, h: i32, r: i32, color: u32) needs { G32 } {
+    let brush = G32.CreateSolidBrush(color)
+    let old = G32.SelectObject(dc, brush)
+    let pen = G32.SelectObject(dc, G32.GetStockObject(8))
+    let _ = G32.RoundRect(dc, x, y, x + w, y + h, r, r)
+    let _ = G32.SelectObject(dc, pen)
+    let _ = G32.SelectObject(dc, old)
+    let _ = G32.DeleteObject(brush)
+}
+
+fn caption(m: std.ffi.MutPtr<u8>, dc: u64, x: i32, y: i32, width: i32, size: i32, color: u32, label: str, center: bool) needs { G32, U32, std.Unsafe } {
+    wstr(m, OFF_LABEL, label)
+    wstr(m, OFF_FACE, "Segoe UI")
+    let font = G32.CreateFontW(-size, 0, 0, 0, if size == 13 { 400 } else { 600 }, 0, 0, 0, 1, 0, 0, 5, 0, m.raw() + OFF_FACE)
+    let old = G32.SelectObject(dc, font)
+    let _ = G32.SetTextColor(dc, color)
+    mw32(m, OFF_HOME_RECT, x.to_u32())
+    mw32(m, OFF_HOME_RECT + 4, y.to_u32())
+    mw32(m, OFF_HOME_RECT + 8, (x + width).to_u32())
+    mw32(m, OFF_HOME_RECT + 12, (y + 34).to_u32())
+    let _ = U32.DrawTextW(dc, m.raw() + OFF_LABEL, -1, m.raw() + OFF_HOME_RECT, if center { 0x8825 } else { 0x8824 })
+    let _ = G32.SelectObject(dc, old)
+    let _ = G32.DeleteObject(font)
+}
+
+fn key_name(m: std.ffi.MutPtr<u8>, vk: u32) -> str needs { U32, std.Unsafe } {
+    if vk == 187 { return "+" }
+    if vk == 189 { return "-" }
+    let scan = U32.MapVirtualKeyW(vk, 0) << 16
+    if (vk >= 33 && vk <= 40) || vk == 45 || vk == 46 || vk == 111 { scan |= 0x1000000 }
+    if U32.GetKeyNameTextW(scan.to_i32(), m.raw() + OFF_LABEL, 64) <= 0 { return "Key $vk" }
+    selected_path(m, OFF_LABEL)
+}
+
+fn action_label(i: u32) -> str {
+    match i {
+        0 => "A button", 1 => "B button", 2 => "Select", 3 => "Start",
+        4 => "Right", 5 => "Left", 6 => "Up", 7 => "Down", 8 => "R shoulder", 9 => "L shoulder",
+        10 => "Fast-forward", 11 => "Pause / resume", 12 => "Reset", 13 => "Cycle speed",
+        14 => "Cycle mute", 15 => "Fullscreen", 16 => "Scaling", 17 => "Volume up", _ => "Volume down"
+    }
+}
+
+fn option_count(row: u32) -> u32 {
+    match row { 0 => 101, 1 => 5, 2 => 4, 4 => 3, _ => 2 }
+}
+
+fn option_text(row: u32, i: u32) -> str {
+    if row == 1 { return rate_label(i) }
+    if row == 2 { return rate_label(i + 1) }
+    if row == 3 { return if i == 0 { "Hold" } else { "Toggle" } }
+    if row == 4 { return match i { 0 => "Fast-forward", 1 => "Always", _ => "Never" } }
+    if i == 0 { "Fit window" } else { "Integer" }
+}
+
+fn paint_play(m: std.ffi.MutPtr<u8>, dc: u64) needs { U32, G32, std.Unsafe } {
+    let key = key_name(m, m8(m, DRAFT + 16))
+    let names: Vec<str> = ["Master volume", "Play speed", "Fast-forward speed", "Fast-forward key", "Mute audio", "Display scaling"]
+    let hints: Vec<str> = ["Stereo peak limiter on", "Also used at startup", "Activated with $key", "Change $key in Shortcuts", "When to silence playback", "Keep the original aspect ratio"]
+    for j in 0..6 {
+        let row = j.to_u32()
+        let y = 88 + j.to_i32() * 57
+        let v = m8(m, DRAFT + j)
+        tile(dc, 24, y, 696, 54, 14, CARD)
+        if mr32(m, CURSOR_ROW) == row { tile(dc, 24, y + 12, 4, 30, 4, ROSE) }
+        caption(m, dc, 43, y - 1, 218, 16, IVORY, names[j], false)
+        caption(m, dc, 43, y + 18, 218, 13, ASH, hints[j], false)
+        if row == 0 {
+            let knob = 280 + v.to_i32() * 350 / 100
+            tile(dc, 280, y + 24, 350, 7, 7, CHIP)
+            if v > 0 { tile(dc, 280, y + 24, knob - 279, 7, 7, ROSE) }
+            tile(dc, knob - 9, y + 18, 19, 19, 19, if mr32(m, HOVER) == 20 { ROSE } else { IVORY })
+            caption(m, dc, 642, y + 10, 64, 16, IVORY, "$v%", true)
+        } else {
+            let count = option_count(row)
+            let w = 430 / count.to_i32()
+            for n in 0..count.to_u64() {
+                let x = 274 + w * n.to_i32()
+                let active = n.to_u32() + (if row == 2 { 1 } else { 0 }) == v
+                tile(dc, x, y + 10, w - 4, 35, 12, if active { RUBY } else if mr32(m, HOVER) == 20 + row * 5 + n.to_u32() { LIT } else { CHIP })
+                caption(m, dc, x, y + 10, w - 4, 14, if active { IVORY } else { ASH }, option_text(row, n.to_u32()), true)
+            }
+        }
+    }
+}
+
+fn paint_keys(m: std.ffi.MutPtr<u8>, dc: u64, page: u32) needs { U32, G32, std.Unsafe } {
+    let start: u32 = if page == 2 { 0 } else { 10 }
+    let count: u64 = if page == 2 { 10 } else { 9 }
+    for n in 0..count {
+        let x = 24 + n.to_i32() % 2 * 352
+        let y = 120 + n.to_i32() / 2 * 62
+        let action = start + n.to_u32()
+        let waiting = mr32(m, BINDING) == action + 1
+        let focus = mr32(m, CURSOR_ROW) == n.to_u32()
+        tile(dc, x, y, 344, 55, 14, CARD)
+        if focus { tile(dc, x, y + 12, 4, 30, 4, ROSE) }
+        caption(m, dc, x + 18, y + 10, 157, 16, IVORY, action_label(action), false)
+        tile(dc, x + 180, y + 10, 150, 35, 12, if waiting { RUBY } else if mr32(m, HOVER) == 10 + n.to_u32() { LIT } else { CHIP })
+        let label = if waiting { "Press a key..." } else { key_name(m, m8(m, DRAFT + KEY_BASE + action.to_u64())) }
+        caption(m, dc, x + 180, y + 10, 150, 15, IVORY, label, true)
+    }
+    let note = match mr32(m, NOTICE) {
+        1 => "Reserved key. Choose another key or press Esc to cancel."
+        2 => "Keys swapped. Review both assignments before saving."
+        _ => "Select an action and press a key. Assigning a key already in use swaps the two bindings."
+    }
+    caption(m, dc, 28, 78, 690, 14, if mr32(m, NOTICE) != 0 { ROSE } else { ASH }, note, false)
+    if page == 3 { caption(m, dc, 384, 378, 330, 13, ASH, "Ctrl+O   Open ROM      F2   Settings", true) }
+}
+
+fn panel_paint(m: std.ffi.MutPtr<u8>) needs { G32, U32, std.Unsafe } {
+    let hwnd = mr64(m, ST_HWND)
+    let _ = U32.GetClientRect(hwnd, m.raw() + OFF_RECT)
+    let w = mr32(m, OFF_RECT + 8).to_i32()
+    let h = mr32(m, OFF_RECT + 12).to_i32()
+    if w == 0 || h == 0 { return }
+    let cw = canvas_width(w, h)
+    let ch = cw * PH / PW
+    let left = (w - cw) / 2
+    let top = (h - ch) / 2
+    let hover = mr32(m, HOVER)
+    let out = U32.GetDC(hwnd)
+    let dc = G32.CreateCompatibleDC(out)
+    let bitmap = G32.CreateCompatibleBitmap(out, PW, PH)
+    let old = G32.SelectObject(dc, bitmap)
+    let _ = G32.SetBkMode(dc, 1)
+    tile(dc, 0, 0, PW + 1, PH + 1, 0, PAPER)
+    let _ = U32.DrawIconEx(dc, 20, 13, mr64(m, ST_LOGO), 54, 54, 0, 0, 3)
+    caption(m, dc, 84, 10, 210, 25, IVORY, "Settings", false)
+    caption(m, dc, 85, 34, 210, 13, ROSE, "BLOODY BOY", false)
+    let page = mr32(m, PANEL)
+    for i in 0..3 {
+        let x = 354 + i.to_i32() * 123
+        let active = i.to_u32() + 1 == page
+        if active || hover == i.to_u32() + 1 { tile(dc, x, 21, 118, 37, 14, if active { 0x302039 } else { CHIP }) }
+        let label = match i { 0 => "Playback", 1 => "Controls", _ => "Shortcuts" }
+        caption(m, dc, x, 22, 118, 16, if active { ROSE } else { ASH }, label, true)
+    }
+    if page == 1 { paint_play(m, dc) } else { paint_keys(m, dc, page) }
+    tile(dc, 24, 445, 696, 2, 0, CHIP)
+    caption(m, dc, 24, 465, 136, 14, if hover == 4 { ROSE } else { ASH }, "Restore defaults", true)
+    caption(m, dc, 170, 465, 264, 13, ASH, if page == 1 { "Tab   Switch page     /     Arrows   Edit" } else { "Enter   Bind     /     Ctrl+Enter   Save" }, true)
+    tile(dc, 456, 462, 102, 41, 14, if hover == 5 { LIT } else { CHIP })
+    caption(m, dc, 456, 465, 102, 15, IVORY, "Cancel", true)
+    tile(dc, 568, 462, 152, 41, 14, if hover == 6 { 0x5345EE } else { RUBY })
+    caption(m, dc, 568, 465, 152, 15, IVORY, "Save changes", true)
+    if w > cw {
+        tile(out, 0, 0, left + 1, h + 1, 0, PAPER)
+        tile(out, left + cw, 0, w - left - cw + 1, h + 1, 0, PAPER)
+    }
+    if h > ch {
+        tile(out, 0, 0, w + 1, top + 1, 0, PAPER)
+        tile(out, 0, top + ch, w + 1, h - top - ch + 1, 0, PAPER)
+    }
+    let _ = G32.SetStretchBltMode(out, 4)
+    let _ = G32.StretchBlt(out, left, top, cw, ch, dc, 0, 0, PW, PH, 0xCC0020)
+    let _ = G32.SelectObject(dc, old)
+    let _ = G32.DeleteObject(bitmap)
+    let _ = G32.DeleteDC(dc)
+    let _ = U32.ReleaseDC(hwnd, out)
+}
+
+test "settings hit testing and fullscreen letterboxing" {
+    assert canvas_width(744, 521) == 744
+    assert canvas_width(1920, 1080) == 1545
+    assert hover_id(1, 660, 40) == 3
+    assert hover_id(2, 205, 140) == 10
+    assert hover_id(3, 675, 485) == 6
+    assert hover_id(1, 507, 480) == 5
+    assert hover_id(1, 430, 227) == 31
+}

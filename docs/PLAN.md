@@ -73,7 +73,8 @@ player open a ROM, play immediately, save, and fast-forward hard.
       and on exit.
 - [ ] Dynamic audio rate control / underrun tuning (currently best-effort buffering).
 - [x] Native File, Emulation, View, Settings and Help menus with keyboard shortcuts, checked choices and app volume in 10% steps.
-- [ ] Gamepad, remapping and save states (out of scope for now).
+- [x] F2 preferences panel, persistent playback settings, remappable buttons and shortcuts, hold/toggle fast-forward and separate speed targets.
+- [ ] Gamepad and save states (out of scope for now).
 
 ## Phase 4 — Game Boy / Game Boy Color
 

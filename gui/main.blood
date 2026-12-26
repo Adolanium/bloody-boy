@@ -6,12 +6,17 @@ namespace bba.gui
 // ---------------------------------------------------------------------------
 
 pub extern service K32 {
+    fn GetEnvironmentVariableW(name: u64, buf: u64, size: u32) -> u32 = "GetEnvironmentVariableW"
     fn GetModuleHandleW(name: u64) -> u64 = "GetModuleHandleW"
     fn VirtualAlloc(at: u64, bytes: u64, kind: u32, protect: u32) -> u64 = "VirtualAlloc"
     fn VirtualFree(at: u64, bytes: u64, kind: u32) -> i32 = "VirtualFree"
 }
 
 pub extern service U32 {
+    fn MapVirtualKeyW(vk: u32, mode: u32) -> u32 = "MapVirtualKeyW"
+    fn GetKeyNameTextW(lp: i32, buf: u64, len: i32) -> i32 = "GetKeyNameTextW"
+    fn SetCapture(hwnd: u64) -> u64 = "SetCapture"
+    fn ReleaseCapture() -> i32 = "ReleaseCapture"
     fn CreateMenu() -> u64 = "CreateMenu"
     fn CreatePopupMenu() -> u64 = "CreatePopupMenu"
     fn AppendMenuW(menu: u64, flags: u32, id: u64, text: u64) -> i32 = "AppendMenuW"
@@ -54,6 +59,10 @@ pub extern service U32 {
 }
 
 pub extern service G32 {
+    fn CreateCompatibleDC(dc: u64) -> u64 = "CreateCompatibleDC"
+    fn CreateCompatibleBitmap(dc: u64, width: i32, height: i32) -> u64 = "CreateCompatibleBitmap"
+    fn DeleteDC(dc: u64) -> i32 = "DeleteDC"
+    fn StretchBlt(dc: u64, x: i32, y: i32, w: i32, h: i32, src: u64, sx: i32, sy: i32, sw: i32, sh: i32, rop: u32) -> i32 = "StretchBlt"
     fn CreateSolidBrush(color: u32) -> u64 = "CreateSolidBrush"
     fn CreateFontW(h: i32, w: i32, angle: i32, orientation: i32, weight: i32, italic: u32, underline: u32, strike: u32, charset: u32, prec: u32, clip: u32, quality: u32, pitch: u32, name: u64) -> u64 = "CreateFontW"
     fn SelectObject(dc: u64, object: u64) -> u64 = "SelectObject"
@@ -174,7 +183,7 @@ fn mr64(m: std.ffi.MutPtr<u8>, off: u64) -> u64 needs { std.Unsafe } {
 
 /// Writes an ASCII/UTF-8 Blood string as a NUL-terminated UTF-16LE string.
 fn wstr(m: std.ffi.MutPtr<u8>, off: u64, s: str) needs { std.Unsafe } {
-    let bs: [u8] = s
+    let bs = std.utf16.utf8_to_utf16(s)
     let i: u64 = 0
     while i < bs.len() && i < 250 {
         mw16(m, off + i * 2, bs[i].to_u32())
@@ -191,7 +200,13 @@ fn wstr(m: std.ffi.MutPtr<u8>, off: u64, s: str) needs { std.Unsafe } {
 // Menu commands 1..64 share the keyboard command bits. Exclusive choices
 // use disjoint ranges for speed, mute policy and volume.
 fn menu_item(m: std.ffi.MutPtr<u8>, parent: u64, id: u64, label: str) needs { U32, std.Unsafe } {
-    wstr(m, OFF_LABEL, label)
+    let action: u64 = match id {
+        1 => 11, 2 => 12, 4 => 13, 8 => 14, 16 => 15, 64 => 16, 91 => 17, 92 => 18, _ => 0
+    }
+    if action != 0 {
+        let key = key_name(m, m8(m, PROFILE + KEY_BASE + action))
+        wstr(m, OFF_LABEL, "$label\t$key")
+    } else { wstr(m, OFF_LABEL, label) }
     let _ = U32.AppendMenuW(parent, if id == 0 { 0x800 } else { 0 }, id, m.raw() + OFF_LABEL)
 }
 
@@ -203,6 +218,7 @@ fn submenu(m: std.ffi.MutPtr<u8>, parent: u64, label: str) -> u64 needs { U32, s
 }
 
 fn build_menu(m: std.ffi.MutPtr<u8>) needs { U32, std.Unsafe } {
+    let previous = mr64(m, ST_MENU)
     let bar = U32.CreateMenu()
     mw64(m, ST_MENU, bar)
     let file = submenu(m, bar, "&File")
@@ -210,8 +226,8 @@ fn build_menu(m: std.ffi.MutPtr<u8>) needs { U32, std.Unsafe } {
     menu_item(m, file, 0, "")
     menu_item(m, file, 90, "E&xit\tAlt+F4")
     let emu = submenu(m, bar, "&Emulation")
-    menu_item(m, emu, 1, "&Pause / Resume\tP")
-    menu_item(m, emu, 2, "&Reset\tF5")
+    menu_item(m, emu, 1, "&Pause / Resume")
+    menu_item(m, emu, 2, "&Reset")
     menu_item(m, emu, 0, "")
     let speed = submenu(m, emu, "&Speed")
     menu_item(m, speed, 100, "&Normal (1x)")
@@ -219,14 +235,16 @@ fn build_menu(m: std.ffi.MutPtr<u8>) needs { U32, std.Unsafe } {
     menu_item(m, speed, 102, "&4x")
     menu_item(m, speed, 103, "&8x")
     menu_item(m, speed, 104, "&Unlimited")
-    menu_item(m, emu, 4, "&Cycle speed\tTab")
+    menu_item(m, emu, 4, "&Cycle speed")
     let view = submenu(m, bar, "&View")
-    menu_item(m, view, 16, "&Fullscreen\tF11")
-    menu_item(m, view, 64, "&Integer scaling\tI")
+    menu_item(m, view, 16, "&Fullscreen")
+    menu_item(m, view, 64, "&Integer scaling")
     let settings = submenu(m, bar, "&Settings")
+    menu_item(m, settings, 94, "&Preferences...\tF2")
+    menu_item(m, settings, 0, "")
     let volume = submenu(m, settings, "&Volume")
-    menu_item(m, volume, 91, "Volume &up\t+")
-    menu_item(m, volume, 92, "Volume &down\t-")
+    menu_item(m, volume, 91, "Volume &up")
+    menu_item(m, volume, 92, "Volume &down")
     menu_item(m, volume, 0, "")
     let i: u32 = 0
     while i <= 10 {
@@ -237,10 +255,11 @@ fn build_menu(m: std.ffi.MutPtr<u8>) needs { U32, std.Unsafe } {
     menu_item(m, mute, 110, "Mute during &fast-forward")
     menu_item(m, mute, 111, "&Always mute")
     menu_item(m, mute, 112, "&Never mute")
-    menu_item(m, settings, 8, "&Cycle mute mode\tM")
+    menu_item(m, settings, 8, "&Cycle mute mode")
     let help = submenu(m, bar, "&Help")
     menu_item(m, help, 93, "&Keyboard controls\tF1")
-    let _ = U32.SetMenu(mr64(m, ST_HWND), bar)
+    if mr32(m, ST_FS) == 0 { let _ = U32.SetMenu(mr64(m, ST_HWND), bar) }
+    if previous != 0 { let _ = U32.DestroyMenu(previous) }
 }
 
 fn check_item(bar: u64, id: u32, checked: bool) needs { U32 } {
@@ -264,8 +283,7 @@ fn choose_command(m: std.ffi.MutPtr<u8>, id: u32) needs { std.Unsafe } {
     if id == 90 { mw32(m, ST_RUN, 0); return }
     if id == 91 || id == 92 {
         let v = mr32(m, ST_VOLUME)
-        if id == 91 && v < 100 { mw32(m, ST_VOLUME, v + 10) }
-        if id == 92 && v > 0 { mw32(m, ST_VOLUME, v - 10) }
+        mw32(m, ST_VOLUME, volume_step(v, id == 91))
     } else if id >= 200 && id <= 210 {
         mw32(m, ST_VOLUME, (id - 200) * 10)
     } else if id >= 93 {
@@ -274,48 +292,30 @@ fn choose_command(m: std.ffi.MutPtr<u8>, id: u32) needs { std.Unsafe } {
     mw32(m, ST_CMD, mr32(m, ST_CMD) | (if id <= 64 { id } else { 128 }))
 }
 
-fn gba_bit(vk: u32) -> u32 {
-    match vk {
-        0x5A => 1        // Z -> A
-        0x58 => 2        // X -> B
-        0x08 => 4        // Backspace -> Select
-        0x0D => 8        // Enter -> Start
-        0x27 => 16       // Right
-        0x25 => 32       // Left
-        0x26 => 64       // Up
-        0x28 => 128      // Down
-        0x53 => 256      // S -> R
-        0x41 => 512      // A -> L
-        _ => 0
-    }
-}
-
 fn on_key_down(st: u64, vk: u32) needs { U32, std.Unsafe } {
     let m = std.ffi.MutPtr.from_raw<u8>(st)
-    let gb = gba_bit(vk)
-    if gb != 0 {
-        mw32(m, ST_KEYS, mr32(m, ST_KEYS) | gb)
+    if vk == 79 && (U32.GetKeyState(17) & 0x8000) != 0 { choose_command(m, 32); return }
+    if vk == 27 && mr32(m, ST_FS) != 0 { choose_command(m, 16); return }
+    let key = binding(m, vk)
+    if key == 99 && vk == 107 { choose_command(m, 91); return }
+    if key == 99 && vk == 109 { choose_command(m, 92); return }
+    if key < 10 { mw32(m, ST_KEYS, mr32(m, ST_KEYS) | (1 << key)); return }
+    if key == 10 {
+        mw32(m, ST_HOT, if m8(m, PROFILE + 3) == 0 { 1 } else { mr32(m, ST_HOT) ^ 1 })
         return
     }
-    if vk == 0x20 { mw32(m, ST_HOT, mr32(m, ST_HOT) | 1); return }                 // Space: hold fast-forward
-    if vk == 0x50 { mw32(m, ST_CMD, mr32(m, ST_CMD) | 1); return }                 // P: pause / resume
-    if vk == 0x74 { mw32(m, ST_CMD, mr32(m, ST_CMD) | 2); return }                 // F5: reset
-    if vk == 0x09 { mw32(m, ST_CMD, mr32(m, ST_CMD) | 4); return }                 // Tab: cycle fast-forward
-    if vk == 0x4D { mw32(m, ST_CMD, mr32(m, ST_CMD) | 8); return }                 // M: cycle mute mode
-    if vk == 0x7A { mw32(m, ST_CMD, mr32(m, ST_CMD) | 16); return }                // F11: fullscreen
-    if vk == 0x49 { mw32(m, ST_CMD, mr32(m, ST_CMD) | 64); return }                // I: integer scaling
-    if vk == 0x1B {
-        if mr32(m, ST_FS) != 0 { mw32(m, ST_CMD, mr32(m, ST_CMD) | 16) }
-        return
+    let id: u32 = match key {
+        11 => 1, 12 => 2, 13 => 4, 14 => 8, 15 => 16, 16 => 64, 17 => 91, 18 => 92,
+        _ => 0
     }
-    if vk == 0x4F && (U32.GetKeyState(0x11) & 0x8000) != 0 { mw32(m, ST_CMD, mr32(m, ST_CMD) | 32) } // Ctrl+O: open ROM
+    if id != 0 { choose_command(m, id) }
 }
 
 fn on_key_up(st: u64, vk: u32) needs { std.Unsafe } {
     let m = std.ffi.MutPtr.from_raw<u8>(st)
-    let gb = gba_bit(vk)
-    if gb != 0 { mw32(m, ST_KEYS, mr32(m, ST_KEYS) & ~gb); return }
-    if vk == 0x20 { mw32(m, ST_HOT, mr32(m, ST_HOT) & ~1) }
+    let key = binding(m, vk)
+    if key < 10 { mw32(m, ST_KEYS, mr32(m, ST_KEYS) & ~(1 << key)) }
+    if key == 10 && m8(m, PROFILE + 3) == 0 { mw32(m, ST_HOT, 0) }
 }
 
 fn wnd_inner(hwnd: u64, msg: u32, wp: u64, lp: u64) -> u64 needs { U32, G32, W32, std.Unsafe } {
@@ -323,6 +323,11 @@ fn wnd_inner(hwnd: u64, msg: u32, wp: u64, lp: u64) -> u64 needs { U32, G32, W32
     let st = U32.GetWindowLongPtrW(hwnd, 0xFFFF_FFFF_FFFF_FFEB) // GWLP_USERDATA
     if st == 0 { return U32.DefWindowProcW(hwnd, msg, wp, lp) }
     let m = std.ffi.MutPtr.from_raw<u8>(st)
+    if mr32(m, PANEL) != 0 {
+        if msg == 15 { panel_paint(m); let _ = U32.ValidateRect(hwnd, 0); return 0 }
+        if msg == 0x233 { U32.DragFinish(wp); return 0 }
+        if msg == 0x111 { return 0 }
+    }
     if msg == 0x0233 { // WM_DROPFILES
         let n = U32.DragQueryFileW(wp, 0, 0, 0)
         if n > 0 && n < 1024 {
@@ -367,9 +372,8 @@ fn wnd_inner(hwnd: u64, msg: u32, wp: u64, lp: u64) -> u64 needs { U32, G32, W32
     if msg == 0x0014 { return 1 } // WM_ERASEBKGND
     if msg == 0x0100 { // WM_KEYDOWN
         let vk = (wp & 0xFF).to_u32()
-        if vk == 0xBB || vk == 0x6B { choose_command(m, 91) }
-        else if vk == 0xBD || vk == 0x6D { choose_command(m, 92) }
-        else if vk == 0x70 { choose_command(m, 93) }
+        if vk == 0x70 { choose_command(m, 93) }
+        else if vk == 0x71 { choose_command(m, 94) }
         else if (lp & 0x4000_0000) == 0 { on_key_down(st, vk) }
         if vk == 0x79 { return U32.DefWindowProcW(hwnd, msg, wp, lp) }
         return 0
@@ -689,6 +693,10 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
     mw32(m, ST_RUN, 1)
     mw32(m, ST_INTSCALE, 1)
     let _ = U32.SetWindowLongPtrW(hwnd, 0xFFFF_FFFF_FFFF_FFEB, st)
+    let prefs = profile_path(m)
+    load_profile(m, prefs)
+    build_menu(m)
+    refresh_menu(m, false, m8(m, PROFILE + 1), m8(m, PROFILE + 4))
     U32.DragAcceptFiles(hwnd, 1)
     let _ = U32.ShowWindow(hwnd, 5)
     let _ = U32.UpdateWindow(hwnd)
@@ -696,7 +704,7 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
 
     // Pick the ROM: command line first, otherwise the native open dialog.
     let args = std.os.args()
-    let rom_path: str = if args.len() > 0 { args[0].clone() } else { home_open(m, st) }
+    let rom_path: str = if args.len() > 0 { args[0].clone() } else { home_open(m, st, prefs) }
     if rom_path.len() == 0 {
         let _ = U32.DestroyWindow(hwnd)
         let _ = W32.timeEndPeriod(1)
@@ -733,11 +741,9 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
     let fps_frames: u64 = 0
     let fps_x10: u64 = 0
     let speed_pct: u64 = 0
-    let ff_idx: u32 = 0
-    let mute_mode: u32 = 0
+    let ff_idx = m8(m, PROFILE + 1)
+    let mute_mode = m8(m, PROFILE + 4)
     let paused = false
-    mw32(m, ST_VOLUME, 20)
-    build_menu(m)
     refresh_menu(m, paused, ff_idx, mute_mode)
     let running = true
 
@@ -765,12 +771,15 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
             mw32(m, ST_CMD, 0)
             let choice = mr32(m, ST_CHOICE)
             mw32(m, ST_CHOICE, 0)
-            if choice >= 100 && choice <= 104 { ff_idx = choice - 100 }
-            if choice >= 110 && choice <= 112 { mute_mode = choice - 110 }
-            if choice == 93 || (cmd & 0x120) != 0 { flush_audio(m) }
-            if choice == 93 {
-                wstr(m, OFF_LABEL, "Arrows   D-pad\nZ / X   A / B\nA / S   L / R\nEnter / Backspace   Start / Select\n\nSpace   Hold for unlimited speed\nTab   Cycle speed\n+ / -   Volume\nM   Cycle mute mode\nP   Pause or resume\nF5   Reset\nF11   Fullscreen\nI   Integer scaling\nCtrl+O   Open ROM")
-                let _ = U32.MessageBoxW(hwnd, st + OFF_LABEL, st + OFF_TITLE, 0x40)
+            if choice == 93 || choice == 94 || (cmd & 0x120) != 0 { flush_audio(m) }
+            preferences(m, prefs, cmd, choice)
+            ff_idx = m8(m, PROFILE + 1)
+            mute_mode = m8(m, PROFILE + 4)
+            if choice == 93 || choice == 94 {
+                next_tick = std.sys.Clock.now()
+                fps_t0 = next_tick
+                fps_frames = 0
+                if mr32(m, ST_RUN) == 0 { continue }
             }
             if (cmd & 1) != 0 { paused = !paused }
             if (cmd & 2) != 0 {
@@ -780,10 +789,7 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
                 bba.core.audio_mark_clear(g)
                 paused = false
             }
-            if (cmd & 4) != 0 { ff_idx = (ff_idx + 1) % 5 }
-            if (cmd & 8) != 0 { mute_mode = (mute_mode + 1) % 3 }
             if (cmd & 16) != 0 { toggle_fullscreen(m, st) }
-            if (cmd & 64) != 0 { mw32(m, ST_INTSCALE, if mr32(m, ST_INTSCALE) != 0 { 0 } else { 1 }) }
             if (cmd & 0x120) != 0 {
                 let np = if (cmd & 256) != 0 { selected_path(m, OFF_DROP) } else { open_dialog(m, st) }
                 if np.len() > 0 {
@@ -820,15 +826,8 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
         // Input state and fast-forward / mute modes.
         bba.core.set_keys(g, mr32(m, ST_KEYS))
         let held = (mr32(m, ST_HOT) & 1) != 0
-        let speed: u32 = if held { 0 } else {
-            match ff_idx {
-                0 => 1
-                1 => 2
-                2 => 4
-                3 => 8
-                _ => 0
-            }
-        }
+        let active_rate = if held { m8(m, PROFILE + 2) } else { ff_idx }
+        let speed = rate_value(active_rate)
         let ff_active = speed != 1
         let muted = if mute_mode == 1 { true } else if mute_mode == 2 { false } else { ff_active }
         if has_audio {
@@ -890,16 +889,10 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
             fps_t0 = t2
             fps_frames = 0
             title_t = t2
-            let ffname = match ff_idx {
-                0 => "1x"
-                1 => "2x"
-                2 => "4x"
-                3 => "8x"
-                _ => "max"
-            }
+            let ffname = rate_label(active_rate)
             let sound = if save_failed { "Save failed" } else if !has_audio { "No audio" } else if muted { "Muted" } else { "Vol ${mr32(m, ST_VOLUME)}%" }
             let status = if paused { "Paused" } else { "${fps_x10 / 10}.${fps_x10 % 10} FPS  ${speed_pct}%" }
-            let rate = if held { "  |  Turbo" } else if ff_idx != 0 { "  |  ${ffname}" } else { "" }
+            let rate = if held { "  |  Turbo ${ffname}" } else if ff_idx != 0 { "  |  ${ffname}" } else { "" }
             let console = if g.system == 2 { "GBC" } else if g.system == 1 { "GB" } else { "GBA" }
             let title = "Bloody Boy  |  ${console}  |  ${status}${rate}  |  ${sound}"
             wstr(m, OFF_TXT, title)

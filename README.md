@@ -10,6 +10,7 @@
 
 <p align="center">
   <a href="#quick-start"><strong>Quick start</strong></a> &nbsp; • &nbsp;
+  <a href="#settings"><strong>Settings</strong></a> &nbsp; • &nbsp;
   <a href="#controls"><strong>Controls</strong></a> &nbsp; • &nbsp;
   <a href="#compatibility"><strong>Compatibility</strong></a> &nbsp; • &nbsp;
   <a href="docs/PLAN.md"><strong>Roadmap</strong></a>
@@ -82,8 +83,31 @@ Bloody Boy loads the matching `.sav` beside each ROM. It checks for changes abou
 
 </details>
 
+<a name="settings"></a>
+<h2 align="center">Settings</h2>
+
+<p align="center">
+  Press <kbd>F2</kbd> or open <strong>Settings → Preferences</strong>. Gameplay pauses while you edit.
+</p>
+
+<div align="center">
+
+| Page | What you can change |
+|:--|:--|
+| **Playback** | Volume from 0–100%, mute policy, startup speed, fast-forward speed, hold or toggle, and display scaling |
+| **Controls** | All ten handheld buttons, including the D-pad and shoulders |
+| **Shortcuts** | Fast-forward, pause, reset, speed cycle, mute, fullscreen, scaling, and volume keys |
+
+</div>
+
+**Want Space to toggle 4×?** Select **4×** under Fast-forward speed, choose **Toggle**, then **Save changes**. To use another key, open **Shortcuts**, select **Fast-forward**, and press the new key. Occupied keys swap assignments.
+
+Use <kbd>Tab</kbd> to switch pages, arrows to navigate, <kbd>Enter</kbd> to bind a key on the keyboard pages, and <kbd>Ctrl</kbd> + <kbd>Enter</kbd> to save. <kbd>Esc</kbd> cancels key capture or discards the draft. **Restore defaults** takes effect when you save.
+
+Preferences live in `%LOCALAPPDATA%\BloodyBoy-v1.settings`. Changes to speed, volume, mute, and scaling made directly during play also persist. The fast-forward shortcut temporarily overrides your play speed.
+
 <a name="controls"></a>
-<h2 align="center">Controls</h2>
+<h2 align="center">Default controls</h2>
 
 <p align="center">
   <kbd>1×</kbd> &nbsp;→&nbsp; <kbd>2×</kbd> &nbsp;→&nbsp; <kbd>4×</kbd> &nbsp;→&nbsp; <kbd>8×</kbd> &nbsp;→&nbsp; <kbd>Unlimited</kbd><br><br>
@@ -99,12 +123,12 @@ Bloody Boy loads the matching `.sav` beside each ROM. It checks for changes abou
 | L / R | <kbd>A</kbd> / <kbd>S</kbd> | Integer scale / aspect fit | <kbd>I</kbd> |
 | Start / Select | <kbd>Enter</kbd> / <kbd>Backspace</kbd> | Volume ±10% | <kbd>+</kbd> / <kbd>−</kbd> |
 | Pause / resume | <kbd>P</kbd> | Cycle mute mode | <kbd>M</kbd> |
-| Reset | <kbd>F5</kbd> | Keyboard help | <kbd>F1</kbd> |
+| Reset | <kbd>F5</kbd> | Edit controls | <kbd>F1</kbd> |
 
 </div>
 
 <p align="center">
-  Volume starts at <strong>20%</strong>. A stereo limiter controls peaks before volume adjustment.<br>
+  First-launch volume is <strong>20%</strong>. A stereo limiter controls peaks before volume adjustment.<br>
   <strong>Settings → Mute mode</strong> lets you mute during fast-forward only (default), always, or never.<br>
   The title bar shows the system, frame rate, speed, and audio status.
 </p>

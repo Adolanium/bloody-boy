@@ -1,0 +1,168 @@
+namespace bba.gui
+
+fn panel_tab(m: std.ffi.MutPtr<u8>, page: u32) needs { std.Unsafe } {
+    mw32(m, HOVER, 0)
+    mw32(m, PANEL, page)
+    mw32(m, CURSOR_ROW, 0)
+    mw32(m, BINDING, 0)
+    mw32(m, NOTICE, 0)
+}
+
+fn capture_key(m: std.ffi.MutPtr<u8>, vk: u32) needs { std.Unsafe } {
+    let target = DRAFT + KEY_BASE + mr32(m, BINDING).to_u64() - 1
+    if vk == 27 { mw32(m, BINDING, 0); mw32(m, NOTICE, 0); return }
+    if !allowed_key(vk) { mw32(m, NOTICE, 1); return }
+    mw32(m, NOTICE, 0)
+    for i in KEY_BASE..PREF_COUNT {
+        if DRAFT + i != target && m8(m, DRAFT + i) == vk {
+            m.write_at(DRAFT + i, m.read_at(target))
+            mw32(m, NOTICE, 2)
+            break
+        }
+    }
+    m.write_at(target, vk.to_u8())
+    mw32(m, BINDING, 0)
+}
+
+// Return 1 to apply or 2 to discard the draft.
+fn panel_key(m: std.ffi.MutPtr<u8>, vk: u32) -> u32 needs { std.Unsafe, U32 } {
+    let page = mr32(m, PANEL)
+    let row = mr32(m, CURSOR_ROW)
+    if mr32(m, BINDING) != 0 { capture_key(m, vk); return 0 }
+    if vk == 27 { return 2 }
+    if vk == 9 { panel_tab(m, page % 3 + 1); return 0 }
+    if vk == 13 && (page == 1 || (U32.GetKeyState(17) & 0x8000) != 0) { return 1 }
+    if page != 1 && (vk == 13 || vk == 32) {
+        mw32(m, BINDING, row + (if page == 2 { 1 } else { 11 }))
+        mw32(m, NOTICE, 0)
+    }
+    if vk < 37 || vk > 40 { return 0 }
+    if page == 1 && (vk == 37 || vk == 39) {
+        let pos = DRAFT + row.to_u64()
+        let v = m8(m, pos)
+        if row == 0 {
+            if vk == 37 && v > 0 { m.write_at(pos, (v - 1).to_u8()) }
+            if vk == 39 && v < 100 { m.write_at(pos, (v + 1).to_u8()) }
+        } else {
+            let count = option_count(row)
+            let base: u32 = if row == 2 { 1 } else { 0 }
+            let step = if vk == 37 { count - 1 } else { 1 }
+            m.write_at(pos, (base + (v - base + step) % count).to_u8())
+        }
+    } else {
+        let total: u32 = match page { 1 => 6, 2 => 10, _ => 9 }
+        let step: u32 = if page != 1 && (vk == 38 || vk == 40) { 2 } else { 1 }
+        mw32(m, CURSOR_ROW, (row + (if vk < 39 { total - step } else { step })) % total)
+    }
+    0
+}
+
+fn panel_click(m: std.ffi.MutPtr<u8>, x: i32, y: i32) -> u32 needs { U32, std.Unsafe } {
+    let page = mr32(m, PANEL)
+    let hit = hover_id(page, x, y)
+    if hit >= 1 && hit <= 3 { panel_tab(m, hit) }
+    if hit == 6 { return 1 }
+    if hit == 5 { return 2 }
+    if hit == 4 {
+        let p = defaults()
+        for i in 0..PREF_COUNT { m.write_at(DRAFT + i, p[i]) }
+        panel_tab(m, page)
+    }
+    if x < 24 || x >= 720 { return 0 }
+    if page == 1 && y >= 88 && y < 430 {
+        let row = (y - 88).to_u32() / 57
+        mw32(m, CURSOR_ROW, row)
+        if x >= 274 && x < 704 && row != 0 {
+            let count = option_count(row)
+            let n = (x - 274).to_u32() / (430 / count)
+            if n < count { m.write_at(DRAFT + row.to_u64(), (n + (if row == 2 { 1 } else { 0 })).to_u8()) }
+        }
+    }
+    if hit >= 10 && hit < 20 {
+        let row = hit - 10
+        if page == 3 && row == 9 { return 0 }
+        mw32(m, CURSOR_ROW, row)
+        mw32(m, BINDING, 0)
+        return panel_key(m, 32)
+    }
+    0
+}
+
+fn edit_panel(m: std.ffi.MutPtr<u8>, page: u32) -> bool needs { U32, G32, std.Unsafe } {
+    let hwnd = mr64(m, ST_HWND)
+    for i in 0..PREF_COUNT { m.write_at(DRAFT + i, m.read_at(PROFILE + i)) }
+    panel_tab(m, page)
+    mw32(m, ST_KEYS, 0)
+    mw32(m, ST_HOT, 0)
+    if mr32(m, ST_FS) == 0 { let _ = U32.SetMenu(hwnd, 0) }
+    panel_paint(m)
+    let drag = false
+    let result: u32 = 0
+    let msg = m.raw() + OFF_MSG
+    while result == 0 && mr32(m, ST_RUN) != 0 {
+        if U32.GetMessageW(msg, 0, 0, 0) <= 0 { mw32(m, ST_RUN, 0); break }
+        let kind = mr32(m, OFF_MSG + 8)
+        let lp = mr64(m, OFF_MSG + 24)
+        if kind == 0x100 {
+            let vk = mr32(m, OFF_MSG + 16)
+            if (lp & 0x40000000) == 0 || (vk >= 37 && vk <= 40 && mr32(m, BINDING) == 0) {
+                result = panel_key(m, vk)
+            }
+        } else if kind == 0x201 || kind == 0x200 {
+            let _ = U32.GetClientRect(hwnd, m.raw() + OFF_RECT)
+            let w = mr32(m, OFF_RECT + 8).to_i32()
+            let h = mr32(m, OFF_RECT + 12).to_i32()
+            let cw = canvas_width(w, h)
+            let ch = cw * PH / PW
+            if cw == 0 || ch == 0 { continue }
+            let x = ((lp & 65535).to_u16().to_i16().to_i32() - (w - cw) / 2) * PW / cw
+            let y = (((lp >> 16) & 65535).to_u16().to_i16().to_i32() - (h - ch) / 2) * PH / ch
+            let hover = hover_id(mr32(m, PANEL), x, y)
+            if kind == 0x200 && !drag && hover == mr32(m, HOVER) { continue }
+            mw32(m, HOVER, hover)
+            if kind == 0x201 {
+                result = panel_click(m, x, y)
+                drag = mr32(m, PANEL) == 1 && y >= 88 && y < 142 && x >= 268 && x <= 642
+                if drag { let _ = U32.SetCapture(hwnd) }
+            }
+            if drag { m.write_at(DRAFT, if x <= 280 { 0 } else if x >= 630 { 100 } else { ((x - 280) * 100 / 350).to_u8() }) }
+        } else {
+            if kind == 0x202 || kind == 0x215 || kind == 8 {
+                drag = false
+                let _ = U32.ReleaseCapture()
+            }
+            if kind != 0x101 && kind != 0x104 { let _ = U32.DispatchMessageW(msg) }
+            else if kind == 0x104 && mr32(m, OFF_MSG + 16) == 115 { let _ = U32.DispatchMessageW(msg) }
+            continue
+        }
+        if result == 0 { panel_paint(m) }
+    }
+    if drag { let _ = U32.ReleaseCapture() }
+    mw32(m, PANEL, 0)
+    if mr32(m, ST_FS) == 0 { let _ = U32.SetMenu(hwnd, mr64(m, ST_MENU)) }
+    if result != 1 { return false }
+    for i in 0..PREF_COUNT { m.write_at(PROFILE + i, m.read_at(DRAFT + i)) }
+    true
+}
+
+fn preferences(m: std.ffi.MutPtr<u8>, path: str, cmd: u32, choice: u32) needs { std.sys.Fs, U32, G32, std.Unsafe } {
+    let changed = m8(m, PROFILE) != mr32(m, ST_VOLUME)
+    m.write_at(PROFILE, mr32(m, ST_VOLUME).to_u8())
+    if choice >= 100 && choice <= 104 { m.write_at(PROFILE + 1, (choice - 100).to_u8()); changed = true }
+    if choice >= 110 && choice <= 112 { m.write_at(PROFILE + 4, (choice - 110).to_u8()); changed = true }
+    if (cmd & 4) != 0 { m.write_at(PROFILE + 1, ((m8(m, PROFILE + 1) + 1) % 5).to_u8()); changed = true }
+    if (cmd & 8) != 0 { m.write_at(PROFILE + 4, ((m8(m, PROFILE + 4) + 1) % 3).to_u8()); changed = true }
+    if (cmd & 64) != 0 { m.write_at(PROFILE + 5, m.read_at(PROFILE + 5) ^ 1); changed = true }
+    if choice == 93 || choice == 94 {
+        if edit_panel(m, if choice == 93 { 2 } else { 1 }) {
+            build_menu(m)
+            changed = true
+        }
+    }
+    mw32(m, ST_VOLUME, m8(m, PROFILE))
+    mw32(m, ST_INTSCALE, m8(m, PROFILE + 5))
+    if changed && !save_profile(m, path) {
+        wstr(m, OFF_LABEL, "Settings applied for this session. Could not write preferences to LocalAppData.")
+        let _ = U32.MessageBoxW(mr64(m, ST_HWND), m.raw() + OFF_LABEL, m.raw() + OFF_TITLE, 48)
+    }
+}

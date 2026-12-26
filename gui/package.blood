@@ -5,7 +5,7 @@ Package {
     deps: [Dep { name: "bba.core", source: .Path { path: "../core" }, allow_ffi: true }]
     ffi: Ffi {
         symbols: [
-            "GetModuleHandleW",
+            "GetModuleHandleW", "GetEnvironmentVariableW", "MapVirtualKeyW", "GetKeyNameTextW", "SetCapture", "ReleaseCapture", "CreateCompatibleDC", "CreateCompatibleBitmap", "DeleteDC", "StretchBlt",
             "VirtualAlloc",
             "VirtualFree",
             "CreateMenu",
