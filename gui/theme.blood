@@ -1,0 +1,170 @@
+namespace bba.gui
+
+// Win32 COLORREF values. The brush and font live as long as the window menus.
+const BACK: u32 = 0x242122
+const INK: u32 = 0xF3F3F6
+const PICK: u32 = 0x42393F
+const MENU_FONT: u64 = 0x1B000
+const THEME_BRUSH: u64 = 0x1B008
+const THEME_VALUE: u64 = 0x1B010
+const MENU_NEXT: u64 = 0x1B018
+const MENU_INFO: u64 = 0x1B040
+const ITEM_INFO: u64 = 0x1B100
+const DRAW_RECT: u64 = 0x1B200
+const MENU_DATA: u64 = 0x20000
+
+fn dark(m: std.ffi.MutPtr<u8>) -> bool needs { std.Unsafe } {
+    m8(m, PROFILE + THEME) == 1
+}
+
+fn init_theme(m: std.ffi.MutPtr<u8>) needs { U32, G32, std.Unsafe } {
+    wstr(m, OFF_FACE, "Segoe UI")
+    let size = U32.GetDpiForWindow(mr64(m, ST_HWND)).to_i32() * 13 / 96
+    mw64(m, MENU_FONT, G32.CreateFontW(-size, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, m.raw() + OFF_FACE))
+    mw64(m, THEME_BRUSH, G32.CreateSolidBrush(BACK))
+}
+
+fn title_theme(m: std.ffi.MutPtr<u8>, hwnd: u64) needs { U32, std.Unsafe } {
+    mw32(m, THEME_VALUE, m8(m, PROFILE + THEME))
+    let _ = U32.DwmSetWindowAttribute(hwnd, 20, m.raw() + THEME_VALUE, 4)
+}
+
+fn apply_theme(m: std.ffi.MutPtr<u8>, bar: u64) needs { U32, std.Unsafe } {
+    title_theme(m, mr64(m, ST_HWND))
+    mw64(m, MENU_NEXT, MENU_DATA)
+    if !dark(m) { return }
+    mw32(m, MENU_INFO, 40)
+    mw32(m, MENU_INFO + 4, 2)
+    mw64(m, MENU_INFO + 16, mr64(m, THEME_BRUSH))
+    let _ = U32.SetMenuInfo(bar, m.raw() + MENU_INFO)
+}
+
+// Keep real menu items for keyboard navigation and command routing. Store a
+// stable UTF-16 label and shortcut per item for WM_MEASUREITEM / WM_DRAWITEM.
+fn menu_skin(m: std.ffi.MutPtr<u8>, parent: u64, separator: bool) needs { U32, std.Unsafe } {
+    let at = mr64(m, MENU_NEXT)
+    if at + 512 > MEM_SIZE { return }
+    mw64(m, MENU_NEXT, at + 512)
+    let top = parent == mr64(m, ST_MENU)
+    mw32(m, at, if separator { 2 } else if top { 1 } else { 0 })
+    let label = selected_path(m, OFF_LABEL)
+    let parts = label.split("\t")
+    let text = if separator { "" } else { parts[0].clone() }
+    wstr(m, at + 16, text)
+    wstr(m, at + 256, if parts.len() > 1 { parts[1].clone() } else { "" })
+    mw32(m, at + 4, std.utf16.utf8_to_utf16(text).len().to_u32())
+    let _ = U32.SetMenuInfo(parent, m.raw() + MENU_INFO)
+    mw32(m, ITEM_INFO, 80)
+    mw32(m, ITEM_INFO + 4, 0x120)
+    mw32(m, ITEM_INFO + 8, 0x100)
+    mw64(m, ITEM_INFO + 48, m.raw() + at)
+    let count = U32.GetMenuItemCount(parent)
+    if count > 0 { let _ = U32.SetMenuItemInfoW(parent, count.to_u32() - 1, 1, m.raw() + ITEM_INFO) }
+}
+
+fn measure_menu(m: std.ffi.MutPtr<u8>, lp: u64) -> u64 needs { U32, G32, std.Unsafe } {
+    let item = std.ffi.MutPtr.from_raw<u8>(lp)
+    let data = mr64(item, 24)
+    if mr32(item, 0) != 1 || data < m.raw() + MENU_DATA || data >= m.raw() + MEM_SIZE { return 0 }
+    let at = data - m.raw()
+    let kind = mr32(m, at)
+    let hwnd = mr64(m, ST_HWND)
+    let dc = U32.GetDC(hwnd)
+    let old = G32.SelectObject(dc, mr64(m, MENU_FONT))
+    let _ = U32.GetTextExtentPoint32W(dc, data + 16, mr32(m, at + 4).to_i32(), m.raw() + DRAW_RECT)
+    let _ = G32.SelectObject(dc, old)
+    let _ = U32.ReleaseDC(hwnd, dc)
+    let h = mr32(m, DRAW_RECT + 4)
+    mw32(item, 12, mr32(m, DRAW_RECT) + (if kind == 1 { 0 } else { h * 5 }))
+    mw32(item, 16, if kind == 2 { 7 } else { h + 9 })
+    1
+}
+
+fn draw_menu(m: std.ffi.MutPtr<u8>, lp: u64) -> u64 needs { U32, G32, std.Unsafe } {
+    let item = std.ffi.MutPtr.from_raw<u8>(lp)
+    let data = mr64(item, 56)
+    if mr32(item, 0) != 1 || data < m.raw() + MENU_DATA || data >= m.raw() + MEM_SIZE { return 0 }
+    let kind = mr32(m, data - m.raw())
+    let state = mr32(item, 16)
+    let dc = mr64(item, 32)
+    let hot = G32.CreateSolidBrush(PICK)
+    let _ = U32.FillRect(dc, lp + 40, if kind != 2 && (state & 65) != 0 { hot } else { mr64(m, THEME_BRUSH) })
+    let rc = m.raw() + DRAW_RECT
+    for i in 0..4 { mw32(m, DRAW_RECT + 4 * i, mr32(item, 40 + 4 * i)) }
+    if kind == 2 {
+        mw32(m, DRAW_RECT + 4, mr32(item, 44) + 3)
+        mw32(m, DRAW_RECT + 12, mr32(item, 44) + 4)
+        let _ = U32.FillRect(dc, rc, hot)
+    } else {
+        let old = G32.SelectObject(dc, mr64(m, MENU_FONT))
+        let bk = G32.SetBkMode(dc, 1)
+        let fg = G32.SetTextColor(dc, INK)
+        let flags: u32 = if (state & 256) != 0 { 0x100024 } else { 0x24 }
+        if kind == 1 {
+            let _ = U32.DrawTextW(dc, data + 16, -1, rc, flags | 1)
+        } else {
+            let pad = mr32(item, 52) - mr32(item, 44)
+            mw32(m, DRAW_RECT, mr32(item, 40) + 6)
+            if (state & 8) != 0 {
+                wstr(m, OFF_LABEL, "✓")
+                let _ = U32.DrawTextW(dc, m.raw() + OFF_LABEL, -1, rc, 0x24)
+            }
+            mw32(m, DRAW_RECT, mr32(item, 40) + pad)
+            let _ = U32.DrawTextW(dc, data + 16, -1, rc, flags)
+            mw32(m, DRAW_RECT + 8, mr32(item, 48) - 14)
+            let _ = U32.DrawTextW(dc, data + 256, -1, rc, 0x826)
+        }
+        let _ = G32.SetTextColor(dc, fg)
+        let _ = G32.SetBkMode(dc, bk)
+        let _ = G32.SelectObject(dc, old)
+    }
+    let _ = G32.DeleteObject(hot)
+    1
+}
+
+// Windows paints the unused area of a tab strip with COLOR_BTNFACE even
+// with owner-drawn items. Retain native navigation, focus and hit testing.
+const TAB_PAINT: u64 = 0x1B300
+const TAB_RECT: u64 = 0x1B400
+const TAB_TEXT: u64 = 0x1B500
+
+fn paint_strip(m: std.ffi.MutPtr<u8>, tabs: u64) needs { U32, G32, std.Unsafe } {
+    let ps = m.raw() + TAB_PAINT
+    let rc = m.raw() + TAB_RECT
+    let dc = U32.BeginPaint(tabs, ps)
+    let _ = U32.GetClientRect(tabs, rc)
+    let _ = U32.FillRect(dc, rc, mr64(m, THEME_BRUSH))
+    let old = G32.SelectObject(dc, U32.SendMessageW(tabs, 0x31, 0, 0))
+    let _ = G32.SetBkMode(dc, 1)
+    let active = U32.SendMessageW(tabs, 0x130B, 0, 0)
+    for i in 0..3 {
+        let _ = U32.SendMessageW(tabs, 0x130A, i, rc)
+        let _ = G32.SetTextColor(dc, if active == i { INK } else { 0xCFC8C9 })
+        wstr(m, TAB_TEXT, match i { 0 => "Playback", 1 => "Controls", _ => "Shortcuts" })
+        let _ = U32.DrawTextW(dc, m.raw() + TAB_TEXT, -1, rc, 0x25)
+        if active == i {
+            if U32.GetFocus() == tabs && (U32.SendMessageW(tabs, 0x129, 0, 0) & 1) == 0 {
+                let _ = U32.DrawFocusRect(dc, rc)
+            }
+            let accent = G32.CreateSolidBrush(0x7566F2)
+            mw32(m, TAB_RECT + 4, mr32(m, TAB_RECT + 12) - 2)
+            let _ = U32.FillRect(dc, rc, accent)
+            let _ = G32.DeleteObject(accent)
+        }
+    }
+    let _ = G32.SelectObject(dc, old)
+    let _ = U32.EndPaint(tabs, ps)
+}
+
+@c_fn("bba_tabs")
+pub fn tabs_proc(hwnd: u64, msg: u32, wp: u64, lp: u64, id: u64, data: u64) -> u64 {
+    provide { U32, G32, std.Unsafe } {
+        if msg == 15 && id == 1 { paint_strip(std.ffi.MutPtr.from_raw<u8>(data), hwnd); return 0 }
+        if msg == 20 { return 1 }
+        let result = U32.DefSubclassProc(hwnd, msg, wp, lp)
+        if msg == 7 || msg == 8 || msg == 0x130C || msg == 0x201 || msg == 0x100 {
+            let _ = U32.InvalidateRect(hwnd, 0, 0)
+        }
+        result
+    }
+}

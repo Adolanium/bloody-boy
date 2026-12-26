@@ -101,7 +101,11 @@ Bloody Boy loads the matching `.sav` beside each ROM. It checks for changes abou
 
 </div>
 
-**Want Space to toggle 4×?** Select **4×** under Fast-forward speed, check **Toggle with Space instead of holding**, then click **OK**. To use another key, open **Shortcuts**, select **Fast-forward**, and press the new key. Occupied keys swap assignments.
+**Appearance** starts in light mode. Choose **Settings → Dark mode** or check **Use dark mode** in Playback and click **OK**. The start screen, title bar, menus and preferences use the selected theme. Windows manages the file picker and system message boxes.
+
+**Emulation → Base play speed** sets the normal rate. **Emulation → Fast-forward speed (Space)** sets the target while fast-forward is active. For example, a 2× base and 4× fast-forward run at 4× while you hold Space. Identical targets give no speed change. Unlimited runs as fast as the machine allows.
+
+**Want Space to toggle 4×?** Select **4×** under **Fast-forward (Space)**, check **Toggle instead of holding Space**, then click **OK**. To use another key, open **Shortcuts**, select **Fast-forward**, and press the new key. Occupied keys swap assignments.
 
 Use <kbd>Ctrl</kbd> + <kbd>Tab</kbd> to switch pages, <kbd>Tab</kbd> to move between controls, <kbd>Space</kbd> to activate a focused button, and <kbd>Ctrl</kbd> + <kbd>Enter</kbd> to save. <kbd>Esc</kbd> cancels key capture or discards the draft. **Restore defaults** takes effect when you click **OK**.
 

@@ -5,7 +5,8 @@ const PROFILE: u64 = 0x19200
 const DRAFT: u64 = 0x19300
 const PREF_PATH: u64 = 0x19400
 const KEY_BASE: u64 = 6
-const PREF_COUNT: u64 = 25
+const THEME: u64 = 25
+const PREF_COUNT: u64 = 26
 const PANEL: u64 = 0x19C00
 const BINDING: u64 = 0x19C04
 const NOTICE: u64 = 0x19C0C
@@ -13,7 +14,7 @@ const NOTICE: u64 = 0x19C0C
 fn defaults() -> Vec<u8> {
     // Volume, speed, turbo, toggle, mute, integer, then bindings in GBA bit order.
     [20, 0, 4, 0, 0, 1, 90, 88, 8, 13, 39, 37, 38, 40, 83, 65,
-     32, 80, 116, 9, 77, 122, 73, 187, 189]
+     32, 80, 116, 9, 77, 122, 73, 187, 189, 0]
 }
 
 fn allowed_key(k: u32) -> bool {
@@ -26,8 +27,8 @@ fn allowed_key(k: u32) -> bool {
 
 fn valid_profile(p: Vec<u8>) -> bool {
     if p.len() != PREF_COUNT || p[0] > 100 || p[1] > 4 || p[2] < 1 || p[2] > 4 ||
-        p[3] > 1 || p[4] > 2 || p[5] > 1 { return false }
-    for i in KEY_BASE..PREF_COUNT {
+        p[3] > 1 || p[4] > 2 || p[5] > 1 || p[THEME] > 1 { return false }
+    for i in KEY_BASE..THEME {
         if !allowed_key(p[i].to_u32()) { return false }
         for j in KEY_BASE..i { if p[i] == p[j] { return false } }
     }
@@ -43,6 +44,7 @@ fn profile_path(m: std.ffi.MutPtr<u8>) -> str needs { K32, std.Unsafe } {
 
 fn load_profile(m: std.ffi.MutPtr<u8>, path: str) needs { std.sys.Fs, std.Unsafe } {
     let data = std.sys.Fs.read(path) ?? Vec.new()
+    if data.len() == THEME { data.push(0) } // Existing v1 profiles predate the theme byte.
     if !valid_profile(data) { data = defaults() }
     for i in 0..PREF_COUNT { m.write_at(PROFILE + i, data[i]) }
     mw32(m, ST_VOLUME, m8(m, PROFILE))
@@ -57,7 +59,7 @@ fn save_profile(m: std.ffi.MutPtr<u8>, path: str) -> bool needs { std.sys.Fs, st
 }
 
 fn binding(m: std.ffi.MutPtr<u8>, vk: u32) -> u32 needs { std.Unsafe } {
-    for i in KEY_BASE..PREF_COUNT {
+    for i in KEY_BASE..THEME {
         if m8(m, PROFILE + i) == vk { return (i - KEY_BASE).to_u32() }
     }
     99
@@ -79,6 +81,11 @@ fn volume_step(v: u32, up: bool) -> u32 {
 test "settings validate speed, key conflicts and volume boundaries" {
     let p = defaults()
     assert valid_profile(p)
+    p[THEME] = 1
+    assert valid_profile(p)
+    p[THEME] = 2
+    assert !valid_profile(p)
+    p[THEME] = 0
     p[7] = 90
     assert !valid_profile(p)
     p[7] = 88

@@ -40,15 +40,15 @@ fn home_paint(m: std.ffi.MutPtr<u8>, hwnd: u64) needs { G32, U32, std.Unsafe } {
     let height = mr32(m, OFF_HOME_RECT + 12).to_i32()
     let dc = U32.GetDC(hwnd)
     if dc == 0 { return }
-    let paper = G32.CreateSolidBrush(0x001A1519)
+    let paper = G32.CreateSolidBrush(if dark(m) { BACK } else { 0xFAF9FA })
     let _ = U32.FillRect(dc, rc, paper)
     let _ = G32.DeleteObject(paper)
     let _ = G32.SetBkMode(dc, 1)
     let cx = width / 2
     let cy = height / 2
     let _ = U32.DrawIconEx(dc, cx - 64, cy - 171, mr64(m, ST_LOGO), 128, 128, 0, 0, 3)
-    home_text(m, dc, width, cy - 37, 44, 800, 0x00E7F4FF, "Bloody Boy")
-    home_text(m, dc, width, cy + 24, 15, 500, 0x00B8AFBF, "Game Boy    /    Color    /    Advance")
+    home_text(m, dc, width, cy - 37, 44, 800, if dark(m) { INK } else { BACK }, "Bloody Boy")
+    home_text(m, dc, width, cy + 24, 15, 500, if dark(m) { 0xC4BDCA } else { 0x625863 }, "Game Boy    /    Color    /    Advance")
     let brush = G32.CreateSolidBrush(0x00312BDD)
     let old = G32.SelectObject(dc, brush)
     let pen = G32.SelectObject(dc, G32.GetStockObject(8))
@@ -57,7 +57,7 @@ fn home_paint(m: std.ffi.MutPtr<u8>, hwnd: u64) needs { G32, U32, std.Unsafe } {
     let _ = G32.SelectObject(dc, old)
     let _ = G32.DeleteObject(brush)
     home_text(m, dc, width, cy + 89, 18, 600, 0x00FFFFFF, "Open cartridge")
-    home_text(m, dc, width, cy + 143, 14, 400, 0x00B8AFBF, "Drop a ROM here    /    Ctrl+O to open    /    F2 for settings")
+    home_text(m, dc, width, cy + 143, 14, 400, if dark(m) { 0xC4BDCA } else { 0x625863 }, "Drop a ROM here    /    Ctrl+O to open    /    F2 for settings")
     let _ = U32.ReleaseDC(hwnd, dc)
 }
 

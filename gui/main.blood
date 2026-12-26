@@ -26,6 +26,23 @@ pub extern service U32 {
     fn EnableThemeDialogTexture(dialog: u64, flags: u32) -> i32 = "EnableThemeDialogTexture"
     @c_symbol("bba_settings_proc")
     fn settings_sym() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> u64>
+    fn DwmSetWindowAttribute(hwnd: u64, attr: u32, value: u64, size: u32) -> i32 = "DwmSetWindowAttribute"
+    fn SetWindowTheme(hwnd: u64, app: u64, ids: u64) -> i32 = "SetWindowTheme"
+    fn SetMenuInfo(menu: u64, info: u64) -> i32 = "SetMenuInfo"
+    fn GetMenuItemCount(menu: u64) -> i32 = "GetMenuItemCount"
+    fn SetMenuItemInfoW(menu: u64, item: u32, position: i32, info: u64) -> i32 = "SetMenuItemInfoW"
+    fn GetDpiForWindow(hwnd: u64) -> u32 = "GetDpiForWindow"
+    fn GetTextExtentPoint32W(dc: u64, text: u64, len: i32, size: u64) -> i32 = "GetTextExtentPoint32W"
+    fn SetBkColor(dc: u64, color: u32) -> u32 = "SetBkColor"
+    fn SetWindowSubclass(hwnd: u64, callback: u64, id: u64, data: u64) -> i32 = "SetWindowSubclass"
+    fn DefSubclassProc(hwnd: u64, msg: u32, wp: u64, lp: u64) -> u64 = "DefSubclassProc"
+    fn BeginPaint(hwnd: u64, ps: u64) -> u64 = "BeginPaint"
+    fn EndPaint(hwnd: u64, ps: u64) -> i32 = "EndPaint"
+    fn InvalidateRect(hwnd: u64, rect: u64, erase: i32) -> i32 = "InvalidateRect"
+    fn GetFocus() -> u64 = "GetFocus"
+    fn DrawFocusRect(dc: u64, rect: u64) -> i32 = "DrawFocusRect"
+    @c_symbol("bba_tabs")
+    fn tabs_sym() -> std.ffi.CFn<fn(u64, u32, u64, u64, u64, u64) -> u64>
     fn CreateMenu() -> u64 = "CreateMenu"
     fn CreatePopupMenu() -> u64 = "CreatePopupMenu"
     fn AppendMenuW(menu: u64, flags: u32, id: u64, text: u64) -> i32 = "AppendMenuW"
@@ -139,7 +156,7 @@ const OFF_WAVEFMT: u64 = 0x1000  // WAVEFORMATEX (20 bytes)
 const OFF_HDRS: u64 = 0x1040     // 4 x WAVEHDR (48 bytes each)
 const OFF_ABUF: u64 = 0x2000     // 4 x 4096 byte sample buffers
 const OFF_RING: u64 = 0x7000     // 16384 frames x 4 bytes staging ring
-const MEM_SIZE: u64 = 0x20000
+const MEM_SIZE: u64 = 0x30000
 const RING_FRAMES: u32 = 16384
 const ABUF_FRAMES: u32 = 1024
 const ABUF_BYTES: u32 = 4096
@@ -213,12 +230,14 @@ fn menu_item(m: std.ffi.MutPtr<u8>, parent: u64, id: u64, label: str) needs { U3
         wstr(m, OFF_LABEL, "$label\t$key")
     } else { wstr(m, OFF_LABEL, label) }
     let _ = U32.AppendMenuW(parent, if id == 0 { 0x800 } else { 0 }, id, m.raw() + OFF_LABEL)
+    if dark(m) { menu_skin(m, parent, id == 0) }
 }
 
 fn submenu(m: std.ffi.MutPtr<u8>, parent: u64, label: str) -> u64 needs { U32, std.Unsafe } {
     let child = U32.CreatePopupMenu()
     wstr(m, OFF_LABEL, label)
     let _ = U32.AppendMenuW(parent, 0x10, child, m.raw() + OFF_LABEL)
+    if dark(m) { menu_skin(m, parent, false) }
     child
 }
 
@@ -226,6 +245,7 @@ fn build_menu(m: std.ffi.MutPtr<u8>) needs { U32, std.Unsafe } {
     let previous = mr64(m, ST_MENU)
     let bar = U32.CreateMenu()
     mw64(m, ST_MENU, bar)
+    apply_theme(m, bar)
     let file = submenu(m, bar, "&File")
     menu_item(m, file, 32, "&Open ROM...\tCtrl+O")
     menu_item(m, file, 0, "")
@@ -234,18 +254,25 @@ fn build_menu(m: std.ffi.MutPtr<u8>) needs { U32, std.Unsafe } {
     menu_item(m, emu, 1, "&Pause / Resume")
     menu_item(m, emu, 2, "&Reset")
     menu_item(m, emu, 0, "")
-    let speed = submenu(m, emu, "&Speed")
+    let speed = submenu(m, emu, "Base &play speed")
     menu_item(m, speed, 100, "&Normal (1x)")
     menu_item(m, speed, 101, "&2x")
     menu_item(m, speed, 102, "&4x")
     menu_item(m, speed, 103, "&8x")
     menu_item(m, speed, 104, "&Unlimited")
-    menu_item(m, emu, 4, "&Cycle speed")
+    menu_item(m, emu, 4, "&Cycle play speed")
+    let fast_key = key_name(m, m8(m, PROFILE + 16))
+    let fast = submenu(m, emu, "&Fast-forward speed ($fast_key)")
+    menu_item(m, fast, 121, "&2x")
+    menu_item(m, fast, 122, "&4x")
+    menu_item(m, fast, 123, "&8x")
+    menu_item(m, fast, 124, "&Unlimited")
     let view = submenu(m, bar, "&View")
     menu_item(m, view, 16, "&Fullscreen")
     menu_item(m, view, 64, "&Integer scaling")
     let settings = submenu(m, bar, "&Settings")
     menu_item(m, settings, 94, "&Preferences...\tF2")
+    menu_item(m, settings, 95, "&Dark mode")
     menu_item(m, settings, 0, "")
     let volume = submenu(m, settings, "&Volume")
     menu_item(m, volume, 91, "Volume &up")
@@ -273,10 +300,12 @@ fn check_item(bar: u64, id: u32, checked: bool) needs { U32 } {
 
 fn refresh_menu(m: std.ffi.MutPtr<u8>, paused: bool, speed: u32, mute: u32) needs { U32, std.Unsafe } {
     let bar = mr64(m, ST_MENU)
+    check_item(bar, 95, dark(m))
     check_item(bar, 1, paused)
     check_item(bar, 64, mr32(m, ST_INTSCALE) != 0)
     let i: u32 = 0
     while i <= 10 {
+        if i >= 1 && i <= 4 { check_item(bar, 120 + i, m8(m, PROFILE + 2) == i) }
         if i < 5 { check_item(bar, 100 + i, speed == i) }
         if i < 3 { check_item(bar, 110 + i, mute == i) }
         check_item(bar, 200 + i, mr32(m, ST_VOLUME) == i * 10)
@@ -328,6 +357,10 @@ fn wnd_inner(hwnd: u64, msg: u32, wp: u64, lp: u64) -> u64 needs { U32, G32, W32
     let st = U32.GetWindowLongPtrW(hwnd, 0xFFFF_FFFF_FFFF_FFEB) // GWLP_USERDATA
     if st == 0 { return U32.DefWindowProcW(hwnd, msg, wp, lp) }
     let m = std.ffi.MutPtr.from_raw<u8>(st)
+    if dark(m) {
+        if msg == 0x2C && lp != 0 { return measure_menu(m, lp) }
+        if msg == 0x2B && lp != 0 { return draw_menu(m, lp) }
+    }
     if mr32(m, PANEL) != 0 {
         if msg == 0x233 { U32.DragFinish(wp); return 0 }
         if msg == 0x111 { return 0 }
@@ -699,6 +732,10 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
     let _ = U32.SetWindowLongPtrW(hwnd, 0xFFFF_FFFF_FFFF_FFEB, st)
     let prefs = profile_path(m)
     load_profile(m, prefs)
+    init_theme(m)
+    let menu_font = mr64(m, MENU_FONT)
+    let theme_brush = mr64(m, THEME_BRUSH)
+    defer { let _ = G32.DeleteObject(menu_font); let _ = G32.DeleteObject(theme_brush) }
     build_menu(m)
     refresh_menu(m, false, m8(m, PROFILE + 1), m8(m, PROFILE + 4))
     U32.DragAcceptFiles(hwnd, 1)

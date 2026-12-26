@@ -9,7 +9,7 @@ const DIALOG_W: u64 = 0x1A380
 const DIALOG_H: u64 = 0x1A384
 const RESULT: u64 = 0x1A388
 const DW: i32 = 314
-const DH: i32 = 223
+const DH: i32 = 246
 
 fn key_name(m: std.ffi.MutPtr<u8>, vk: u32) -> str needs { U32, std.Unsafe } {
     if vk == 187 { return "+" }
@@ -55,6 +55,10 @@ fn control(m: std.ffi.MutPtr<u8>, dlg: u64, id: i32, cls: str, text: str, style:
     let child = U32.CreateWindowExW(0, m.raw() + CTRL_CLASS, m.raw() + OFF_LABEL, 0x50000000 | style,
         x * cw / DW, y * ch / DH, w * cw / DW, h * ch / DH, dlg, id.to_u64(), mr64(m, OFF_WC + 24), 0)
     let _ = U32.SendMessageW(child, 0x30, U32.SendMessageW(dlg, 0x31, 0, 0), 0)
+    if dark(m) {
+        wstr(m, CTRL_CLASS, if cls == "COMBOBOX" { "DarkMode_CFD" } else { "DarkMode_Explorer" })
+        let _ = U32.SetWindowTheme(child, m.raw() + CTRL_CLASS, 0)
+    }
     child
 }
 
@@ -76,9 +80,13 @@ fn create_controls(m: std.ffi.MutPtr<u8>, dlg: u64) needs { U32, std.Unsafe } {
     let _ = U32.GetClientRect(dlg, m.raw() + OFF_RECT)
     mw32(m, DIALOG_W, mr32(m, OFF_RECT + 8))
     mw32(m, DIALOG_H, mr32(m, OFF_RECT + 12))
-    let _ = U32.EnableThemeDialogTexture(dlg, 6)
+    title_theme(m, dlg)
+    if !dark(m) { let _ = U32.EnableThemeDialogTexture(dlg, 6) }
     let _ = U32.SendMessageW(dlg, 0x80, 0, mr64(m, OFF_WC + 72))
-    let tabs = control(m, dlg, 10, "SysTabControl32", "", 0x4010000, 8, 8, 298, 184)
+    let tabs = control(m, dlg, 10, "SysTabControl32", "", 0x4010000, 8, 8, 298, if dark(m) { 19 } else { 207 })
+    if dark(m) {
+        let _ = U32.SetWindowSubclass(tabs, std.ffi.CFn.raw(U32.tabs_sym()), 1, m.raw())
+    }
     let names: Vec<str> = ["Playback", "Controls", "Shortcuts"]
     mw32(m, TAB_ITEM, 1)
     mw64(m, TAB_ITEM + 16, m.raw() + OFF_LABEL)
@@ -93,11 +101,12 @@ fn create_controls(m: std.ffi.MutPtr<u8>, dlg: u64) needs { U32, std.Unsafe } {
     let _ = control(m, dlg, 36, "STATIC", "", 0x202, 261, 33, 28, 17)
     combo(m, dlg, 24, 55, "&Mute audio", ["During fast-forward", "Always", "Never"])
     let _ = control(m, dlg, 37, "STATIC", "", 0x10, 23, 78, 266, 1)
-    combo(m, dlg, 21, 87, "&Play speed", ["1x  (Normal)", "2x", "4x", "8x", "Unlimited"])
+    combo(m, dlg, 21, 87, "Base &play speed", ["1x  (Normal)", "2x", "4x", "8x", "Unlimited"])
     combo(m, dlg, 22, 109, "&Fast-forward speed", ["2x", "4x", "8x", "Unlimited"])
     let _ = control(m, dlg, 23, "BUTTON", "", 0x10003, 134, 130, 158, 14)
-    let _ = control(m, dlg, 38, "STATIC", "", 0x10, 23, 151, 266, 1)
-    combo(m, dlg, 25, 160, "Display &scaling", ["Fit window", "Integer scaling"])
+    let _ = control(m, dlg, 38, "STATIC", "", 0x280, 23, 146, 267, 15)
+    combo(m, dlg, 25, 166, "Display &scaling", ["Fit window", "Integer scaling"])
+    let _ = control(m, dlg, 26, "BUTTON", "Use &dark mode", 0x10003, 134, 187, 155, 15)
     let _ = control(m, dlg, 40, "STATIC", "", 0x280, 22, 31, 272, 17)
     for n in 0..10 {
         let i = n.to_i32()
@@ -106,19 +115,41 @@ fn create_controls(m: std.ffi.MutPtr<u8>, dlg: u64) needs { U32, std.Unsafe } {
         let _ = control(m, dlg, 60 + i, "STATIC", "", 0x200, x, y, 66, 17)
         let _ = control(m, dlg, 50 + i, "BUTTON", "", 0x10000, x + 68, y, 61, 17)
     }
-    let _ = control(m, dlg, 3, "BUTTON", "Restore &defaults", 0x10000, 8, 199, 82, 16)
-    let _ = control(m, dlg, 1, "BUTTON", "OK", 0x10001, 192, 199, 54, 16)
-    let _ = control(m, dlg, 2, "BUTTON", "Cancel", 0x10000, 252, 199, 54, 16)
+    let _ = control(m, dlg, 3, "BUTTON", "Restore &defaults", 0x10000, 8, 222, 82, 16)
+    let _ = control(m, dlg, 1, "BUTTON", "OK", 0x10001, 192, 222, 54, 16)
+    let _ = control(m, dlg, 2, "BUTTON", "Cancel", 0x10000, 252, 222, 54, 16)
 }
 
 fn volume_readout(m: std.ffi.MutPtr<u8>, dlg: u64) needs { U32, std.Unsafe } {
     set_label(m, dlg, 36, "${m8(m, DRAFT)}%")
 }
 
+fn speed_hint(base: u32, fast: u32, toggle: bool, key: str) -> str {
+    let a = rate_label(base)
+    let b = rate_label(fast)
+    if base == fast { return "Both speeds are $a. Choose different speeds to see a change." }
+    if base > fast { return "$key switches from $a to $b, which is slower than base speed." }
+    if toggle { return "Press $key to switch between $a and $b." }
+    "Hold $key for $b. Release to return to $a."
+}
+
+fn update_hint(m: std.ffi.MutPtr<u8>, dlg: u64) needs { U32, std.Unsafe } {
+    let key = key_name(m, m8(m, DRAFT + 16))
+    set_label(m, dlg, 38, speed_hint(m8(m, DRAFT + 1), m8(m, DRAFT + 2), m8(m, DRAFT + 3) != 0, key))
+}
+
+test "speed hints distinguish overrides from multipliers" {
+    assert speed_hint(0, 2, false, "Space").contains("Release to return to 1x")
+    assert speed_hint(1, 1, true, "F").contains("Both speeds")
+    assert speed_hint(3, 2, false, "Space").contains("slower")
+    assert speed_hint(1, 3, true, "F").contains("between 2x and 8x")
+}
+
 fn refresh_controls(m: std.ffi.MutPtr<u8>, dlg: u64) needs { U32, std.Unsafe } {
     let page = mr32(m, PANEL)
     for n in 20..39 {
-        if n != 33 && (n <= 25 || n >= 30) {
+        if dark(m) && n == 37 { let _ = U32.ShowWindow(U32.GetDlgItem(dlg, n.to_i32()), 0); continue }
+        if n != 33 && (n <= 26 || n >= 30) {
             let _ = U32.ShowWindow(U32.GetDlgItem(dlg, n.to_i32()), if page == 1 { 5 } else { 0 })
         }
     }
@@ -144,6 +175,8 @@ fn refresh_controls(m: std.ffi.MutPtr<u8>, dlg: u64) needs { U32, std.Unsafe } {
         set_label(m, dlg, 40, hint)
         return
     }
+    let _ = U32.SendMessageW(U32.GetDlgItem(dlg, 26), 0xF1, m8(m, DRAFT + THEME).to_u64(), 0)
+    update_hint(m, dlg)
     volume_readout(m, dlg)
     let _ = U32.SendMessageW(U32.GetDlgItem(dlg, 20), 0x405, 1, m8(m, DRAFT).to_u64())
     for i in 1..6 {
@@ -151,7 +184,8 @@ fn refresh_controls(m: std.ffi.MutPtr<u8>, dlg: u64) needs { U32, std.Unsafe } {
         let v = m8(m, DRAFT + i).to_u64()
         if i == 3 {
             let key = key_name(m, m8(m, DRAFT + 16))
-            set_label(m, dlg, 23, "&Toggle with $key instead of holding")
+            set_label(m, dlg, 32, "&Fast-forward ($key)")
+            set_label(m, dlg, 23, "&Toggle instead of holding $key")
             let _ = U32.SendMessageW(child, 0xF1, v, 0)
         } else {
             let _ = U32.SendMessageW(child, 0x14E, if i == 2 { v - 1 } else { v }, 0)
@@ -166,7 +200,7 @@ fn switch_page(m: std.ffi.MutPtr<u8>, dlg: u64, page: u32) needs { U32, std.Unsa
     refresh_controls(m, dlg)
 }
 
-fn dialog_event(dlg: u64, msg: u32, wp: u64, lp: u64) -> u64 needs { U32, std.Unsafe } {
+fn dialog_event(dlg: u64, msg: u32, wp: u64, lp: u64) -> u64 needs { U32, G32, std.Unsafe } {
     if msg == 0x110 {
         let _ = U32.SetWindowLongPtrW(dlg, 0xFFFF_FFFF_FFFF_FFEB, lp)
         return 1
@@ -174,6 +208,11 @@ fn dialog_event(dlg: u64, msg: u32, wp: u64, lp: u64) -> u64 needs { U32, std.Un
     let st = U32.GetWindowLongPtrW(dlg, 0xFFFF_FFFF_FFFF_FFEB)
     if st == 0 { return 0 }
     let m = std.ffi.MutPtr.from_raw<u8>(st)
+    if dark(m) && msg >= 0x132 && msg <= 0x138 {
+        let _ = U32.SetBkColor(wp, BACK)
+        let _ = G32.SetTextColor(wp, INK)
+        return mr64(m, THEME_BRUSH)
+    }
     if msg == 16 { mw32(m, RESULT, 2); return 1 }
     if msg == 0x114 && lp != 0 {
         let v = U32.SendMessageW(lp, 0x400, 0, 0)
@@ -208,18 +247,21 @@ fn dialog_event(dlg: u64, msg: u32, wp: u64, lp: u64) -> u64 needs { U32, std.Un
             mw32(m, NOTICE, 0)
             refresh_controls(m, dlg)
         }
+    } else if id == 26 && notify == 0 {
+        m.write_at(DRAFT + THEME, (U32.SendMessageW(lp, 0xF0, 0, 0) & 1).to_u8())
     } else if id == 23 && notify == 0 {
         m.write_at(DRAFT + 3, (U32.SendMessageW(lp, 0xF0, 0, 0) & 1).to_u8())
     } else if id >= 21 && id <= 25 && notify == 1 {
         let sel = U32.SendMessageW(lp, 0x147, 0, 0)
         if sel < 5 { m.write_at(DRAFT + id.to_u64() - 20, (sel + (if id == 22 { 1 } else { 0 })).to_u8()) }
     }
+    if id >= 21 && id <= 23 { update_hint(m, dlg) }
     1
 }
 
 @c_fn("bba_settings_proc")
 pub fn settings_proc(dlg: u64, msg: u32, wp: u64, lp: u64) -> u64 {
-    provide { U32, std.Unsafe } { dialog_event(dlg, msg, wp, lp) }
+    provide { U32, G32, std.Unsafe } { dialog_event(dlg, msg, wp, lp) }
 }
 
 fn edit_preferences(m: std.ffi.MutPtr<u8>, page: u32) -> bool needs { U32, std.Unsafe } {

@@ -18,6 +18,22 @@ Package {
             "EnableThemeDialogTexture",
             "VirtualAlloc",
             "VirtualFree",
+            "DwmSetWindowAttribute",
+            "SetWindowTheme",
+            "SetMenuInfo",
+            "GetMenuItemCount",
+            "SetMenuItemInfoW",
+            "GetDpiForWindow",
+            "GetTextExtentPoint32W",
+            "SetBkColor",
+            "bba_tabs",
+            "SetWindowSubclass",
+            "DefSubclassProc",
+            "BeginPaint",
+            "EndPaint",
+            "InvalidateRect",
+            "GetFocus",
+            "DrawFocusRect",
             "CreateMenu",
             "CreatePopupMenu",
             "AppendMenuW",
@@ -77,7 +93,7 @@ Package {
             "bba_wndproc",
         ]
         windows: Link {
-            libs: ["user32", "gdi32", "comdlg32", "winmm", "kernel32", "shell32", "comctl32", "uxtheme"]
+            libs: ["user32", "gdi32", "comdlg32", "winmm", "kernel32", "shell32", "comctl32", "uxtheme", "dwmapi"]
         }
     }
 }
