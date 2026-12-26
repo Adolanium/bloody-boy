@@ -8,7 +8,6 @@ const KEY_BASE: u64 = 6
 const PREF_COUNT: u64 = 25
 const PANEL: u64 = 0x19C00
 const BINDING: u64 = 0x19C04
-const CURSOR_ROW: u64 = 0x19C08
 const NOTICE: u64 = 0x19C0C
 
 fn defaults() -> Vec<u8> {

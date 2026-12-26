@@ -5,7 +5,17 @@ Package {
     deps: [Dep { name: "bba.core", source: .Path { path: "../core" }, allow_ffi: true }]
     ffi: Ffi {
         symbols: [
-            "GetModuleHandleW", "GetEnvironmentVariableW", "MapVirtualKeyW", "GetKeyNameTextW", "SetCapture", "ReleaseCapture", "CreateCompatibleDC", "CreateCompatibleBitmap", "DeleteDC", "StretchBlt",
+            "GetModuleHandleW", "GetEnvironmentVariableW", "MapVirtualKeyW", "GetKeyNameTextW",
+            "bba_settings_proc",
+            "CreateDialogIndirectParamW",
+            "IsDialogMessageW",
+            "GetDlgItem",
+            "EnableWindow",
+            "SetFocus",
+            "SetActiveWindow",
+            "SendMessageW",
+            "InitCommonControlsEx",
+            "EnableThemeDialogTexture",
             "VirtualAlloc",
             "VirtualFree",
             "CreateMenu",
@@ -67,7 +77,7 @@ Package {
             "bba_wndproc",
         ]
         windows: Link {
-            libs: ["user32", "gdi32", "comdlg32", "winmm", "kernel32", "shell32"]
+            libs: ["user32", "gdi32", "comdlg32", "winmm", "kernel32", "shell32", "comctl32", "uxtheme"]
         }
     }
 }

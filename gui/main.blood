@@ -15,8 +15,17 @@ pub extern service K32 {
 pub extern service U32 {
     fn MapVirtualKeyW(vk: u32, mode: u32) -> u32 = "MapVirtualKeyW"
     fn GetKeyNameTextW(lp: i32, buf: u64, len: i32) -> i32 = "GetKeyNameTextW"
-    fn SetCapture(hwnd: u64) -> u64 = "SetCapture"
-    fn ReleaseCapture() -> i32 = "ReleaseCapture"
+    fn CreateDialogIndirectParamW(inst: u64, template: u64, parent: u64, callback: u64, param: u64) -> u64 = "CreateDialogIndirectParamW"
+    fn IsDialogMessageW(dialog: u64, msg: u64) -> i32 = "IsDialogMessageW"
+    fn GetDlgItem(dialog: u64, id: i32) -> u64 = "GetDlgItem"
+    fn EnableWindow(hwnd: u64, enabled: i32) -> i32 = "EnableWindow"
+    fn SetFocus(hwnd: u64) -> u64 = "SetFocus"
+    fn SetActiveWindow(hwnd: u64) -> u64 = "SetActiveWindow"
+    fn SendMessageW(hwnd: u64, msg: u32, wp: u64, lp: u64) -> u64 = "SendMessageW"
+    fn InitCommonControlsEx(data: u64) -> i32 = "InitCommonControlsEx"
+    fn EnableThemeDialogTexture(dialog: u64, flags: u32) -> i32 = "EnableThemeDialogTexture"
+    @c_symbol("bba_settings_proc")
+    fn settings_sym() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> u64>
     fn CreateMenu() -> u64 = "CreateMenu"
     fn CreatePopupMenu() -> u64 = "CreatePopupMenu"
     fn AppendMenuW(menu: u64, flags: u32, id: u64, text: u64) -> i32 = "AppendMenuW"
@@ -59,10 +68,6 @@ pub extern service U32 {
 }
 
 pub extern service G32 {
-    fn CreateCompatibleDC(dc: u64) -> u64 = "CreateCompatibleDC"
-    fn CreateCompatibleBitmap(dc: u64, width: i32, height: i32) -> u64 = "CreateCompatibleBitmap"
-    fn DeleteDC(dc: u64) -> i32 = "DeleteDC"
-    fn StretchBlt(dc: u64, x: i32, y: i32, w: i32, h: i32, src: u64, sx: i32, sy: i32, sw: i32, sh: i32, rop: u32) -> i32 = "StretchBlt"
     fn CreateSolidBrush(color: u32) -> u64 = "CreateSolidBrush"
     fn CreateFontW(h: i32, w: i32, angle: i32, orientation: i32, weight: i32, italic: u32, underline: u32, strike: u32, charset: u32, prec: u32, clip: u32, quality: u32, pitch: u32, name: u64) -> u64 = "CreateFontW"
     fn SelectObject(dc: u64, object: u64) -> u64 = "SelectObject"
@@ -324,7 +329,6 @@ fn wnd_inner(hwnd: u64, msg: u32, wp: u64, lp: u64) -> u64 needs { U32, G32, W32
     if st == 0 { return U32.DefWindowProcW(hwnd, msg, wp, lp) }
     let m = std.ffi.MutPtr.from_raw<u8>(st)
     if mr32(m, PANEL) != 0 {
-        if msg == 15 { panel_paint(m); let _ = U32.ValidateRect(hwnd, 0); return 0 }
         if msg == 0x233 { U32.DragFinish(wp); return 0 }
         if msg == 0x111 { return 0 }
     }

@@ -23,6 +23,25 @@ try {
 using System;
 using System.Runtime.InteropServices;
 public static class BbaResources {
+    [DllImport("kernel32", CharSet=CharSet.Unicode)]
+    static extern IntPtr LoadLibraryEx(string file,IntPtr reserved,uint flags);
+    [DllImport("kernel32", CharSet=CharSet.Unicode)]
+    static extern IntPtr FindResource(IntPtr module,IntPtr name,IntPtr type);
+    [DllImport("kernel32")] static extern IntPtr LoadResource(IntPtr module,IntPtr res);
+    [DllImport("kernel32")] static extern IntPtr LockResource(IntPtr data);
+    [DllImport("kernel32")] static extern int SizeofResource(IntPtr module,IntPtr res);
+    [DllImport("kernel32")] static extern bool FreeLibrary(IntPtr module);
+    public static byte[] Manifest(string file) {
+        var module = LoadLibraryEx(file,IntPtr.Zero,2);
+        if(module == IntPtr.Zero) throw new Exception("Cannot load resources");
+        try {
+            var info = FindResource(module,(IntPtr)1,(IntPtr)24);
+            if(info == IntPtr.Zero) throw new Exception("Missing application manifest");
+            var bytes = new byte[SizeofResource(module,info)];
+            Marshal.Copy(LockResource(LoadResource(module,info)),bytes,0,bytes.Length);
+            return bytes;
+        } finally { FreeLibrary(module); }
+    }
     [DllImport("kernel32", CharSet=CharSet.Unicode, SetLastError=true)]
     public static extern IntPtr BeginUpdateResource(string path,bool clear);
     [DllImport("kernel32", CharSet=CharSet.Unicode, SetLastError=true)]
@@ -37,6 +56,18 @@ public static class BbaResources {
     $group=[IO.MemoryStream]::new()
     $writer=[IO.BinaryWriter]::new($group)
     $writer.Write($ico,0,6)
+    # Retain Blood's DPI, UTF-8, long path and execution-level settings.
+    $xml = [Text.Encoding]::UTF8.GetString([BbaResources]::Manifest($executable))
+    if ($xml -notmatch 'Microsoft.Windows.Common-Controls') {
+        $dependency = @"
+  <dependency><dependentAssembly>
+    <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*" />
+  </dependentAssembly></dependency>
+</assembly>
+"@
+        $xml = $xml.Replace('</assembly>', $dependency)
+    }
+    $manifest = [Text.Encoding]::UTF8.GetBytes($xml)
     $handle=[BbaResources]::BeginUpdateResource($executable,$false)
     if (!$handle) {throw 'Cannot update executable resources'}
     $discard=$true
@@ -52,6 +83,7 @@ public static class BbaResources {
             $writer.Write([uint16]($i+1))
         }
         if (![BbaResources]::UpdateResource($handle,14,1,0,$group.ToArray(),$group.Length)) {throw 'Cannot embed icon group'}
+        if (![BbaResources]::UpdateResource($handle,24,1,1033,$manifest,$manifest.Length)) {throw 'Cannot embed visual styles manifest'}
         $discard=$false
     } finally {
         $writer.Dispose()

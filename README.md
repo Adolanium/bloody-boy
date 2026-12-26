@@ -101,9 +101,9 @@ Bloody Boy loads the matching `.sav` beside each ROM. It checks for changes abou
 
 </div>
 
-**Want Space to toggle 4×?** Select **4×** under Fast-forward speed, choose **Toggle**, then **Save changes**. To use another key, open **Shortcuts**, select **Fast-forward**, and press the new key. Occupied keys swap assignments.
+**Want Space to toggle 4×?** Select **4×** under Fast-forward speed, check **Toggle with Space instead of holding**, then click **OK**. To use another key, open **Shortcuts**, select **Fast-forward**, and press the new key. Occupied keys swap assignments.
 
-Use <kbd>Tab</kbd> to switch pages, arrows to navigate, <kbd>Enter</kbd> to bind a key on the keyboard pages, and <kbd>Ctrl</kbd> + <kbd>Enter</kbd> to save. <kbd>Esc</kbd> cancels key capture or discards the draft. **Restore defaults** takes effect when you save.
+Use <kbd>Ctrl</kbd> + <kbd>Tab</kbd> to switch pages, <kbd>Tab</kbd> to move between controls, <kbd>Space</kbd> to activate a focused button, and <kbd>Ctrl</kbd> + <kbd>Enter</kbd> to save. <kbd>Esc</kbd> cancels key capture or discards the draft. **Restore defaults** takes effect when you click **OK**.
 
 Preferences live in `%LOCALAPPDATA%\BloodyBoy-v1.settings`. Changes to speed, volume, mute, and scaling made directly during play also persist. The fast-forward shortcut temporarily overrides your play speed.
 
