@@ -43,21 +43,31 @@ fn advance_header(rom: [u8]) -> bool {
 }
 
 pub fn cartridge_ok(path: str, rom: [u8]) -> bool {
+    cartridge_header_ok(path, rom, rom.len())
+}
+
+// The mapped loader only copies the first 0x150 bytes for validation.
+fn cartridge_header_ok(path: str, rom: [u8], size: u64) -> bool {
+    if rom.len() < 192 { return false }
     let name = std.text.ascii_lower_str(path)
     if std.text.ends_with(name, ".sav") { return false }
     if std.text.ends_with(name, ".gb") || std.text.ends_with(name, ".gbc") || std.text.ends_with(name, ".sgb") {
-        return gb_supported(rom)
+        return gb_prefix_supported(rom, size)
     }
-    if rom.len() < 192 || rom.len() > MAX_ROM { return false }
+    if size < 192 || size > MAX_ROM { return false }
     if advance_header(rom) { return true }
-    if gb_header(rom) { return gb_supported(rom) }
+    if gb_header(rom) { return gb_prefix_supported(rom, size) }
     // Accept unlicensed homebrew with an ARM branch at the normal entry point.
     (std.text.ends_with(name, ".gba") || std.text.ends_with(name, ".agb")) && ((rom[3] & 0xFE) == 0xEA || rom[3] == 0xE5)
 }
 
 pub fn gb_supported(rom: [u8]) -> bool {
-    if advance_header(rom) || !gb_header(rom) || rom.len() < 32768 || rom.len() > 8388608 { return false }
-    gb_mapper(rom[0x147].to_u32()) != 255 && rom[0x148] <= 8 && rom.len() >= (32768 << rom[0x148].to_u64())
+    gb_prefix_supported(rom, rom.len())
+}
+
+fn gb_prefix_supported(rom: [u8], size: u64) -> bool {
+    if advance_header(rom) || !gb_header(rom) || size < 32768 || size > 8388608 { return false }
+    gb_mapper(rom[0x147].to_u32()) != 255 && rom[0x148] <= 8 && size >= (32768 << rom[0x148].to_u64())
 }
 
 fn gb_setup(g: Gba) -> Gba needs { std.Unsafe } {

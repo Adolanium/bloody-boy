@@ -1,8 +1,7 @@
 namespace bba.core
 
-/// The emulator owns one reserved region. Everything the core touches lives inside it.
-pub const ARENA_BYTES: u64 = 41_943_040
-
+// Mutable state occupies the first 2 MiB. Only copied images use the
+// space after it, sized to the address mask so mirrored reads stay valid.
 // Fixed byte offsets inside the arena.
 pub const OFF_BOOT: u64 = 0x000000
 pub const OFF_EWRAM: u64 = 0x010000
@@ -88,6 +87,7 @@ pub struct Gba {
     pub base: u64
     pub system: u32 // 0 GBA, 1 DMG, 2 CGB
     pub mapper: u32
+    pub rom_view: u64 // owned read-only mapping, or zero for arena storage
     pub rom_mask: u32
     pub save_kind: u32
     pub save_len: u32
@@ -140,29 +140,43 @@ pub struct Gba {
 }
 
 pub extern service Mem {
+    fn open_read(@ptr path: [u16], access: u32, share: u32, security: u64, disposition: u32, flags: u32, template: u64) -> u64 = "CreateFileW"
+    fn file_size(file: u64, @ptr mut size: [u64]) -> i32 = "GetFileSizeEx"
+    fn mapping(file: u64, sa: u64, protect: u32, high: u32, low: u32, name: u64) -> u64 = "CreateFileMappingW"
+    fn map_view(section: u64, access: u32, high: u32, low: u32, len: u64) -> u64 = "MapViewOfFile"
+    fn unmap(address: u64) -> i32 = "UnmapViewOfFile"
+    fn close(handle: u64) -> i32 = "CloseHandle"
     fn reserve(at: u64, bytes: u64, kind: u32, protect: u32) -> u64 = "VirtualAlloc"
     fn release(at: u64, bytes: u64, kind: u32) -> i32 = "VirtualFree"
 }
 
 @overflow(wrap)
 pub fn create(rom: [u8]) -> Gba needs { Mem, std.Unsafe } {
-    let at = Mem.reserve(0, ARENA_BYTES, 0x3000, 0x04)
-    let boot = at + OFF_BOOT
-    let scratch = at + OFF_SCRATCH
-    let bytes: u64 = rom.len()
-    let size: u64 = if bytes <= MAX_ROM { bytes } else { MAX_ROM }
-    let mask: u32 = 0
-    if size > 0 {
-        let p: u64 = 1
-        while p < size && p < MAX_ROM { p = p << 1 }
-        mask = (p - 1).to_u32()
+    let size = std.num.min(rom.len(), MAX_ROM)
+    let g = allocate_machine(size, 0)
+    if g.arena == 0 { return g }
+    let i: u64 = 0
+    while i < size {
+        g.rom.write_at(i, rom[i])
+        i += 1
     }
+    g
+}
+
+fn allocate_machine(size: u64, view_addr: u64) -> Gba needs { Mem, std.Unsafe } {
+    let span: u64 = 1
+    while span < size { span = span << 1 }
+    let bytes = if view_addr == 0 { OFF_ROM + span } else { OFF_ROM }
+    let at = Mem.reserve(0, bytes, 0x3000, 0x04)
+    let scratch = at + OFF_SCRATCH
+    let data = if view_addr == 0 { at + OFF_ROM } else { view_addr }
     let g = Gba {
         arena: at
         base: at
         system: 0
         mapper: 0
-        rom_mask: mask
+        rom_view: view_addr
+        rom_mask: (span - 1).to_u32()
         save_kind: SAVE_NONE
         save_len: 0
         audio_cap: AUDIO_CAP
@@ -174,7 +188,7 @@ pub fn create(rom: [u8]) -> Gba needs { Mem, std.Unsafe } {
         vram: std.ffi.MutPtr.from_raw<u8>(at + OFF_VRAM)
         oam: std.ffi.MutPtr.from_raw<u8>(at + OFF_OAM)
         save: std.ffi.MutPtr.from_raw<u8>(at + OFF_SAVE)
-        rom: std.ffi.MutPtr.from_raw<u8>(at + OFF_ROM)
+        rom: std.ffi.MutPtr.from_raw<u8>(data)
         fb: std.ffi.MutPtr.from_raw<u32>(at + OFF_FB)
         scratch: std.ffi.MutPtr.from_raw<u8>(scratch)
         r: std.ffi.MutPtr.from_raw<u32>(scratch + 0x2000)
@@ -209,20 +223,12 @@ pub fn create(rom: [u8]) -> Gba needs { Mem, std.Unsafe } {
         audio_on: std.ffi.MutPtr.from_raw<u32>(scratch + SC_AUDIO_ACTIVE)
         bg_buf: std.ffi.MutPtr.from_raw<u32>(scratch + 0x60000)
     }
-    if at == 0 { return g }
-    let src = rom
-    let dst = g.rom
-    let i: u64 = 0
-    while i < size {
-        dst.write_at(i, src[i])
-        i += 1
-    }
-    let _boot = boot
     g
 }
 
 @overflow(wrap)
 pub fn destroy(g: Gba) needs { Mem } {
+    if g.rom_view != 0 { let _ = Mem.unmap(g.rom_view) }
     if g.arena != 0 { let _ = Mem.release(g.arena, 0, 0x8000) }
 }
 

@@ -514,3 +514,26 @@ test "BG0 and OBJ have independent blend target bits" {
         destroy(g)
     }
 }
+
+test "copied cartridge pads and mirrors at its next power of two" {
+    provide { Mem, std.Unsafe } {
+        let bytes: Vec<u8> = Vec.filled(513, 0)
+        bytes[0] = 27
+        bytes[512] = 71
+        let g = create(bytes)
+        assert g.rom_mask == 1023
+        assert g.rom_view == 0
+        assert g.rom.read_at(512) == 71
+        assert g.rom.read_at(513) == 0
+        assert g.rom.read_at(1023) == 0
+        destroy(g)
+    }
+}
+
+test "header validation checks declared banks against full file length" {
+    let image = gb_fixture(true, 3)
+    assert cartridge_header_ok("test.gbc", image, 65536)
+    assert !cartridge_header_ok("test.gbc", image, 65535)
+    assert !cartridge_header_ok("test.gbc", image, MAX_ROM + 1)
+    assert !cartridge_header_ok("test.sav", image, 65536)
+}

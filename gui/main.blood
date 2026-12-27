@@ -741,32 +741,24 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
     U32.DragAcceptFiles(hwnd, 1)
     let _ = U32.ShowWindow(hwnd, 5)
     let _ = U32.UpdateWindow(hwnd)
-    let _ = W32.timeBeginPeriod(1)
 
     // Pick the ROM: command line first, otherwise the native open dialog.
     let args = std.os.args()
     let rom_path: str = if args.len() > 0 { args[0].clone() } else { home_open(m, st, prefs) }
     if rom_path.len() == 0 {
         let _ = U32.DestroyWindow(hwnd)
-        let _ = W32.timeEndPeriod(1)
         let _ = K32.VirtualFree(st, 0, 0x8000)
         return 0
     }
-    let rom = std.sys.Fs.read(rom_path) ?? Vec.new()
-    if !bba.core.cartridge_ok(rom_path, rom) {
+    let .Some(g) = bba.core.open_cartridge(rom_path) else {
         wstr(m, OFF_LABEL, "Unsupported or invalid cartridge. Choose a raw GB, GBC or GBA ROM.")
         let _ = U32.MessageBoxW(hwnd, st + OFF_LABEL, st + OFF_TITLE, 0x10)
         std.sys.Stdio.eprintln("bba: cannot read ROM: ${rom_path}")
         let _ = U32.DestroyWindow(hwnd)
-        let _ = W32.timeEndPeriod(1)
         let _ = K32.VirtualFree(st, 0, 0x8000)
         return 3
     }
-    let g = bba.core.start(rom)
-    if g.arena == 0 {
-        let _ = K32.VirtualFree(st, 0, 0x8000)
-        return 4
-    }
+    let _ = W32.timeBeginPeriod(1)
     let has_audio = audio_init(m, st)
     let savp = sav_path_for(rom_path)
     let sv = std.sys.Fs.read(savp) ?? Vec.new()
@@ -839,14 +831,7 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
                         let _ = U32.MessageBoxW(hwnd, st + OFF_LABEL, st + OFF_TITLE, 0x10)
                         continue
                     }
-                    let nr = std.sys.Fs.read(np) ?? Vec.new()
-                    if bba.core.cartridge_ok(np, nr) {
-                        let replacement = bba.core.start(nr)
-                        if replacement.arena == 0 {
-                            wstr(m, OFF_LABEL, "Could not load the selected ROM.")
-                            let _ = U32.MessageBoxW(hwnd, st + OFF_LABEL, st + OFF_TITLE, 0x10)
-                            continue
-                        }
+                    if bba.core.open_cartridge(np) is .Some(replacement) {
                         bba.core.destroy(g)
                         g = replacement
                         save_failed = false

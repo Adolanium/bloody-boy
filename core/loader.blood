@@ -1,0 +1,73 @@
+namespace bba.core
+
+// Scan independent 1 MiB windows so save detection does not fault the
+// entire image into the playback view. Eight bytes of overlap cover a
+// split FLASH1M_V. Preserve signature precedence across all windows.
+fn mapped_save(section: u64, size: u64) -> u32 needs { Mem, std.Unsafe } {
+    let at: u64 = 0
+    let best = SAVE_SRAM
+    while at < size {
+        let len = std.num.min(size - at, 0x100000 + 8)
+        let address = Mem.map_view(section, 4, 0, at.to_u32(), len)
+        if address == 0 { return SAVE_NONE }
+        let kind = save_signature(std.ffi.MutPtr.from_raw<u8>(address), len)
+        let _ = Mem.unmap(address)
+        if kind == SAVE_FLASH128 { return kind }
+        if kind == SAVE_FLASH64 || best == SAVE_SRAM { best = kind }
+        at += 0x100000
+    }
+    best
+}
+
+/// Own a read-only view until destroy. Non-power-of-two images need
+/// private, zero-filled padding up to the next address mask.
+pub fn open_cartridge(path: str) -> Option<Gba> needs { Mem, std.Unsafe } {
+    let wide = std.utf16.utf8_to_utf16(path)
+    wide.push(0)
+    let file = Mem.open_read(wide, 0x80000000, 1, 0, 3, 0x80, 0)
+    if file == 0xFFFF_FFFF_FFFF_FFFF { return .None }
+    defer { let _ = Mem.close(file) }
+    let length: Vec<u64> = [0]
+    if Mem.file_size(file, mut length) == 0 { return .None }
+    let size = length[0]
+    if size < 192 || size > MAX_ROM { return .None }
+    let section = Mem.mapping(file, 0, 2, 0, 0, 0)
+    if section == 0 { return .None }
+    defer { let _ = Mem.close(section) }
+    let address = Mem.map_view(section, 4, 0, 0, size)
+    if address == 0 { return .None }
+    let data = std.ffi.MutPtr.from_raw<u8>(address)
+    let header: Vec<u8> = []
+    let i: u64 = 0
+    while i < 0x150 && i < size {
+        header.push_byte(data.read_at(i))
+        i += 1
+    }
+    if !cartridge_header_ok(path, header, size) {
+        let _ = Mem.unmap(address)
+        return .None
+    }
+    let direct = (size & (size - 1)) == 0
+    let g = allocate_machine(size, if direct { address } else { 0 })
+    if g.arena == 0 {
+        let _ = Mem.unmap(address)
+        return .None
+    }
+    if !direct {
+        i = 0
+        while i < size {
+            g.rom.write_at(i, data.read_at(i))
+            i += 1
+        }
+        let _ = Mem.unmap(address)
+    }
+    if gb_prefix_supported(header, size) { return .Some(gb_setup(g)) }
+    let kind = if direct { mapped_save(section, size) } else { detect_save(g) }
+    if kind == SAVE_NONE {
+        destroy(g)
+        return .None
+    }
+    let out = setup_save(g, kind)
+    let _ = reset(out)
+    .Some(out)
+}

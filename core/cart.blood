@@ -42,18 +42,17 @@ pub fn save_view_len(g: Gba) -> u64 { g.save_len.to_u64() }
 
 /// Finds a literal signature in the cartridge ROM.
 @overflow(wrap)
-fn rom_has(g: Gba, sig: str) -> bool needs { std.Unsafe } {
+fn rom_has(data: std.ffi.MutPtr<u8>, total: u64, sig: str) -> bool needs { std.Unsafe } {
     let n = sig.len()
-    let total = (g.rom_mask + 1).to_u64()
     if n == 0 || total < n { return false }
     let first = sig.byte(0)
     let i: u64 = 0
     while i + n <= total {
-        if g.rom.read_at(i) == first {
+        if data.read_at(i) == first {
             let j: u64 = 1
             let ok = true
             while j < n {
-                if g.rom.read_at(i + j) != sig.byte(j) { ok = false; break }
+                if data.read_at(i + j) != sig.byte(j) { ok = false; break }
                 j += 1
             }
             if ok { return true }
@@ -66,16 +65,21 @@ fn rom_has(g: Gba, sig: str) -> bool needs { std.Unsafe } {
 /// Picks the save hardware from the cartridge's library signatures.
 @overflow(wrap)
 pub fn detect_save(g: Gba) -> u32 needs { std.Unsafe } {
-    if rom_has(g, "FLASH1M_V") { return SAVE_FLASH128 }
-    if rom_has(g, "FLASH_V") { return SAVE_FLASH64 }
-    if rom_has(g, "EEPROM_V") { return SAVE_EEPROM }
-    if rom_has(g, "SRAM_V") { return SAVE_SRAM }
+    save_signature(g.rom, g.rom_mask.to_u64() + 1)
+}
+
+fn save_signature(data: std.ffi.MutPtr<u8>, len: u64) -> u32 needs { std.Unsafe } {
+    if rom_has(data, len, "FLASH1M_V") { return SAVE_FLASH128 }
+    if rom_has(data, len, "FLASH_V") { return SAVE_FLASH64 }
+    if rom_has(data, len, "EEPROM_V") { return SAVE_EEPROM }
     SAVE_SRAM
 }
 
-@overflow(wrap)
 pub fn cart_setup(g: Gba) -> Gba needs { std.Unsafe } {
-    let k = detect_save(g)
+    setup_save(g, detect_save(g))
+}
+
+fn setup_save(g: Gba, k: u32) -> Gba needs { std.Unsafe } {
     let out = g
     out.save_kind = k
     out.save_len = if k == SAVE_FLASH128 { 0x20000 } else if k == SAVE_FLASH64 { 0x10000 } else if k == SAVE_EEPROM { 0x2000 } else { 0x8000 }

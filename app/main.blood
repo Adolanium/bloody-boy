@@ -54,13 +54,10 @@ fn run_cli() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, bba.core.Mem, std.U
         let parsed = std.num.parse_u64(args[2]) ?? 60
         frames = parsed.to_u32()
     }
-    let rom = std.sys.Fs.read(path) ?? Vec.new()
-    if !bba.core.cartridge_ok(path, rom) {
+    let .Some(g) = bba.core.open_cartridge(path) else {
         std.sys.Stdio.eprintln("Unsupported or invalid cartridge: $path")
         return
     }
-    let g = bba.core.start(rom)
-    if g.arena == 0 { return }
     let si = find_arg(args, "--save-in")
     if si != 0xFFFF_FFFF_FFFF_FFFF && si + 1 < args.len() {
         let sb = std.sys.Fs.read(args[si + 1]) ?? Vec.new()
