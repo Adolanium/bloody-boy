@@ -1,5 +1,23 @@
 namespace bba.core
 
+// Each Game Pak wait state region spans 32 MiB. Keep address bit 24
+// when masking. The mapped file can end partway through a bus word.
+@inline(always)
+fn rom_byte(g: Gba, off: u32) -> u32 needs { std.Unsafe } {
+    if off < g.rom_bytes { g.rom.read_at(off.to_u64()).to_u32() } else { 0 }
+}
+
+@inline(always)
+fn rom_half(g: Gba, off: u32) -> u32 needs { std.Unsafe } {
+    if off + 2 <= g.rom_bytes { le16(g.rom, off.to_u64()) } else { rom_byte(g, off) }
+}
+
+@inline(always)
+fn rom_word(g: Gba, off: u32) -> u32 needs { std.Unsafe } {
+    if off + 4 <= g.rom_bytes { return le32(g.rom, off.to_u64()) }
+    rom_half(g, off) | (rom_half(g, off + 2) << 16)
+}
+
 @inline(always)
 @overflow(wrap)
 pub fn vram_map(off: u32) -> u64 {
@@ -20,7 +38,7 @@ pub fn read8(g: Gba, addr: u32) -> u32 needs { std.Unsafe } {
         5 => g.pal.read_at((low & 0x3FF).to_u64()).to_u32()
         6 => g.vram.read_at(vram_map(low & 0x1FFFF)).to_u32()
         7 => g.oam.read_at((low & 0x3FF).to_u64()).to_u32()
-        8 | 9 | 10 | 11 | 12 | 13 => g.rom.read_at(((low & 0x01FFFFFF) & g.rom_mask).to_u64()).to_u32()
+        8 | 9 | 10 | 11 | 12 | 13 => rom_byte(g, a & g.rom_mask)
         14 | 15 => cart_read(g, low, 1)
         _ => g.open_bus.read() & 0xFF
     }
@@ -40,7 +58,7 @@ pub fn read16(g: Gba, addr: u32) -> u32 needs { std.Unsafe } {
         5 => le16(g.pal, (low & 0x3FE).to_u64())
         6 => { let o = vram_map(low & 0x1FFFE); le16(g.vram, o) }
         7 => le16(g.oam, (low & 0x3FE).to_u64())
-        8 | 9 | 10 | 11 | 12 | 13 => { let o = (low & 0x01FFFFFE) & g.rom_mask; le16(g.rom, o.to_u64()) }
+        8 | 9 | 10 | 11 | 12 | 13 => rom_half(g, a & g.rom_mask)
         14 | 15 => cart_read(g, low & 0x1FFFE, 2)
         _ => g.open_bus.read() & 0xFFFF
     }
@@ -63,7 +81,7 @@ pub fn read32(g: Gba, addr: u32) -> u32 needs { std.Unsafe } {
         5 => le32(g.pal, (low & 0x3FC).to_u64())
         6 => { let o = vram_map(low & 0x1FFFC); le32(g.vram, o) }
         7 => le32(g.oam, (low & 0x3FC).to_u64())
-        8 | 9 | 10 | 11 | 12 | 13 => { let o = (low & 0x01FFFFFC) & g.rom_mask; le32(g.rom, o.to_u64()) }
+        8 | 9 | 10 | 11 | 12 | 13 => rom_word(g, a & g.rom_mask)
         14 | 15 => cart_read(g, low & 0x1FFFC, 4)
         _ => g.open_bus.read()
     }

@@ -189,7 +189,7 @@ pub fn gb_read(g: Gba, addr: u32) -> u32 needs { std.Unsafe } {
     if a < 0x8000 {
         let bank = if a < 16384 { 0 } else { rget(g, 13) }
         if g.mapper == 1 && (a >= 16384 || g.bg_buf.read_at(0) != 0) { bank |= rget(g, 14) << 5 }
-        return g.rom.read_at(((bank * 16384 + (a & 16383)) & g.rom_mask).to_u64()).to_u32()
+        return rom_byte(g, (bank * 16384 + (a & 16383)) & g.rom_mask)
     }
     if a < 0xA000 { return g.vram.read_at(((gb_io(g, 0x4F) & 1) * 8192 + (a & 8191)).to_u64()).to_u32() }
     if a < 0xC000 {

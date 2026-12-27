@@ -19,8 +19,8 @@ fn mapped_save(section: u64, size: u64) -> u32 needs { Mem, std.Unsafe } {
     best
 }
 
-/// Own a read-only view until destroy. Non-power-of-two images need
-/// private, zero-filled padding up to the next address mask.
+/// Own a read-only view until destroy. The bus supplies zero padding
+/// for addresses beyond the file but inside its mirroring mask.
 pub fn open_cartridge(path: str) -> Option<Gba> needs { Mem, std.Unsafe } {
     let wide = std.utf16.utf8_to_utf16(path)
     wide.push(0)
@@ -47,22 +47,13 @@ pub fn open_cartridge(path: str) -> Option<Gba> needs { Mem, std.Unsafe } {
         let _ = Mem.unmap(address)
         return .None
     }
-    let direct = (size & (size - 1)) == 0
-    let g = allocate_machine(size, if direct { address } else { 0 })
+    let g = allocate_machine(size, address)
     if g.arena == 0 {
         let _ = Mem.unmap(address)
         return .None
     }
-    if !direct {
-        i = 0
-        while i < size {
-            g.rom.write_at(i, data.read_at(i))
-            i += 1
-        }
-        let _ = Mem.unmap(address)
-    }
     if gb_prefix_supported(header, size) { return .Some(gb_setup(g)) }
-    let kind = if direct { mapped_save(section, size) } else { detect_save(g) }
+    let kind = mapped_save(section, size)
     if kind == SAVE_NONE {
         destroy(g)
         return .None

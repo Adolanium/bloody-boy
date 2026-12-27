@@ -537,3 +537,23 @@ test "header validation checks declared banks against full file length" {
     assert !cartridge_header_ok("test.gbc", image, MAX_ROM + 1)
     assert !cartridge_header_ok("test.sav", image, 65536)
 }
+
+test "Game Pak bus preserves the high bank and mirrors all three wait regions" {
+    provide { Mem, std.Unsafe } {
+        let g = allocate_machine(0x1000003, 0)
+        assert g.arena != 0
+        g.rom.write_at(0, 0xFE)
+        g.rom.write_at(0x1000000, 1)
+        g.rom.write_at(0x1000001, 2)
+        g.rom.write_at(0x1000002, 3)
+        // Poison padding to ensure partial reads never access it.
+        g.rom.write_at(0x1000003, 0xFF)
+        assert read8(g, 0x08000000) == 0xFE
+        assert read8(g, 0x09000000) == 1
+        assert read8(g, 0x09000003) == 0
+        assert read16(g, 0x0B000002) == 3
+        assert read32(g, 0x0D000000) == 0x030201
+        assert read32(g, 0x09FFFFFC) == 0
+        destroy(g)
+    }
+}

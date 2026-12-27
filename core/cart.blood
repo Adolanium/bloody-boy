@@ -65,7 +65,7 @@ fn rom_has(data: std.ffi.MutPtr<u8>, total: u64, sig: str) -> bool needs { std.U
 /// Picks the save hardware from the cartridge's library signatures.
 @overflow(wrap)
 pub fn detect_save(g: Gba) -> u32 needs { std.Unsafe } {
-    save_signature(g.rom, g.rom_mask.to_u64() + 1)
+    save_signature(g.rom, g.rom_bytes.to_u64())
 }
 
 fn save_signature(data: std.ffi.MutPtr<u8>, len: u64) -> u32 needs { std.Unsafe } {

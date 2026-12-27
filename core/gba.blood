@@ -89,6 +89,7 @@ pub struct Gba {
     pub mapper: u32
     pub rom_view: u64 // owned read-only mapping, or zero for arena storage
     pub rom_mask: u32
+    pub rom_bytes: u32
     pub save_kind: u32
     pub save_len: u32
     pub audio_cap: u32
@@ -177,6 +178,7 @@ fn allocate_machine(size: u64, view_addr: u64) -> Gba needs { Mem, std.Unsafe } 
         mapper: 0
         rom_view: view_addr
         rom_mask: (span - 1).to_u32()
+        rom_bytes: size.to_u32()
         save_kind: SAVE_NONE
         save_len: 0
         audio_cap: AUDIO_CAP
