@@ -4,8 +4,8 @@
 </p>
 
 <p align="center">
-  <strong>Three generations of Game Boy on Windows, written in Blood.</strong><br>
-  Drop in a cartridge, pick up your save, and hold <kbd>Space</kbd> to fast-forward.
+  <strong>A portable Game Boy, Game Boy Color and Game Boy Advance emulator for Windows.</strong><br>
+  Written in <a href="https://github.com/anomalyco/blood">Blood</a>. One executable, no installer.
 </p>
 
 <p align="center">
@@ -41,16 +41,16 @@
 <a name="quick-start"></a>
 <h2 align="center">Quick start</h2>
 
-<p align="center">
-  Copy <strong>Bloody Boy.exe</strong> anywhere on Windows and choose an uncompressed ROM.<br>
-  No installer, companion DLLs, Blood toolchain, or separate Visual C++ runtime required.<br>
-  To switch games, drag a file onto the window or press <kbd>Ctrl</kbd> + <kbd>O</kbd>.
-</p>
+1. Download [Bloody-Boy.exe](https://github.com/Adolanium/bloody-boy/releases/latest/download/Bloody-Boy.exe) and run it on 64-bit Windows. You can also build from source below.
+2. Choose an uncompressed cartridge file in the picker. Cancel to see the welcome screen, then press <kbd>Enter</kbd> to reopen the picker.
+3. Use the arrow keys to move, <kbd>Z</kbd> and <kbd>X</kbd> for A and B, and <kbd>Enter</kbd> for Start. Hold <kbd>Space</kbd> to fast-forward.
+
+To switch cartridges, drop a file onto the window or press <kbd>Ctrl</kbd> + <kbd>O</kbd>. Keep the cartridge folder writable so Bloody Boy can store saves alongside each file. No games are bundled.
 
 <details>
 <summary><strong>Build from source on Windows</strong></summary>
 
-For development, install the Blood toolchain, Clang 16 or newer with `llvm-objdump`, and the MSVC static runtime libraries. The build links the runtime into the executable and checks its imports. Run the following in PowerShell to build and launch the Windows app with its embedded icon.
+Use [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25), Clang 16 or newer with `llvm-objdump`, the MSVC x64 static runtime libraries and the Windows SDK. Run these commands in a PowerShell environment where the tools and libraries are available. The build script checks for dynamic CRT imports and embeds the app icon, manifest and license notices.
 
 ```powershell
 git clone https://github.com/Adolanium/bloody-boy.git
@@ -72,7 +72,7 @@ To launch a game directly, pass the ROM path as the first argument.
 
 <p align="center">
   <img src="assets/welcome.png" width="620" alt="Bloody Boy start screen with the cartridge picker and drag-and-drop shortcut"><br>
-  Cancel the initial file picker to see this screen. Press <kbd>Enter</kbd> to reopen it.
+  Select <strong>Open cartridge</strong> or drag a file onto the window.
 </p>
 
 </details>
@@ -80,7 +80,7 @@ To launch a game directly, pass the ROM path as the first argument.
 <details>
 <summary><strong>Find your saves</strong></summary>
 
-Bloody Boy loads the matching `.sav` beside each ROM. It checks for changes about once a second and writes pending saves when you switch games or exit. Keep the folder writable. Give each cartridge a distinct filename before the extension so two games never share a save.
+Bloody Boy loads the matching `.sav` beside each ROM. It checks for changes about once a second and writes pending saves when you switch games or exit. Give each cartridge a distinct filename before the extension so two games never share a save.
 
 </details>
 
@@ -100,6 +100,8 @@ Bloody Boy loads the matching `.sav` beside each ROM. It checks for changes abou
 | **Shortcuts** | Fast-forward, pause, reset, speed cycle, mute, fullscreen, scaling, and volume keys |
 
 </div>
+
+**Display scaling** defaults to whole-number multiples of the original resolution. Press <kbd>I</kbd> to switch to **Fit window**. Both modes preserve the aspect ratio. For a borderless play area, match the window’s content area to the cartridge’s aspect ratio (3:2 for Advance, 10:9 for Game Boy and Color).
 
 **Appearance** starts in light mode. Choose **Settings → Dark mode** or check **Use dark mode** in Playback and click **OK**. The start screen, title bar, menus and preferences use the selected theme. Windows manages the file picker and system message boxes.
 
@@ -157,14 +159,20 @@ GBA EEPROM support is incomplete. Keep backups of your saves.</p>
 
 </div>
 
+The [cartridge loader](core/loader.blood) maps each image read-only and scans for save types in 1 MiB chunks with an eight-byte overlap. The [file picker](gui/picker.blood) normally runs in a short-lived process so Windows can release its shell extensions when you close the dialog.
+
 <details>
 <summary><strong>Run tests and capture a frame</strong></summary>
+
+The loader checks use Python 3 and generate temporary test files. The final command uses your own cartridge and writes the last frame to the build directory.
 
 ```powershell
 blood test bba.core --dev
 blood test bba.gui --dev
+New-Item -ItemType Directory -Force build | Out-Null
 blood build bba.app.main --release -o build/bba_rel.exe
-.\build\bba_rel.exe --headless "C:\Games\My Game.gba" 600 --ppm frame.ppm
+python tools/test-loader.py build/bba_rel.exe
+.\build\bba_rel.exe --headless "C:\Games\My Game.gba" 600 --ppm build/frame.ppm
 ```
 
 Use `--key 300 8 6` to press Start for six frames beginning at frame 300. Add `--wav audio.wav` to capture raw samples, `--wav-from 100` to skip the first 100 frames, or `--playback` to include filtering and limiting before volume adjustment. Audio capture keeps the entire clip in memory.

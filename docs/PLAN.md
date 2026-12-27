@@ -1,16 +1,9 @@
-# Bloody Boy — living checklist
+# Bloody Boy development checklist
 
-Goal: a native, Windows-first Game Boy Advance emulator written in Blood, with a frontend that lets a
-player open a ROM, play immediately, save, and fast-forward hard.
+Bloody Boy runs Game Boy, Game Boy Color and Game Boy Advance cartridges on Windows.
+See the [README](../README.md) for setup and controls.
 
-## Phase 1 — Reference analysis
-
-- [x] Static reference facts recorded from the reference executable with REA (PE identity, imports, strings).
-- [x] Public hardware documentation collected (GBATEK mirror for internal reference only).
-- [ ] Deeper decompiler pass on the reference binary (optional; hardware docs are the primary reference).
-- [x] Architecture note written from independent hardware knowledge (docs/architecture.md).
-
-## Phase 2 — Core (GBA first)
+## Game Boy Advance core
 
 ### CPU (ARM7TDMI)
 - [x] ARM instruction set: data processing, shifts, flags, PSR transfers, multiply/long multiply, swap,
@@ -55,12 +48,13 @@ player open a ROM, play immediately, save, and fast-forward hard.
 ### Cartridge / persistence
 - [x] ROM loading, power-of-two mirror masking, header save-type signature detection.
 - [x] Save image load/erase/dirty tracking API for the frontend.
-- [ ] Write-back trigger policy and save file naming in the frontend.
+- [x] Read-only cartridge mapping with bounded save detection and safe handling of odd file sizes.
 
-## Phase 3 — Frontend (native Windows, `gui/` -> `Bloody Boy.exe`)
+## Windows frontend
 
 - [x] Win32 window, message loop, keyboard input mapping (Z=A, X=B, Backspace=Select, Enter=Start,
       arrows=D-pad, S=R, A=L).
+- [x] Short-lived picker process to release Explorer extensions when the dialog closes.
 - [x] Native GB/GBC/GBA picker, start screen, drag and drop, command-line cartridge path and Unicode save paths.
 - [x] DIB/GDI presentation (`StretchDIBits`) with integer scaling (toggle with I), resizing, fullscreen
       (F11 / Alt+Enter / Esc to leave).
@@ -69,7 +63,7 @@ player open a ROM, play immediately, save, and fast-forward hard.
 - [x] Pause/resume (P), reset (F5), open ROM (Ctrl+O), mute cycle (M: auto/on/off).
 - [x] Fast-forward: Tab cycles 1x/2x/4x/8x/unlimited; hold Space for unlimited; automatic mute during
       fast-forward (auto mode) with opt-out (Mute off).
-- [x] Persistent saves: `.sav` next to the ROM auto-loaded on open, written back when dirty (1 s debounce)
+- [x] Persistent saves: `.sav` next to the ROM auto-loaded on open, written back when dirty (checked about once per second)
       and on exit.
 - [ ] Dynamic audio rate control / underrun tuning (currently best-effort buffering).
 - [x] Native File, Emulation, View, Settings and Help menus with keyboard shortcuts, checked choices and app volume in 10% steps.
@@ -77,7 +71,7 @@ player open a ROM, play immediately, save, and fast-forward hard.
 - [x] Optional dark title bar, menus, start screen and settings. Separate Emulation menu targets for base and fast-forward speed.
 - [ ] Gamepad and save states (out of scope for now).
 
-## Phase 4 — Game Boy / Game Boy Color
+## Game Boy and Game Boy Color
 
 - [x] SM83 instruction decoder, interrupts, timers, joypad, color speed switch and banked RAM.
 - [x] DMG/CGB background, window, sprite priorities, palettes, OAM and VRAM DMA.

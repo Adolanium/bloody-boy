@@ -1,4 +1,5 @@
 import subprocess, sys, time, os, ctypes, ctypes.wintypes as wt
+from pathlib import Path
 from PIL import ImageGrab
 
 user32 = ctypes.windll.user32
@@ -29,7 +30,11 @@ def shot(name):
     r = wt.RECT()
     user32.GetWindowRect(hwnd, ctypes.byref(r))
     img = ImageGrab.grab(bbox=(r.left, r.top, r.right, r.bottom))
-    out = r'E:\Dev\BBA\analysis\%s.png' % name
+    if not name or not all(c.isalnum() or c in '-_' for c in name):
+        sys.exit('Use a simple output name without directories.')
+    folder = Path(__file__).resolve().parents[1] / 'analysis'
+    folder.mkdir(exist_ok=True)
+    out = folder / (name + '.png')
     img.save(out)
     print('shot', out, img.size)
 

@@ -16,7 +16,7 @@ The [Windows build](../tools/build-windows.ps1) embeds the project license and t
 
 ### Build inputs
 
-The notice set comes from [Blood v0.0.19](https://github.com/anomalyco/blood/tree/2d107f137191b2c89b36998034017627a48fbf34). Refresh it when changing toolchain versions or linking additional packages. Review the exact release toolchain and retain its license records.
+The three files in [notices](../notices/) match the Windows distribution of [Blood v0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25). Refresh them when changing toolchain versions or linking additional packages. Review the exact release toolchain and retain its license records.
 
 The Microsoft libraries are `libcmt.lib`, `libvcruntime.lib` and `libucrt.lib`. Use a properly licensed build environment. Review the applicable Visual Studio and Windows SDK terms for the release channel, including any pass-through or end-user conditions. See [Microsoft's CRT library guide](https://learn.microsoft.com/en-us/cpp/c-runtime-library/crt-library-features) and [Visual Studio redistribution list](https://learn.microsoft.com/en-us/visualstudio/releases/2026/redistribution). A list of redistributable DLLs alone does not establish rights for every static library.
 

@@ -75,7 +75,7 @@ public static class BbaResources {
         if ([string]::IsNullOrWhiteSpace($body)) { throw "Empty notice file $file" }
         "=== $file ===`r`n$body"
     }
-    $notices = [Text.Encoding]::UTF8.GetBytes("Bloody Boy and Blood v0.0.19 license notices`r`n`r`n" + ($parts -join "`r`n`r`n"))
+    $notices = [Text.Encoding]::UTF8.GetBytes("Bloody Boy and Blood license notices`r`n`r`n" + ($parts -join "`r`n`r`n"))
     $handle=[BbaResources]::BeginUpdateResource($executable,$false)
     if (!$handle) {throw 'Cannot update executable resources'}
     $discard=$true

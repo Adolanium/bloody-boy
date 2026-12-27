@@ -23,3 +23,11 @@
 /analysis/
 /.blood/
 gui/.blood/
+
+# Local development and frame captures
+__pycache__/
+*.py[cod]
+*.ppm
+*.wav
+*.mp4
+*.settings
