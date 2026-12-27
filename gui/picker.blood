@@ -1,0 +1,79 @@
+namespace bba.gui
+
+// Explorer extensions stay loaded for the lifetime of their host. Run
+// the common dialog in a short-lived instance of this same executable.
+// Only the anonymous page is inherited. It holds the owner HWND at 0
+// and the selected UTF-16 path at 16. Empty path means cancellation.
+fn picker_child(m: std.ffi.MutPtr<u8>, st: u64, section: u64) -> u8 needs { bba.core.Mem, C32, std.Unsafe } {
+    if section == 0 { return 1 }
+    let page = bba.core.Mem.map_view(section, 2, 0, 0, 4096)
+    if page == 0 { return 1 }
+    defer { let _ = bba.core.Mem.unmap(page); let _ = bba.core.Mem.close(section) }
+    let shared = std.ffi.MutPtr.from_raw<u8>(page)
+    mw64(m, ST_HWND, mr64(shared, 0))
+    if !native_dialog(m, st, page + 16) { mw16(shared, 16, 0) }
+    0
+}
+
+fn isolated_dialog(m: std.ffi.MutPtr<u8>) -> Option<str> needs { K32, U32, bba.core.Mem, std.Unsafe } {
+    // Zeroed x64 Win32 scratch. SECURITY_ATTRIBUTES at 0, size at 24,
+    // inherited handle at 32, STARTUPINFOEX at 48, PROCESS_INFORMATION
+    // at 160, exit code at 184, MSG at 192, command line at 256.
+    let temp = K32.VirtualAlloc(0, 8192 + 65536, 0x3000, 4)
+    if temp == 0 { return .None }
+    defer { let _ = K32.VirtualFree(temp, 0, 0x8000) }
+    let buf = std.ffi.MutPtr.from_raw<u8>(temp)
+    let exe = temp + 8192
+    let len = K32.GetModuleFileNameW(0, exe, 32768)
+    if len == 0 || len >= 32768 { return .None }
+    mw32(buf, 0, 24)
+    mw32(buf, 16, 1)
+    let section = bba.core.Mem.mapping(0xFFFF_FFFF_FFFF_FFFF, temp, 4, 0, 4096, 0)
+    if section == 0 { return .None }
+    defer { let _ = bba.core.Mem.close(section) }
+    let page = bba.core.Mem.map_view(section, 2, 0, 0, 4096)
+    if page == 0 { return .None }
+    defer { let _ = bba.core.Mem.unmap(page) }
+    let shared = std.ffi.MutPtr.from_raw<u8>(page)
+    mw64(shared, 0, mr64(m, ST_HWND))
+
+    let attrs = temp + 4096
+    let _ = K32.InitializeProcThreadAttributeList(0, 1, 0, temp + 24)
+    if mr64(buf, 24) > 4096 || K32.InitializeProcThreadAttributeList(attrs, 1, 0, temp + 24) == 0 { return .None }
+    defer { K32.DeleteProcThreadAttributeList(attrs) }
+    mw64(buf, 32, section)
+    // PROC_THREAD_ATTRIBUTE_HANDLE_LIST
+    if K32.UpdateProcThreadAttribute(attrs, 0, 0x20002, temp + 32, 8, 0, 0) == 0 { return .None }
+    mw32(buf, 48, 112)
+    mw64(buf, 152, attrs)
+    wstr(buf, 256, "BloodyBoy --internal-picker $section")
+    if K32.CreateProcessW(exe, temp + 256, 0, 0, 1, 0x08080000, 0, 0, temp + 48, temp + 160) == 0 { return .None }
+    let process = mr64(buf, 160)
+    let _ = bba.core.Mem.close(mr64(buf, 168))
+    defer { let _ = bba.core.Mem.close(process) }
+
+    // The modal dialog sends synchronous messages to its owner.
+    let msg = temp + 192
+    while true {
+        let wait = U32.MsgWaitForMultipleObjects(1, temp + 160, 0, 0xFFFFFFFF, 0x04FF)
+        if wait == 0 { break }
+        if wait != 1 { return .Some("") }
+        while U32.PeekMessageW(msg, 0, 0, 0, 1) != 0 {
+            if mr32(buf, 200) == 0x12 { mw32(m, ST_RUN, 0) }
+            let _ = U32.TranslateMessage(msg)
+            let _ = U32.DispatchMessageW(msg)
+        }
+    }
+    if K32.GetExitCodeProcess(process, temp + 184) == 0 || mr32(buf, 184) != 0 {
+        // An extension can fail before Windows re-enables the owner.
+        let _ = U32.EnableWindow(mr64(m, ST_HWND), 1)
+        return .None
+    }
+    .Some(selected_path(shared, 16))
+}
+
+fn open_dialog(m: std.ffi.MutPtr<u8>, st: u64) -> str needs { K32, U32, C32, bba.core.Mem, std.Unsafe } {
+    // Locked-down hosts can prevent child creation. Keep Open usable.
+    if isolated_dialog(m) is .Some(path) { return path }
+    if native_dialog(m, st, st + OFF_FILEBUF) { selected_path(m, OFF_FILEBUF) } else { "" }
+}

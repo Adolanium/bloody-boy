@@ -5,6 +5,9 @@ Package {
     deps: [Dep { name: "bba.core", source: .Path { path: "../core" }, allow_ffi: true }]
     ffi: Ffi {
         symbols: [
+            "GetModuleFileNameW", "InitializeProcThreadAttributeList",
+            "UpdateProcThreadAttribute", "DeleteProcThreadAttributeList",
+            "CreateProcessW", "GetExitCodeProcess", "MsgWaitForMultipleObjects",
             "GetModuleHandleW", "GetEnvironmentVariableW", "MapVirtualKeyW", "GetKeyNameTextW",
             "bba_settings_proc",
             "CreateDialogIndirectParamW",

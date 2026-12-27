@@ -6,6 +6,12 @@ namespace bba.gui
 // ---------------------------------------------------------------------------
 
 pub extern service K32 {
+    fn GetModuleFileNameW(module: u64, dst: u64, count: u32) -> u32 = "GetModuleFileNameW"
+    fn InitializeProcThreadAttributeList(attrs: u64, count: u32, flags: u32, size: u64) -> i32 = "InitializeProcThreadAttributeList"
+    fn UpdateProcThreadAttribute(attrs: u64, flags: u32, key: u64, value: u64, bytes: u64, old: u64, size: u64) -> i32 = "UpdateProcThreadAttribute"
+    fn DeleteProcThreadAttributeList(attrs: u64) = "DeleteProcThreadAttributeList"
+    fn CreateProcessW(exe: u64, cmd: u64, psa: u64, tsa: u64, inherit: i32, flags: u32, env: u64, cwd: u64, si: u64, pi: u64) -> i32 = "CreateProcessW"
+    fn GetExitCodeProcess(process: u64, dst: u64) -> i32 = "GetExitCodeProcess"
     fn GetEnvironmentVariableW(name: u64, buf: u64, size: u32) -> u32 = "GetEnvironmentVariableW"
     fn GetModuleHandleW(name: u64) -> u64 = "GetModuleHandleW"
     fn VirtualAlloc(at: u64, bytes: u64, kind: u32, protect: u32) -> u64 = "VirtualAlloc"
@@ -13,6 +19,7 @@ pub extern service K32 {
 }
 
 pub extern service U32 {
+    fn MsgWaitForMultipleObjects(count: u32, handles: u64, all: i32, ms: u32, mask: u32) -> u32 = "MsgWaitForMultipleObjects"
     fn MapVirtualKeyW(vk: u32, mode: u32) -> u32 = "MapVirtualKeyW"
     fn GetKeyNameTextW(lp: i32, buf: u64, len: i32) -> i32 = "GetKeyNameTextW"
     fn CreateDialogIndirectParamW(inst: u64, template: u64, parent: u64, callback: u64, param: u64) -> u64 = "CreateDialogIndirectParamW"
@@ -656,21 +663,19 @@ fn save_write(g: bba.core.Gba, sav_path: str) -> bool needs { std.sys.Fs, std.Un
     true
 }
 
-fn open_dialog(m: std.ffi.MutPtr<u8>, st: u64) -> str needs { U32, C32, std.Unsafe } {
+fn native_dialog(m: std.ffi.MutPtr<u8>, st: u64, destination: u64) -> bool needs { C32, std.Unsafe } {
     let ofn = OFF_OFN
-    let fbuf = OFF_FILEBUF
     let i: u64 = 0
     while i < 152 { m.write_at(ofn + i, 0); i += 1 }
-    mw16(m, fbuf, 0)
+    mw16(std.ffi.MutPtr.from_raw<u8>(destination), 0, 0)
     mw32(m, ofn + 0, 152)
     mw64(m, ofn + 8, mr64(m, ST_HWND))
     mw64(m, ofn + 24, st + OFF_FILTER)
-    mw64(m, ofn + 48, st + fbuf)
+    mw64(m, ofn + 48, destination)
     mw32(m, ofn + 56, 1024)
     mw64(m, ofn + 88, st + OFF_DLGTITLE)
     mw32(m, ofn + 96, 0x180C) // OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY
-    if C32.GetOpenFileNameW(st + ofn) == 0 { return "" }
-    selected_path(m, fbuf)
+    C32.GetOpenFileNameW(st + ofn) != 0
 }
 
 fn init_ui(m: std.ffi.MutPtr<u8>, st: u64) needs { K32, U32, std.Unsafe } {
@@ -720,6 +725,12 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
     let m = std.ffi.MutPtr.from_raw<u8>(st)
     let _ = U32.SetProcessDPIAware()
     init_ui(m, st)
+    let args = std.os.args()
+    if args.len() == 2 && args[0] == "--internal-picker" {
+        let code = picker_child(m, st, std.num.parse_u64(args[1]) ?? 0)
+        let _ = K32.VirtualFree(st, 0, 0x8000)
+        return code
+    }
     let _ = U32.RegisterClassExW(st + OFF_WC)
     let hwnd = U32.CreateWindowExW(0, st + OFF_CLS, st + OFF_TITLE, 0x10CF_0000, 100, 100, 760, 560, 0, 0, K32.GetModuleHandleW(0), 0)
     if hwnd == 0 {
@@ -743,7 +754,6 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
     let _ = U32.UpdateWindow(hwnd)
 
     // Pick the ROM: command line first, otherwise the native open dialog.
-    let args = std.os.args()
     let rom_path: str = if args.len() > 0 { args[0].clone() } else { home_open(m, st, prefs) }
     if rom_path.len() == 0 {
         let _ = U32.DestroyWindow(hwnd)

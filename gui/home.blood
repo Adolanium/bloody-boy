@@ -63,7 +63,7 @@ fn home_paint(m: std.ffi.MutPtr<u8>, hwnd: u64) needs { G32, U32, std.Unsafe } {
 
 // Keep the picker available immediately. Cancelling returns to a quiet,
 // event-driven start screen instead of quitting or spinning the emulation loop.
-fn home_open(m: std.ffi.MutPtr<u8>, st: u64, prefs: str) -> str needs { std.sys.Fs, U32, G32, C32, std.Unsafe } {
+fn home_open(m: std.ffi.MutPtr<u8>, st: u64, prefs: str) -> str needs { std.sys.Fs, U32, G32, C32, K32, bba.core.Mem, std.Unsafe } {
     let hwnd = mr64(m, ST_HWND)
     mw32(m, ST_HOME, 1)
     home_paint(m, hwnd)
