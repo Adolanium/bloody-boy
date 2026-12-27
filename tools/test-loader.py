@@ -214,4 +214,138 @@ with tempfile.TemporaryDirectory() as tmp:
         zbytes = zout.read_bytes()
         assert len(zbytes) == 512 and zbytes[40:48] == bytes.fromhex("a1b2c3d4e5f60718"), mode_name
 
-    print("All twelve loader, EEPROM and ZIP integration cases passed.")
+    # Two-process TCP loopback Link Cable tests: GB/GBC serial + GBA 16-bit Multi-Player!
+    def build_gb_link_rom(is_master: bool, send_byte: int) -> bytes:
+        rom = bytearray(65536)
+        rom[0x100:0x103] = bytes([0xC3, 0x50, 0x01]) # jp 0x0150
+        rom[0x143] = 0x80 # CGB
+        rom[0x147] = 0x03 # MBC1+RAM+BATTERY
+        rom[0x148] = 0x01 # 64 KiB
+        rom[0x149] = 0x02 # 8 KiB SRAM
+        chk = 0
+        for i in range(0x134, 0x14D):
+            chk = (chk - rom[i] - 1) & 0xFF
+        rom[0x14D] = chk
+        code = bytearray([0x3E, 0x0A, 0xEA, 0x00, 0x00]) # ld a, 0x0A; ld (0x0000), a
+        if is_master:
+            # Wait 10 VBlanks for client TCP handshake & SC=0x80 arm.
+            code += bytes([
+                0x06, 0x0A,             # ld b, 10
+                0xF0, 0x44, 0xFE, 0x90, 0x20, 0xFA, # wait LY == 144
+                0xF0, 0x44, 0xFE, 0x90, 0x28, 0xFA, # wait LY != 144
+                0x05, 0x20, 0xF1,       # dec b; jr nz, -15
+            ])
+        code += bytes([
+            0x3E, 0x00, 0xE0, 0x0F,                 # ldh (IF), 0
+            0x3E, send_byte & 0xFF, 0xE0, 0x01,     # ldh (SB), send_byte
+            0x3E, 0x81 if is_master else 0x80, 0xE0, 0x02, # ldh (SC), 0x81/0x80
+            0xF0, 0x02, 0xCB, 0x7F, 0x20, 0xFA,     # poll SC bit 7
+            0xF0, 0x01, 0xEA, 0x00, 0xA0,           # ld (0xA000), SB
+            0xF0, 0x0F, 0xEA, 0x01, 0xA0,           # ld (0xA001), IF
+            0x18, 0xFE,                             # jr $
+        ])
+        rom[0x150:0x150 + len(code)] = code
+        return bytes(rom)
+
+    def build_gba_link_rom(is_master: bool, send_word: int) -> bytes:
+        # ARM7TDMI GBA Multi-Player 16-bit link test; stores SIOMULTI0, SIOMULTI1, IF, SIOCNT into SRAM (0x0E000000).
+        rom = bytearray(0x400)
+        pb = 0x100
+        pool = [0x04000000, 0x0E000000, send_word & 0xFFFF, 0x6000, 0x6080]
+        lit = lambda rn, idx, pc: 0xE59F0000 | (rn << 12) | ((pb + idx * 4) - (pc + 8))
+        insns = []
+        pc = lambda: len(insns) * 4
+        insns.append(lit(0, 0, pc()))           # r0 = 0x04000000 (IO)
+        insns.append(lit(1, 1, pc()))           # r1 = 0x0E000000 (SRAM)
+        insns.append(0xE3A02000)                # r2 = 0
+        insns.append(0xE1C02DB4)                # strh r2, [r0, #0x134] (RCNT = 0)
+        insns.append(lit(2, 2, pc()))           # r2 = send_word
+        insns.append(0xE1C02CB0 + 0xA)          # strh r2, [r0, #0x12A] (SIOMLT_SEND)
+        insns.append(lit(2, 3, pc()))           # r2 = 0x6000 (Multi + IRQ)
+        insns.append(0xE1C02C88 + 0x30)         # -> fix encoding via helper below!
+        # Let's use explicit verified ARM strh/ldrh/strb encodings with base r4 = 0x04000120:
+        insns = []
+        pool = [0x04000120, 0x04000006, 0x04000202, 0x0E000000, send_word & 0xFFFF, 0x6000, 0x6080]
+        insns.append(lit(4, 0, pc()))           # r4 = 0x04000120 (SIO base)
+        insns.append(lit(5, 1, pc()))           # r5 = 0x04000006 (VCOUNT)
+        insns.append(lit(6, 2, pc()))           # r6 = 0x04000202 (IF)
+        insns.append(lit(7, 3, pc()))           # r7 = 0x0E000000 (SRAM)
+        insns.append(0xE3A02000)                # mov r2, #0
+        insns.append(0xE1C421B4)                # strh r2, [r4, #0x14] (RCNT=0)
+        insns.append(0xE3A02080)                # mov r2, #0x80
+        insns.append(0xE1C620B0)                # strh r2, [r6] (ack Serial IF)
+        insns.append(lit(2, 4, pc()))           # r2 = send_word
+        insns.append(0xE1C420BA)                # strh r2, [r4, #0x0A] (SIOMLT_SEND)
+        insns.append(lit(2, 5, pc()))           # r2 = 0x6000
+        insns.append(0xE1C420B8)                # strh r2, [r4, #0x08] (SIOCNT = 0x6000)
+        if is_master:
+            insns.append(0xE3A0300A)            # mov r3, #10 (wait 10 VBlanks)
+            w1 = len(insns)
+            insns.append(0xE1D520B0)            # ldrh r2, [r5] (VCOUNT)
+            insns.append(0xE35200A0)            # cmp r2, #160
+            insns.append(0x1A000000 | ((w1 - len(insns) - 2) & 0xFFFFFF)) # bne w1
+            w2 = len(insns)
+            insns.append(0xE1D520B0)            # ldrh r2, [r5]
+            insns.append(0xE35200A0)            # cmp r2, #160
+            insns.append(0x0A000000 | ((w2 - len(insns) - 2) & 0xFFFFFF)) # beq w2
+            insns.append(0xE2533001)            # subs r3, r3, #1
+            insns.append(0x1A000000 | ((w1 - len(insns) - 2) & 0xFFFFFF)) # bne w1
+            insns.append(lit(2, 6, pc()))       # r2 = 0x6080 (Start!)
+            insns.append(0xE1C420B8)            # strh r2, [r4, #0x08]
+        # Wait for Serial IRQ flag (IF bit 7 = 0x80) on BOTH master and slave!
+        wp = len(insns)
+        insns.append(0xE1D620B0)                # ldrh r2, [r6] (IF)
+        insns.append(0xE3120080)                # tst r2, #0x80
+        insns.append(0x0A000000 | ((wp - len(insns) - 2) & 0xFFFFFF)) # beq wp
+        # Store SIOMULTI0 (bytes 0..1), SIOMULTI1 (bytes 2..3), SIOCNT (bytes 4..5) into SRAM!
+        insns.append(0xE1D420B0)                # ldrh r2, [r4, #0] (SIOMULTI0)
+        insns.append(0xE5C72000)                # strb r2, [r7, #0]
+        insns.append(0xE1A02422)                # mov r2, r2, lsr #8
+        insns.append(0xE5C72001)                # strb r2, [r7, #1]
+        insns.append(0xE1D420B2)                # ldrh r2, [r4, #2] (SIOMULTI1)
+        insns.append(0xE5C72002)                # strb r2, [r7, #2]
+        insns.append(0xE1A02422)                # mov r2, r2, lsr #8
+        insns.append(0xE5C72003)                # strb r2, [r7, #3]
+        insns.append(0xE1D420B8)                # ldrh r2, [r4, #8] (SIOCNT)
+        insns.append(0xE5C72004)                # strb r2, [r7, #4]
+        insns.append(0xEAFFFFFE)                # b .
+        for idx, w in enumerate(insns):
+            struct.pack_into("<I", rom, idx * 4, w)
+        for idx, w in enumerate(pool):
+            struct.pack_into("<I", rom, pb + idx * 4, w)
+        return bytes(rom)
+
+    import time as _time
+    # 13. Two-process GB/GBC TCP loopback link cable test
+    gb_h_rom = folder / "gb_host.gbc"; gb_c_rom = folder / "gb_client.gbc"
+    gb_h_sav = folder / "gb_host.sav"; gb_c_sav = folder / "gb_client.sav"
+    gb_h_rom.write_bytes(build_gb_link_rom(True, 0xA5))
+    gb_c_rom.write_bytes(build_gb_link_rom(False, 0x5A))
+    ph = subprocess.Popen([exe, "--headless", str(gb_h_rom), "45", "--link-host", "42952", "--save-out", str(gb_h_sav)],
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    _time.sleep(0.08)
+    pc_p = subprocess.Popen([exe, "--headless", str(gb_c_rom), "45", "--link-connect", "42952", "--save-out", str(gb_c_sav)],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert ph.wait(timeout=20) == 0 and pc_p.wait(timeout=20) == 0
+    hs = gb_h_sav.read_bytes(); cs = gb_c_sav.read_bytes()
+    assert hs[0] == 0x5A and (hs[1] & 8) != 0, f"GB link host failed: {hs[:4]!r}"
+    assert cs[0] == 0xA5 and (cs[1] & 8) != 0, f"GB link client failed: {cs[:4]!r}"
+
+    # 14. Two-process GBA 16-bit Multi-Player TCP loopback link cable test
+    gba_h_rom = folder / "gba_host.gba"; gba_c_rom = folder / "gba_client.gba"
+    gba_h_sav = folder / "gba_host.sav"; gba_c_sav = folder / "gba_client.sav"
+    gba_h_rom.write_bytes(build_gba_link_rom(True, 0x1234))
+    gba_c_rom.write_bytes(build_gba_link_rom(False, 0xBEEF))
+    ph = subprocess.Popen([exe, "--headless", str(gba_h_rom), "45", "--link-host", "42953", "--save-out", str(gba_h_sav)],
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    _time.sleep(0.08)
+    pc_p = subprocess.Popen([exe, "--headless", str(gba_c_rom), "45", "--link-connect", "42953", "--save-out", str(gba_c_sav)],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert ph.wait(timeout=20) == 0 and pc_p.wait(timeout=20) == 0
+    hs = gba_h_sav.read_bytes(); cs = gba_c_sav.read_bytes()
+    h0, h1 = struct.unpack_from("<HH", hs, 0)
+    c0, c1 = struct.unpack_from("<HH", cs, 0)
+    assert h0 == 0x1234 and h1 == 0xBEEF, f"GBA link host failed: {hex(h0)} {hex(h1)}"
+    assert c0 == 0x1234 and c1 == 0xBEEF and (cs[4] & 0x3C) == 0x1C, f"GBA link client failed: {hex(c0)} {hex(c1)} sc={hex(cs[4])}"
+
+    print("All fourteen loader, EEPROM, ZIP and two-process TCP link integration cases passed.")

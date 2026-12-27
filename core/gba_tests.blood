@@ -1190,3 +1190,69 @@ test "GBA tilt sensor, Boktai solar sensor, and WarioWare gyro/rumble respond to
         destroy(gg)
     }
 }
+
+test "GBA SIO Multi-Player and Normal modes exchange over link cable and WinSock2 TCP loopback" {
+    provide { Mem, Net, std.Unsafe } {
+        assert parse_ipv4("127.0.0.1") == LINK_LOOPBACK_BE
+        assert parse_ipv4("192.168.1.42") == 0x2A01_A8C0
+        assert parse_ipv4("not.an.ip") == 0
+
+        let p0 = start(tiny_rom())
+        let p1 = start(tiny_rom())
+        sio_set_topology(p0, true, 0, 2)
+        sio_set_topology(p1, true, 1, 2)
+
+        // Multi-Player 16-bit in-memory pair test:
+        io_write16(p0, R_RCNT, 0)
+        io_write16(p1, R_RCNT, 0)
+        io_write16(p0, R_SIOMLT_SEND, 0x1234)
+        io_write16(p1, R_SIOMLT_SEND, 0xBEEF)
+        io_write16(p1, R_SIOCNT, 0x6000) // Multi + IRQ
+        io_write16(p0, R_SIOCNT, 0x6080) // Multi + IRQ + Start
+        assert (io_read16(p0, R_SIOCNT) & 0x3C) == 0x08 // ID=0, SI=0, SD=1
+        assert (io_read16(p1, R_SIOCNT) & 0x3C) == 0x1C // ID=1, SI=1, SD=1
+        assert sio_link_pair(p0, p1)
+        assert io_read16(p0, R_SIOMULTI0) == 0x1234 && io_read16(p0, R_SIOMULTI0 + 2) == 0xBEEF
+        assert io_read16(p1, R_SIOMULTI0) == 0x1234 && io_read16(p1, R_SIOMULTI0 + 2) == 0xBEEF
+        assert (io_read16(p0, R_IF) & 0x80) != 0 && (io_read16(p1, R_IF) & 0x80) != 0
+
+        // Normal 32-bit in-memory pair test:
+        io_write16(p0, R_IF, 0x80); io_write16(p1, R_IF, 0x80)
+        io_write32(p0, R_SIOMULTI0, 0xCAFE_BABE)
+        io_write32(p1, R_SIOMULTI0, 0x1122_3344)
+        io_write16(p1, R_SIOCNT, 0x5080) // Normal 32-bit slave + IRQ
+        io_write16(p0, R_SIOCNT, 0x5081) // Normal 32-bit master + IRQ + Start
+        assert sio_link_pair(p0, p1)
+        assert io_r32(p0, R_SIOMULTI0.to_u64()) == 0x1122_3344
+        assert io_r32(p1, R_SIOMULTI0.to_u64()) == 0xCAFE_BABE
+
+        // Real non-blocking WinSock2 TCP loopback test between host and client LinkCable handles:
+        let lh = link_create()
+        let lc = link_create()
+        assert link_host(lh, p0, 42950)
+        assert link_connect(lc, p1, LINK_LOOPBACK_BE, 42950)
+        let tries: u32 = 0
+        while tries < 200 && (link_status(lh).2 < 2 || link_status(lc).2 < 2) {
+            link_poll(lh, p0)
+            link_poll(lc, p1)
+            tries += 1
+        }
+        assert link_status(lh).2 == 2 && link_status(lc).2 == 2 && link_status(lc).1 == 1
+        io_write16(p0, R_SIOMLT_SEND, 0x55AA)
+        io_write16(p1, R_SIOMLT_SEND, 0xAA55)
+        io_write16(p1, R_SIOCNT, 0x6000)
+        io_write16(p0, R_SIOCNT, 0x6080)
+        tries = 0
+        while tries < 200 && ((io_read16(p0, R_SIOCNT) & 0x80) != 0 || io_read16(p1, R_SIOMULTI0) != 0x55AA) {
+            link_poll(lh, p0)
+            link_poll(lc, p1)
+            tries += 1
+        }
+        assert io_read16(p0, R_SIOMULTI0) == 0x55AA && io_read16(p0, R_SIOMULTI0 + 2) == 0xAA55
+        assert io_read16(p1, R_SIOMULTI0) == 0x55AA && io_read16(p1, R_SIOMULTI0 + 2) == 0xAA55
+        link_destroy(lc)
+        link_destroy(lh)
+        destroy(p1)
+        destroy(p0)
+    }
+}

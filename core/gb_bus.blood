@@ -120,6 +120,7 @@ fn gb_reset(g: Gba) needs { std.Unsafe } {
     sc_set(g, HW_HUC1_IR, 0)
     sc_set(g, HW_RUMBLE, 0)
     if g.mapper == 7 { mbc7_init(g) }
+    sio_reset(g)
     g.bg_buf.write_at(7, 172)
     gb_set_io(g, 0, 0xCF)
     gb_set_io(g, 15, 1)
@@ -331,12 +332,8 @@ fn gb_write(g: Gba, addr: u32, value: u32) needs { std.Unsafe } {
     if g.system == 1 && i >= 0x4D && i < 0x80 { return }
     match i {
         0x02 => {
-            if (v & 0x81) == 0x81 {
-                gb_set_io(g, 1, 255)
-                gb_set_io(g, 2, v & 127)
-                gb_irq(g, 8)
-                return
-            }
+            gb_serial_write_sc(g, v)
+            return
         }
         4 => { g.bg_buf.write_at(1, 0); gb_timer_check_edge(g); return }
         5 => {

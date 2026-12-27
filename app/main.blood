@@ -9,14 +9,14 @@ fn find_arg(args: Vec<str>, flag: str) -> u64 {
     0xFFFF_FFFF_FFFF_FFFF
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
-    provide { bba.core.Mem, std.Unsafe } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    provide { bba.core.Mem, bba.core.Net, std.Unsafe } {
         run_cli()
     }
     0
 }
 
-fn run_cli() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, bba.core.Mem, std.Unsafe } {
+fn run_cli() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, bba.core.Mem, bba.core.Net, std.Unsafe } {
     let args = std.os.args()
     if args.len() < 2 { return }
     if args[0] == "--trace" {
@@ -106,6 +106,25 @@ fn run_cli() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, bba.core.Mem, std.U
     let wpath: str = if wav_on { args[widx + 1].clone() } else { "" }
     let wfi = find_arg(args, "--wav-from")
     let wav_from: u64 = if wfi != 0xFFFF_FFFF_FFFF_FFFF && wfi + 1 < args.len() { std.num.parse_u64(args[wfi + 1]) ?? 0 } else { 0 }
+    let lhi = find_arg(args, "--link-host")
+    let lci = find_arg(args, "--link-connect")
+    let has_link = (lhi != 0xFFFF_FFFF_FFFF_FFFF) || (lci != 0xFFFF_FFFF_FFFF_FFFF)
+    let lc = if has_link { bba.core.link_create() } else { bba.core.LinkCable { ptr: 0 } }
+    if lhi != 0xFFFF_FFFF_FFFF_FFFF {
+        let lp: u32 = if lhi + 1 < args.len() { (std.num.parse_u64(args[lhi + 1]) ?? bba.core.LINK_DEFAULT_PORT.to_u64()).to_u32() } else { bba.core.LINK_DEFAULT_PORT }
+        let _ = bba.core.link_host(lc, g, lp)
+    } else if lci != 0xFFFF_FFFF_FFFF_FFFF {
+        let lp: u32 = if lci + 1 < args.len() { (std.num.parse_u64(args[lci + 1]) ?? bba.core.LINK_DEFAULT_PORT.to_u64()).to_u32() } else { bba.core.LINK_DEFAULT_PORT }
+        let _ = bba.core.link_connect(lc, g, bba.core.LINK_LOOPBACK_BE, lp)
+    }
+    if has_link {
+        let w: u32 = 0
+        while w < 1000 && bba.core.link_status(lc).2 < 2 {
+            bba.core.link_poll(lc, g)
+            std.time.sleep(std.time.nanos(2_000_000))
+            w += 1
+        }
+    }
     let wavbuf: Vec<u8> = []
     let i: u32 = 0
     while i < frames {
@@ -116,8 +135,14 @@ fn run_cli() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, bba.core.Mem, std.U
             ki += 1
         }
         bba.core.sync_host_time(g)
+        if has_link { bba.core.link_poll(lc, g) }
         bba.core.set_keys(g, pressed)
         total += bba.core.run_frame(g)
+        if has_link {
+            bba.core.link_poll(lc, g)
+            std.time.sleep(std.time.nanos(2_000_000))
+            bba.core.link_poll(lc, g)
+        }
         if playback { bba.core.prepare_playback(g) }
         if astat {
             let an = bba.core.audio_frames(g)
@@ -203,6 +228,7 @@ fn run_cli() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, bba.core.Mem, std.U
     if has_ppm && sf.len() == 0 {
         dump_ppm(g, pprefix)
     }
+    if has_link { bba.core.link_destroy(lc) }
     bba.core.destroy(g)
 }
 

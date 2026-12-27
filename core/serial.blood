@@ -1,0 +1,285 @@
+namespace bba.core
+
+// Serial / Link Cable state inside SC_SIO (0x1600..0x16FF).
+pub const SIO_CONNECTED: u64 = SC_SIO + 0    // u32 0=disconnected, 1=connected
+pub const SIO_PLAYER_ID: u64 = SC_SIO + 4    // u32 0=host/parent, 1..3=client/child
+pub const SIO_PEER_COUNT: u64 = SC_SIO + 8   // u32 total connected consoles (1..4)
+pub const SIO_TX_PENDING: u64 = SC_SIO + 12  // u32 1 when transfer initiated and awaiting completion
+pub const SIO_TX_MODE: u64 = SC_SIO + 16     // u32 1=GB8, 2=GBA_MULTI16, 3=GBA_NORM8, 4=GBA_NORM32
+pub const SIO_TX_DATA: u64 = SC_SIO + 20     // u32 outgoing byte/halfword/word
+pub const SIO_SLAVE_ARM: u64 = SC_SIO + 24   // u32 1 when GB slave has SC bit 7 set
+pub const SIO_TX_SEQ: u64 = SC_SIO + 28      // u32 monotonic transfer counter
+
+pub const SIO_MODE_GB8: u32 = 1
+pub const SIO_MODE_GBA_MULTI: u32 = 2
+pub const SIO_MODE_GBA_NORM8: u32 = 3
+pub const SIO_MODE_GBA_NORM32: u32 = 4
+
+@overflow(wrap)
+pub fn sio_reset(g: Gba) needs { std.Unsafe } {
+    // Preserve link topology (connected / player_id / peer_count) across soft reset; clear active transfer state.
+    sc_set(g, SIO_TX_PENDING, 0)
+    sc_set(g, SIO_TX_MODE, 0)
+    sc_set(g, SIO_TX_DATA, 0)
+    sc_set(g, SIO_SLAVE_ARM, 0)
+    if g.system == 0 {
+        io_w16(g, R_SIOMULTI0.to_u64(), 0xFFFF)
+        io_w16(g, (R_SIOMULTI0 + 2).to_u64(), 0xFFFF)
+        io_w16(g, (R_SIOMULTI0 + 4).to_u64(), 0xFFFF)
+        io_w16(g, (R_SIOMULTI0 + 6).to_u64(), 0xFFFF)
+        io_w16(g, R_SIOMLT_SEND.to_u64(), 0)
+        io_w16(g, R_SIOCNT.to_u64(), 0)
+        io_w16(g, R_RCNT.to_u64(), 0x8000)
+    }
+}
+
+/// Updates the emulated console's link cable topology (player_id 0..3, total peer_count 1..4).
+@overflow(wrap)
+pub fn sio_set_topology(g: Gba, connected: bool, player_id: u32, peer_count: u32) needs { std.Unsafe } {
+    let was = sc_get(g, SIO_CONNECTED) != 0
+    sc_set(g, SIO_CONNECTED, if connected { 1 } else { 0 })
+    sc_set(g, SIO_PLAYER_ID, player_id & 3)
+    sc_set(g, SIO_PEER_COUNT, if peer_count < 1 { 1 } else if peer_count > 4 { 4 } else { peer_count })
+    // If the cable disconnects mid-transfer, complete with idle high bits so the game never hangs.
+    if was && !connected && sc_get(g, SIO_TX_PENDING) != 0 {
+        let mode = sc_get(g, SIO_TX_MODE)
+        if mode == SIO_MODE_GB8 {
+            sio_complete_gb(g, 0xFF)
+        } else if mode == SIO_MODE_GBA_MULTI {
+            let own = io_r16(g, R_SIOMLT_SEND.to_u64())
+            sio_complete_gba_multi(g, own, 0xFFFF, 0xFFFF, 0xFFFF)
+        } else if mode == SIO_MODE_GBA_NORM8 {
+            sio_complete_gba_normal(g, 0xFF, false)
+        } else if mode == SIO_MODE_GBA_NORM32 {
+            sio_complete_gba_normal(g, 0xFFFF_FFFF, true)
+        }
+    }
+}
+
+/// Returns whether the core has an outgoing serial transfer awaiting network exchange.
+@overflow(wrap)
+pub fn sio_pending_tx(g: Gba) -> (bool, u32, u32) needs { std.Unsafe } {
+    (sc_get(g, SIO_TX_PENDING) != 0, sc_get(g, SIO_TX_MODE), sc_get(g, SIO_TX_DATA))
+}
+
+/// Reads this console's current outgoing slave word for a peer-initiated transfer.
+@overflow(wrap)
+pub fn sio_slave_tx_word(g: Gba, mode: u32) -> u32 needs { std.Unsafe } {
+    if mode == SIO_MODE_GB8 {
+        if g.system == 0 { return 0xFF }
+        if (gb_io(g, 2) & 0x80) != 0 { gb_io(g, 1) & 0xFF } else { 0xFF }
+    } else if mode == SIO_MODE_GBA_MULTI {
+        if g.system != 0 { return 0xFFFF }
+        io_r16(g, R_SIOMLT_SEND.to_u64()) & 0xFFFF
+    } else if mode == SIO_MODE_GBA_NORM8 {
+        if g.system != 0 { return 0xFF }
+        io_r16(g, R_SIOMLT_SEND.to_u64()) & 0xFF
+    } else {
+        if g.system != 0 { return 0xFFFF_FFFF }
+        io_r32(g, R_SIOMULTI0.to_u64())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Game Boy / Game Boy Color Serial Link (SB 0xFF01, SC 0xFF02)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+pub fn gb_serial_write_sc(g: Gba, v: u32) needs { std.Unsafe } {
+    let val = v & 0xFF
+    if (val & 0x80) == 0 {
+        gb_set_io(g, 2, val)
+        sc_set(g, SIO_SLAVE_ARM, 0)
+        return
+    }
+    if (val & 0x01) != 0 {
+        // Master (internal clock) transfer.
+        if sc_get(g, SIO_CONNECTED) == 0 {
+            gb_set_io(g, 1, 0xFF)
+            gb_set_io(g, 2, val & 0x7F)
+            gb_irq(g, 8)
+            return
+        }
+        gb_set_io(g, 2, val)
+        sc_set(g, SIO_TX_DATA, gb_io(g, 1) & 0xFF)
+        sc_set(g, SIO_TX_MODE, SIO_MODE_GB8)
+        sc_set(g, SIO_TX_PENDING, 1)
+        sc_set(g, SIO_TX_SEQ, sc_get(g, SIO_TX_SEQ) + 1)
+    } else {
+        // Slave (external clock) armed.
+        gb_set_io(g, 2, val)
+        sc_set(g, SIO_SLAVE_ARM, 1)
+    }
+}
+
+@overflow(wrap)
+pub fn sio_complete_gb(g: Gba, rx_byte: u32) needs { std.Unsafe } {
+    if g.system == 0 { return }
+    let sc = gb_io(g, 2)
+    sc_set(g, SIO_TX_PENDING, 0)
+    sc_set(g, SIO_SLAVE_ARM, 0)
+    if (sc & 0x80) != 0 {
+        gb_set_io(g, 1, rx_byte & 0xFF)
+        gb_set_io(g, 2, sc & 0x7F)
+        gb_irq(g, 8)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GBA Serial I/O (SIOCNT 0x128, RCNT 0x134, SIOMULTI0..3 0x120..0x126, SIOMLT_SEND 0x12A)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+pub fn sio_gba_read16(g: Gba, off: u32) -> u32 needs { std.Unsafe } {
+    if off == R_SIOCNT {
+        let raw = io_r16(g, R_SIOCNT.to_u64())
+        let rcnt = io_r16(g, R_RCNT.to_u64())
+        if (rcnt & 0x8000) == 0 && ((raw >> 12) & 3) == 2 {
+            // Multi-Player mode dynamic status bits:
+            // Bit 2 (SI): 0 for parent (ID 0), 1 for child (ID 1..3).
+            // Bit 3 (SD): 1 when all connected GBAs are ready (or idle).
+            // Bits 4..5 (ID): player ID (0..3).
+            let conn = sc_get(g, SIO_CONNECTED) != 0
+            let id = if conn { sc_get(g, SIO_PLAYER_ID) & 3 } else { 0 }
+            let si: u32 = if id != 0 { 4 } else { 0 }
+            let sd: u32 = 8
+            return (raw & 0xFF83) | si | sd | (id << 4)
+        }
+        return raw
+    }
+    io_r16(g, off.to_u64())
+}
+
+@overflow(wrap)
+pub fn sio_gba_write16(g: Gba, off: u32, value: u32) needs { std.Unsafe } {
+    let v = value & 0xFFFF
+    if off == R_RCNT {
+        io_w16(g, R_RCNT.to_u64(), v)
+        return
+    }
+    if off != R_SIOCNT {
+        io_w16(g, off.to_u64(), v)
+        return
+    }
+    let rcnt = io_r16(g, R_RCNT.to_u64())
+    let mode = (v >> 12) & 3
+    if (rcnt & 0x8000) != 0 || mode == 3 {
+        io_w16(g, R_SIOCNT.to_u64(), v)
+        return
+    }
+    if mode == 2 {
+        // Multi-Player 16-bit mode.
+        let conn = sc_get(g, SIO_CONNECTED) != 0
+        let id = if conn { sc_get(g, SIO_PLAYER_ID) & 3 } else { 0 }
+        let start = (v & 0x80) != 0
+        if start && id == 0 {
+            if !conn {
+                let own = io_r16(g, R_SIOMLT_SEND.to_u64()) & 0xFFFF
+                io_w16(g, R_SIOMULTI0.to_u64(), own)
+                io_w16(g, (R_SIOMULTI0 + 2).to_u64(), 0xFFFF)
+                io_w16(g, (R_SIOMULTI0 + 4).to_u64(), 0xFFFF)
+                io_w16(g, (R_SIOMULTI0 + 6).to_u64(), 0xFFFF)
+                io_w16(g, R_SIOCNT.to_u64(), v & ~0x80)
+                if (v & 0x4000) != 0 { irq_raise(g, 7) }
+                return
+            }
+            io_w16(g, R_SIOCNT.to_u64(), v)
+            sc_set(g, SIO_TX_DATA, io_r16(g, R_SIOMLT_SEND.to_u64()) & 0xFFFF)
+            sc_set(g, SIO_TX_MODE, SIO_MODE_GBA_MULTI)
+            sc_set(g, SIO_TX_PENDING, 1)
+            sc_set(g, SIO_TX_SEQ, sc_get(g, SIO_TX_SEQ) + 1)
+        } else {
+            io_w16(g, R_SIOCNT.to_u64(), v & ~0x80)
+        }
+        return
+    }
+    // Normal mode (0 = 8-bit, 1 = 32-bit).
+    let is32 = mode == 1
+    if (v & 0x80) != 0 && (v & 0x01) != 0 {
+        if sc_get(g, SIO_CONNECTED) == 0 {
+            if is32 {
+                io_w32raw(g, R_SIOMULTI0.to_u64(), 0xFFFF_FFFF)
+            } else {
+                io_w16(g, R_SIOMLT_SEND.to_u64(), 0xFF)
+            }
+            io_w16(g, R_SIOCNT.to_u64(), v & ~0x80)
+            if (v & 0x4000) != 0 { irq_raise(g, 7) }
+            return
+        }
+        io_w16(g, R_SIOCNT.to_u64(), v)
+        let data = if is32 { io_r32(g, R_SIOMULTI0.to_u64()) } else { io_r16(g, R_SIOMLT_SEND.to_u64()) & 0xFF }
+        sc_set(g, SIO_TX_DATA, data)
+        sc_set(g, SIO_TX_MODE, if is32 { SIO_MODE_GBA_NORM32 } else { SIO_MODE_GBA_NORM8 })
+        sc_set(g, SIO_TX_PENDING, 1)
+        sc_set(g, SIO_TX_SEQ, sc_get(g, SIO_TX_SEQ) + 1)
+    } else {
+        io_w16(g, R_SIOCNT.to_u64(), v)
+    }
+}
+
+@overflow(wrap)
+pub fn sio_complete_gba_multi(g: Gba, s0: u32, s1: u32, s2: u32, s3: u32) needs { std.Unsafe } {
+    if g.system != 0 { return }
+    io_w16(g, R_SIOMULTI0.to_u64(), s0 & 0xFFFF)
+    io_w16(g, (R_SIOMULTI0 + 2).to_u64(), s1 & 0xFFFF)
+    io_w16(g, (R_SIOMULTI0 + 4).to_u64(), s2 & 0xFFFF)
+    io_w16(g, (R_SIOMULTI0 + 6).to_u64(), s3 & 0xFFFF)
+    let cnt = io_r16(g, R_SIOCNT.to_u64())
+    io_w16(g, R_SIOCNT.to_u64(), cnt & ~0x80)
+    sc_set(g, SIO_TX_PENDING, 0)
+    if (cnt & 0x4000) != 0 { irq_raise(g, 7) }
+}
+
+@overflow(wrap)
+pub fn sio_complete_gba_normal(g: Gba, rx: u32, is32: bool) needs { std.Unsafe } {
+    if g.system != 0 { return }
+    if is32 {
+        io_w32raw(g, R_SIOMULTI0.to_u64(), rx)
+    } else {
+        io_w16(g, R_SIOMLT_SEND.to_u64(), rx & 0xFF)
+    }
+    let cnt = io_r16(g, R_SIOCNT.to_u64())
+    io_w16(g, R_SIOCNT.to_u64(), cnt & ~0x80)
+    sc_set(g, SIO_TX_PENDING, 0)
+    if (cnt & 0x4000) != 0 { irq_raise(g, 7) }
+}
+
+/// Directly exchanges one pending link transfer between two in-memory instances (for unit tests).
+@overflow(wrap)
+pub fn sio_link_pair(a: Gba, b: Gba) -> bool needs { std.Unsafe } {
+    let pa = sio_pending_tx(a)
+    if pa.0 {
+        let mode = pa.1
+        let data_a = pa.2
+        let data_b = sio_slave_tx_word(b, mode)
+        if mode == SIO_MODE_GB8 {
+            sio_complete_gb(a, data_b)
+            sio_complete_gb(b, data_a)
+        } else if mode == SIO_MODE_GBA_MULTI {
+            sio_complete_gba_multi(a, data_a, data_b, 0xFFFF, 0xFFFF)
+            sio_complete_gba_multi(b, data_a, data_b, 0xFFFF, 0xFFFF)
+        } else {
+            let is32 = mode == SIO_MODE_GBA_NORM32
+            sio_complete_gba_normal(a, data_b, is32)
+            sio_complete_gba_normal(b, data_a, is32)
+        }
+        return true
+    }
+    let pb = sio_pending_tx(b)
+    if pb.0 {
+        let mode = pb.1
+        let data_b = pb.2
+        let data_a = sio_slave_tx_word(a, mode)
+        if mode == SIO_MODE_GB8 {
+            sio_complete_gb(b, data_a)
+            sio_complete_gb(a, data_b)
+            return true
+        } else if mode == SIO_MODE_GBA_NORM8 || mode == SIO_MODE_GBA_NORM32 {
+            let is32 = mode == SIO_MODE_GBA_NORM32
+            sio_complete_gba_normal(b, data_a, is32)
+            sio_complete_gba_normal(a, data_b, is32)
+            return true
+        }
+    }
+    false
+}

@@ -297,3 +297,38 @@ test "HuC1 IR/RAM banking, MBC5 rumble, and MBC7 accelerometer + 93LC56 EEPROM w
         destroy(m7)
     }
 }
+
+test "GB/GBC serial link exchanges SB/SC bytes in both directions and falls back to 0xFF when disconnected" {
+    provide { Mem, std.Unsafe } {
+        let a = start(gb_fixture(true, 1))
+        let b = start(gb_fixture(true, 1))
+
+        // Disconnected master completes immediately with 0xFF and Serial IRQ.
+        gb_write(a, 0xFF0F, 0)
+        gb_write(a, 0xFF01, 0x42)
+        gb_write(a, 0xFF02, 0x81)
+        assert gb_read(a, 0xFF01) == 0xFF
+        assert (gb_read(a, 0xFF02) & 0x80) == 0
+        assert (gb_read(a, 0xFF0F) & 8) != 0
+
+        // Connected: A as master (0xA5), B as slave (0x5A).
+        sio_set_topology(a, true, 0, 2)
+        sio_set_topology(b, true, 1, 2)
+        gb_write(a, 0xFF0F, 0); gb_write(b, 0xFF0F, 0)
+        gb_write(b, 0xFF01, 0x5A); gb_write(b, 0xFF02, 0x80)
+        gb_write(a, 0xFF01, 0xA5); gb_write(a, 0xFF02, 0x81)
+        assert (gb_read(a, 0xFF02) & 0x80) != 0
+        assert sio_link_pair(a, b)
+        assert gb_read(a, 0xFF01) == 0x5A && (gb_read(a, 0xFF0F) & 8) != 0
+        assert gb_read(b, 0xFF01) == 0xA5 && (gb_read(b, 0xFF0F) & 8) != 0
+
+        // Reverse: B initiates as master (0x3C), A is slave (0xC3).
+        gb_write(a, 0xFF0F, 0); gb_write(b, 0xFF0F, 0)
+        gb_write(a, 0xFF01, 0xC3); gb_write(a, 0xFF02, 0x80)
+        gb_write(b, 0xFF01, 0x3C); gb_write(b, 0xFF02, 0x81)
+        assert sio_link_pair(a, b)
+        assert gb_read(a, 0xFF01) == 0x3C && gb_read(b, 0xFF01) == 0xC3
+        destroy(b)
+        destroy(a)
+    }
+}

@@ -1,0 +1,518 @@
+namespace bba.core
+
+// Non-blocking TCP link cable transport over WinSock2 (ws2_32.dll).
+// Supports 2..4 consoles on loopback or LAN with a fixed 16-byte framed wire protocol.
+
+pub extern service Net {
+    fn WSAStartup(ver: u16, data: u64) -> i32 = "WSAStartup"
+    fn WSACleanup() -> i32 = "WSACleanup"
+    fn socket(af: i32, kind: i32, proto: i32) -> u64 = "socket"
+    fn bind(s: u64, addr: u64, len: i32) -> i32 = "bind"
+    fn listen(s: u64, backlog: i32) -> i32 = "listen"
+    fn accept(s: u64, addr: u64, len: u64) -> u64 = "accept"
+    fn connect(s: u64, addr: u64, len: i32) -> i32 = "connect"
+    fn send(s: u64, buf: u64, len: i32, flags: i32) -> i32 = "send"
+    fn recv(s: u64, buf: u64, len: i32, flags: i32) -> i32 = "recv"
+    fn ioctlsocket(s: u64, cmd: u32, argp: u64) -> i32 = "ioctlsocket"
+    fn setsockopt(s: u64, level: i32, opt: i32, val: u64, len: i32) -> i32 = "setsockopt"
+    fn closesocket(s: u64) -> i32 = "closesocket"
+    fn WSAGetLastError() -> i32 = "WSAGetLastError"
+}
+
+pub const LINK_DEFAULT_PORT: u32 = 41952
+pub const LINK_LOOPBACK_BE: u32 = 0x0100_007F // 127.0.0.1 in network byte order
+
+const INVALID_SOCK: u64 = 0xFFFF_FFFF_FFFF_FFFF
+const FIONBIO: u32 = 0x8004_667E
+const WSAEWOULDBLOCK: i32 = 10035
+const WSAEISCONN: i32 = 10056
+
+const PKT_MAGIC: u8 = 0xBB
+const PKT_HELLO: u32 = 1
+const PKT_XFER_REQ: u32 = 2
+const PKT_XFER_RESP: u32 = 3
+const PKT_XFER_DONE: u32 = 4
+
+// Layout inside the 4096-byte LinkCable native block:
+const LC_ROLE: u64 = 0x00          // u32 0=off, 1=host, 2=client
+const LC_WSA: u64 = 0x04           // u32 1 if WSAStartup succeeded
+const LC_PLAYER_ID: u64 = 0x08     // u32 0..3
+const LC_PEERS: u64 = 0x0C         // u32 total consoles (1..4)
+const LC_LISTEN: u64 = 0x10        // u64 listen socket (host)
+const LC_CLIENT_SOCK: u64 = 0x18   // u64 server socket (client)
+const LC_CONN: u64 = 0x20          // 3 x u64 client sockets on host (players 1..3)
+const LC_INFLIGHT: u64 = 0x38      // u32 1 when host/client sent XFER_REQ waiting for reply
+const LC_WAIT_MASK: u64 = 0x3C     // u32 bitmask of host client slots (0..2) still owed XFER_RESP
+const LC_XFER_SEQ: u64 = 0x40      // u32 current transfer seq
+const LC_XFER_MODE: u64 = 0x44     // u32 current transfer mode
+const LC_SLOTS: u64 = 0x48         // 4 x u32 collected player TX words
+const LC_RX_LEN: u64 = 0x58        // 4 x u32 staged RX bytes (0..2 = host clients, 3 = client socket)
+const LC_RX_BUF: u64 = 0x80        // 4 x 16 bytes RX packet staging
+const LC_TX_BUF: u64 = 0xC0        // 16 bytes TX packet scratch
+const LC_ADDR: u64 = 0xE0          // 16 bytes sockaddr_in
+const LC_OPT: u64 = 0xF0           // 16 bytes ioctl/setsockopt scratch
+const LC_WSADATA: u64 = 0x200      // 512 bytes WSADATA
+
+@derive(Copy)
+pub struct LinkCable {
+    pub ptr: u64
+}
+
+@inline(always)
+fn lp(lc: LinkCable) -> std.ffi.MutPtr<u8> needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u8>(lc.ptr) }
+
+@inline(always)
+fn lr32(lc: LinkCable, off: u64) -> u32 needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u32>(lc.ptr + off).read()
+}
+
+@inline(always)
+fn lw32(lc: LinkCable, off: u64, v: u32) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u32>(lc.ptr + off).write(v)
+}
+
+@inline(always)
+fn lr64(lc: LinkCable, off: u64) -> u64 needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u64>(lc.ptr + off).read()
+}
+
+@inline(always)
+fn lw64(lc: LinkCable, off: u64, v: u64) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u64>(lc.ptr + off).write(v)
+}
+
+/// Parses a dotted IPv4 string ("127.0.0.1") into network-byte-order u32, returning 0 on error.
+@overflow(wrap)
+pub fn parse_ipv4(s: str) -> u32 {
+    let bs: [u8] = s
+    let oct: u32 = 0
+    let shift: u32 = 0
+    let out: u32 = 0
+    let digits: u32 = 0
+    let i: u64 = 0
+    while i <= bs.len() {
+        let is_end = i == bs.len()
+        let b: u8 = if is_end { 0x2E } else { bs[i] }
+        if b == 0x2E {
+            if digits == 0 || oct > 255 || shift > 24 { return 0 }
+            out |= oct << shift
+            shift += 8
+            oct = 0
+            digits = 0
+        } else if b >= 0x30 && b <= 0x39 {
+            oct = oct * 10 + (b - 0x30).to_u32()
+            digits += 1
+            if digits > 3 { return 0 }
+        } else {
+            return 0
+        }
+        i += 1
+    }
+    if shift != 32 { 0 } else { out }
+}
+
+@overflow(wrap)
+fn sock_configure(lc: LinkCable, s: u64, reuse: bool) needs { Net, std.Unsafe } {
+    lw32(lc, LC_OPT, 1)
+    let _ = Net.ioctlsocket(s, FIONBIO, lc.ptr + LC_OPT)
+    lw32(lc, LC_OPT, 1)
+    let _ = Net.setsockopt(s, 6, 1, lc.ptr + LC_OPT, 4) // TCP_NODELAY
+    if reuse {
+        lw32(lc, LC_OPT, 1)
+        let _ = Net.setsockopt(s, 0xFFFF, 4, lc.ptr + LC_OPT, 4) // SO_REUSEADDR
+    }
+}
+
+@overflow(wrap)
+fn fill_sockaddr(lc: LinkCable, ip_be: u32, port: u32) needs { std.Unsafe } {
+    let p = lp(lc)
+    let i: u64 = 0
+    while i < 16 { p.write_at(LC_ADDR + i, 0); i += 1 }
+    put16(p, LC_ADDR + 0, 2) // AF_INET
+    let pbe = ((port & 0xFF) << 8) | ((port >> 8) & 0xFF)
+    put16(p, LC_ADDR + 2, pbe)
+    put32(p, LC_ADDR + 4, ip_be)
+}
+
+@overflow(wrap)
+fn send_pkt(lc: LinkCable, s: u64, kind: u32, b2: u32, b3: u32, w0: u32, w1: u32, w2: u32) -> bool needs { Net, std.Unsafe } {
+    if s == INVALID_SOCK { return false }
+    let p = lp(lc)
+    p.write_at(LC_TX_BUF + 0, PKT_MAGIC)
+    p.write_at(LC_TX_BUF + 1, (kind & 0xFF).to_u8())
+    p.write_at(LC_TX_BUF + 2, (b2 & 0xFF).to_u8())
+    p.write_at(LC_TX_BUF + 3, (b3 & 0xFF).to_u8())
+    put32(p, LC_TX_BUF + 4, w0)
+    put32(p, LC_TX_BUF + 8, w1)
+    put32(p, LC_TX_BUF + 12, w2)
+    let sent: i32 = 0
+    let guard: u32 = 0
+    while sent < 16 && guard < 16 {
+        let r = Net.send(s, lc.ptr + LC_TX_BUF + sent.to_u64(), 16 - sent, 0)
+        if r > 0 {
+            sent += r
+        } else {
+            if Net.WSAGetLastError() != WSAEWOULDBLOCK { return false }
+            guard += 1
+        }
+    }
+    sent == 16
+}
+
+/// Reads at most one complete 16-byte packet from socket `s` using RX slot `slot` (0..3).
+/// Returns: 1 = packet ready in LC_RX_BUF + slot*16, 0 = would block / incomplete, -1 = disconnected/error.
+@overflow(wrap)
+fn recv_pkt(lc: LinkCable, s: u64, slot: u64) -> i32 needs { Net, std.Unsafe } {
+    if s == INVALID_SOCK { return -1 }
+    let have = lr32(lc, LC_RX_LEN + slot * 4)
+    let base = LC_RX_BUF + slot * 16
+    while have < 16 {
+        let r = Net.recv(s, lc.ptr + base + have.to_u64(), (16 - have).to_i32(), 0)
+        if r > 0 {
+            have += r.to_u32()
+        } else if r == 0 {
+            lw32(lc, LC_RX_LEN + slot * 4, 0)
+            return -1
+        } else {
+            if Net.WSAGetLastError() == WSAEWOULDBLOCK {
+                lw32(lc, LC_RX_LEN + slot * 4, have)
+                return 0
+            }
+            lw32(lc, LC_RX_LEN + slot * 4, 0)
+            return -1
+        }
+    }
+    lw32(lc, LC_RX_LEN + slot * 4, 0)
+    if lp(lc).read_at(base) != PKT_MAGIC { return -1 }
+    1
+}
+
+@overflow(wrap)
+pub fn link_create() -> LinkCable needs { Mem, Net, std.Unsafe } {
+    let at = Mem.reserve(0, 4096, 0x3000, 0x04)
+    let lc = LinkCable { ptr: at }
+    if at == 0 { return lc }
+    lw64(lc, LC_LISTEN, INVALID_SOCK)
+    lw64(lc, LC_CLIENT_SOCK, INVALID_SOCK)
+    lw64(lc, LC_CONN + 0, INVALID_SOCK)
+    lw64(lc, LC_CONN + 8, INVALID_SOCK)
+    lw64(lc, LC_CONN + 16, INVALID_SOCK)
+    lw32(lc, LC_PEERS, 1)
+    if Net.WSAStartup(0x0202, at + LC_WSADATA) == 0 {
+        lw32(lc, LC_WSA, 1)
+    }
+    lc
+}
+
+@overflow(wrap)
+fn close_all_sockets(lc: LinkCable) needs { Net, std.Unsafe } {
+    if lc.ptr == 0 { return }
+    let ls = lr64(lc, LC_LISTEN)
+    if ls != INVALID_SOCK { let _ = Net.closesocket(ls); lw64(lc, LC_LISTEN, INVALID_SOCK) }
+    let cs = lr64(lc, LC_CLIENT_SOCK)
+    if cs != INVALID_SOCK { let _ = Net.closesocket(cs); lw64(lc, LC_CLIENT_SOCK, INVALID_SOCK) }
+    let i: u64 = 0
+    while i < 3 {
+        let s = lr64(lc, LC_CONN + i * 8)
+        if s != INVALID_SOCK { let _ = Net.closesocket(s); lw64(lc, LC_CONN + i * 8, INVALID_SOCK) }
+        lw32(lc, LC_RX_LEN + i * 4, 0)
+        i += 1
+    }
+    lw32(lc, LC_RX_LEN + 12, 0)
+    lw32(lc, LC_ROLE, 0)
+    lw32(lc, LC_PLAYER_ID, 0)
+    lw32(lc, LC_PEERS, 1)
+    lw32(lc, LC_INFLIGHT, 0)
+    lw32(lc, LC_WAIT_MASK, 0)
+}
+
+@overflow(wrap)
+pub fn link_disconnect(lc: LinkCable, g: Gba) needs { Net, std.Unsafe } {
+    close_all_sockets(lc)
+    sio_set_topology(g, false, 0, 1)
+}
+
+@overflow(wrap)
+pub fn link_destroy(lc: LinkCable) needs { Mem, Net, std.Unsafe } {
+    if lc.ptr == 0 { return }
+    close_all_sockets(lc)
+    if lr32(lc, LC_WSA) != 0 { let _ = Net.WSACleanup() }
+    let _ = Mem.release(lc.ptr, 0, 0x8000)
+}
+
+@overflow(wrap)
+pub fn link_host(lc: LinkCable, g: Gba, port: u32) -> bool needs { Net, std.Unsafe } {
+    if lc.ptr == 0 || lr32(lc, LC_WSA) == 0 { return false }
+    link_disconnect(lc, g)
+    let s = Net.socket(2, 1, 6)
+    if s == INVALID_SOCK { return false }
+    sock_configure(lc, s, true)
+    fill_sockaddr(lc, 0, port)
+    if Net.bind(s, lc.ptr + LC_ADDR, 16) != 0 {
+        let _ = Net.closesocket(s)
+        return false
+    }
+    if Net.listen(s, 3) != 0 {
+        let _ = Net.closesocket(s)
+        return false
+    }
+    lw64(lc, LC_LISTEN, s)
+    lw32(lc, LC_ROLE, 1)
+    lw32(lc, LC_PLAYER_ID, 0)
+    lw32(lc, LC_PEERS, 1)
+    sio_set_topology(g, false, 0, 1)
+    true
+}
+
+@overflow(wrap)
+pub fn link_connect(lc: LinkCable, g: Gba, ip_be: u32, port: u32) -> bool needs { Net, std.Unsafe } {
+    if lc.ptr == 0 || lr32(lc, LC_WSA) == 0 || ip_be == 0 { return false }
+    link_disconnect(lc, g)
+    let s = Net.socket(2, 1, 6)
+    if s == INVALID_SOCK { return false }
+    sock_configure(lc, s, false)
+    fill_sockaddr(lc, ip_be, port)
+    let rc = Net.connect(s, lc.ptr + LC_ADDR, 16)
+    if rc != 0 {
+        let err = Net.WSAGetLastError()
+        if err != WSAEWOULDBLOCK && err != WSAEISCONN {
+            let _ = Net.closesocket(s)
+            return false
+        }
+    }
+    lw64(lc, LC_CLIENT_SOCK, s)
+    lw32(lc, LC_ROLE, 2)
+    lw32(lc, LC_PLAYER_ID, 1)
+    lw32(lc, LC_PEERS, 1)
+    sio_set_topology(g, false, 1, 1)
+    true
+}
+
+/// Returns (role: 0=off/1=host/2=client, player_id: 0..3, peer_count: 1..4).
+@overflow(wrap)
+pub fn link_status(lc: LinkCable) -> (u32, u32, u32) needs { std.Unsafe } {
+    if lc.ptr == 0 { return (0, 0, 1) }
+    (lr32(lc, LC_ROLE), lr32(lc, LC_PLAYER_ID), lr32(lc, LC_PEERS))
+}
+
+@overflow(wrap)
+fn host_broadcast_hello(lc: LinkCable, g: Gba) needs { Net, std.Unsafe } {
+    let peers: u32 = 1
+    let i: u64 = 0
+    while i < 3 {
+        if lr64(lc, LC_CONN + i * 8) != INVALID_SOCK { peers += 1 }
+        i += 1
+    }
+    lw32(lc, LC_PEERS, peers)
+    sio_set_topology(g, peers >= 2, 0, peers)
+    i = 0
+    while i < 3 {
+        let s = lr64(lc, LC_CONN + i * 8)
+        if s != INVALID_SOCK {
+            let _ = send_pkt(lc, s, PKT_HELLO, (i + 1).to_u32(), peers, 0, 0, 0)
+        }
+        i += 1
+    }
+}
+
+@overflow(wrap)
+fn host_finish_transfer(lc: LinkCable, g: Gba) needs { Net, std.Unsafe } {
+    let mode = lr32(lc, LC_XFER_MODE)
+    let seq = lr32(lc, LC_XFER_SEQ)
+    let s0 = lr32(lc, LC_SLOTS + 0)
+    let s1 = lr32(lc, LC_SLOTS + 4)
+    let s2 = lr32(lc, LC_SLOTS + 8)
+    let s3 = lr32(lc, LC_SLOTS + 12)
+    let w0: u32 = if mode == SIO_MODE_GBA_MULTI { (s0 & 0xFFFF) | ((s1 & 0xFFFF) << 16) } else { s0 }
+    let w1: u32 = if mode == SIO_MODE_GBA_MULTI { (s2 & 0xFFFF) | ((s3 & 0xFFFF) << 16) } else { s1 }
+    let i: u64 = 0
+    while i < 3 {
+        let s = lr64(lc, LC_CONN + i * 8)
+        if s != INVALID_SOCK {
+            let _ = send_pkt(lc, s, PKT_XFER_DONE, mode, 0, w0, w1, seq)
+        }
+        i += 1
+    }
+    lw32(lc, LC_INFLIGHT, 0)
+    lw32(lc, LC_WAIT_MASK, 0)
+    if mode == SIO_MODE_GB8 {
+        sio_complete_gb(g, s1)
+    } else if mode == SIO_MODE_GBA_MULTI {
+        sio_complete_gba_multi(g, s0, s1, s2, s3)
+    } else {
+        sio_complete_gba_normal(g, s1, mode == SIO_MODE_GBA_NORM32)
+    }
+}
+
+@overflow(wrap)
+fn poll_host(lc: LinkCable, g: Gba) needs { Net, std.Unsafe } {
+    // 1. Accept any waiting client connections (up to 3 clients -> 4 total players).
+    let ls = lr64(lc, LC_LISTEN)
+    if ls != INVALID_SOCK {
+        let accepted = true
+        while accepted {
+            let ns = Net.accept(ls, 0, 0)
+            if ns == INVALID_SOCK {
+                accepted = false
+            } else {
+                let slot: u64 = 3
+                let i: u64 = 0
+                while i < 3 {
+                    if lr64(lc, LC_CONN + i * 8) == INVALID_SOCK { slot = i; break }
+                    i += 1
+                }
+                if slot < 3 {
+                    sock_configure(lc, ns, false)
+                    lw64(lc, LC_CONN + slot * 8, ns)
+                    lw32(lc, LC_RX_LEN + slot * 4, 0)
+                    host_broadcast_hello(lc, g)
+                } else {
+                    let _ = Net.closesocket(ns)
+                }
+            }
+        }
+    }
+
+    // 2. If host's own emulated console started a transfer, broadcast XFER_REQ to all clients.
+    let pend = sio_pending_tx(g)
+    if pend.0 && lr32(lc, LC_INFLIGHT) == 0 {
+        let mode = pend.1
+        let data = pend.2
+        let seq = lr32(lc, LC_XFER_SEQ) + 1
+        lw32(lc, LC_XFER_SEQ, seq)
+        lw32(lc, LC_XFER_MODE, mode)
+        lw32(lc, LC_SLOTS + 0, data)
+        lw32(lc, LC_SLOTS + 4, if mode == SIO_MODE_GBA_MULTI { 0xFFFF } else if mode == SIO_MODE_GBA_NORM32 { 0xFFFF_FFFF } else { 0xFF })
+        lw32(lc, LC_SLOTS + 8, 0xFFFF)
+        lw32(lc, LC_SLOTS + 12, 0xFFFF)
+        let mask: u32 = 0
+        let i: u64 = 0
+        while i < 3 {
+            let s = lr64(lc, LC_CONN + i * 8)
+            if s != INVALID_SOCK {
+                if send_pkt(lc, s, PKT_XFER_REQ, mode, 0, data, 0, seq) {
+                    mask |= 1 << i.to_u32()
+                }
+            }
+            i += 1
+        }
+        if mask == 0 {
+            host_finish_transfer(lc, g)
+        } else {
+            lw32(lc, LC_WAIT_MASK, mask)
+            lw32(lc, LC_INFLIGHT, 1)
+        }
+    }
+
+    // 3. Receive packets from connected clients.
+    let ci: u64 = 0
+    while ci < 3 {
+        let s = lr64(lc, LC_CONN + ci * 8)
+        if s != INVALID_SOCK {
+            let alive = true
+            while alive {
+                let st = recv_pkt(lc, s, ci)
+                if st == 0 { break }
+                if st < 0 {
+                    let _ = Net.closesocket(s)
+                    lw64(lc, LC_CONN + ci * 8, INVALID_SOCK)
+                    lw32(lc, LC_RX_LEN + ci * 4, 0)
+                    let wm = lr32(lc, LC_WAIT_MASK) & ~(1 << ci.to_u32())
+                    lw32(lc, LC_WAIT_MASK, wm)
+                    host_broadcast_hello(lc, g)
+                    if lr32(lc, LC_INFLIGHT) != 0 && wm == 0 { host_finish_transfer(lc, g) }
+                    alive = false
+                } else {
+                    let base = LC_RX_BUF + ci * 16
+                    let p = lp(lc)
+                    let kind = p.read_at(base + 1).to_u32()
+                    let mode = p.read_at(base + 2).to_u32()
+                    let w0 = le32(p, base + 4)
+                    let seq = le32(p, base + 12)
+                    if kind == PKT_XFER_RESP && lr32(lc, LC_INFLIGHT) != 0 && seq == lr32(lc, LC_XFER_SEQ) {
+                        lw32(lc, LC_SLOTS + (ci + 1) * 4, w0)
+                        let wm = lr32(lc, LC_WAIT_MASK) & ~(1 << ci.to_u32())
+                        lw32(lc, LC_WAIT_MASK, wm)
+                        if wm == 0 { host_finish_transfer(lc, g) }
+                    } else if kind == PKT_XFER_REQ && (mode == SIO_MODE_GB8 || mode == SIO_MODE_GBA_NORM8 || mode == SIO_MODE_GBA_NORM32) {
+                        // Peer-initiated master transfer (e.g. GB client initiated link): respond immediately.
+                        let host_tx = sio_slave_tx_word(g, mode)
+                        let _ = send_pkt(lc, s, PKT_XFER_DONE, mode, 1, w0, host_tx, seq)
+                        if mode == SIO_MODE_GB8 {
+                            sio_complete_gb(g, w0)
+                        } else {
+                            sio_complete_gba_normal(g, w0, mode == SIO_MODE_GBA_NORM32)
+                        }
+                    }
+                }
+            }
+        }
+        ci += 1
+    }
+}
+
+@overflow(wrap)
+fn poll_client(lc: LinkCable, g: Gba) needs { Net, std.Unsafe } {
+    let s = lr64(lc, LC_CLIENT_SOCK)
+    if s == INVALID_SOCK { return }
+
+    // If client acts as master in GB or GBA Normal mode, send XFER_REQ to host.
+    let pend = sio_pending_tx(g)
+    if pend.0 && lr32(lc, LC_INFLIGHT) == 0 && lr32(lc, LC_PEERS) >= 2 {
+        let mode = pend.1
+        if mode == SIO_MODE_GB8 || mode == SIO_MODE_GBA_NORM8 || mode == SIO_MODE_GBA_NORM32 {
+            let seq = lr32(lc, LC_XFER_SEQ) + 1
+            lw32(lc, LC_XFER_SEQ, seq)
+            if send_pkt(lc, s, PKT_XFER_REQ, mode, 0, pend.2, 0, seq) {
+                lw32(lc, LC_INFLIGHT, 1)
+            }
+        }
+    }
+
+    let alive = true
+    while alive {
+        let st = recv_pkt(lc, s, 3)
+        if st == 0 { break }
+        if st < 0 {
+            link_disconnect(lc, g)
+            alive = false
+        } else {
+            let base = LC_RX_BUF + 48
+            let p = lp(lc)
+            let kind = p.read_at(base + 1).to_u32()
+            let b2 = p.read_at(base + 2).to_u32()
+            let b3 = p.read_at(base + 3).to_u32()
+            let w0 = le32(p, base + 4)
+            let w1 = le32(p, base + 8)
+            let w2 = le32(p, base + 12)
+            if kind == PKT_HELLO {
+                lw32(lc, LC_PLAYER_ID, b2 & 3)
+                lw32(lc, LC_PEERS, b3)
+                sio_set_topology(g, b3 >= 2, b2 & 3, b3)
+            } else if kind == PKT_XFER_REQ {
+                let own = sio_slave_tx_word(g, b2)
+                let _ = send_pkt(lc, s, PKT_XFER_RESP, b2, 0, own, 0, w2)
+            } else if kind == PKT_XFER_DONE {
+                lw32(lc, LC_INFLIGHT, 0)
+                if b2 == SIO_MODE_GB8 {
+                    let rx = if b3 == 1 { w1 } else { w0 }
+                    sio_complete_gb(g, rx)
+                } else if b2 == SIO_MODE_GBA_MULTI {
+                    sio_complete_gba_multi(g, w0 & 0xFFFF, w0 >> 16, w1 & 0xFFFF, w1 >> 16)
+                } else {
+                    let rx = if b3 == 1 { w1 } else { w0 }
+                    sio_complete_gba_normal(g, rx, b2 == SIO_MODE_GBA_NORM32)
+                }
+            }
+        }
+    }
+}
+
+/// Drives non-blocking link cable accept, send, and receive once per host frame/slice.
+@overflow(wrap)
+pub fn link_poll(lc: LinkCable, g: Gba) needs { Net, std.Unsafe } {
+    if lc.ptr == 0 { return }
+    let role = lr32(lc, LC_ROLE)
+    if role == 1 { poll_host(lc, g) }
+    else if role == 2 { poll_client(lc, g) }
+}

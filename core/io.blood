@@ -102,6 +102,7 @@ pub fn io_read16(g: Gba, off: u32) -> u32 needs { std.Unsafe } {
     match o {
         0x006 => g.line.read() & 0xFF,
         0x100 | 0x104 | 0x108 | 0x10C => { timers_catch_up(g); io_r16(g, o.to_u64()) }
+        0x120 | 0x122 | 0x124 | 0x126 | 0x128 | 0x12A | 0x134 => sio_gba_read16(g, o)
         0x130 => keyinput_value(g)
         0x084 => (io_r16(g, 0x84) & 0x008F) | apu_status(g)
         0x0A0 | 0x0A2 | 0x0A4 | 0x0A6 => apu_read_fifo16(g, o)
@@ -210,7 +211,7 @@ pub fn io_write16(g: Gba, off: u32, value: u32) needs { std.Unsafe } {
         0x0DE => dma_write_control(g, 3, v),
         0x100 | 0x104 | 0x108 | 0x10C => timers_write_l(g, (o - 0x100) >> 2, v),
         0x102 | 0x106 | 0x10A | 0x10E => timers_write_h(g, (o - 0x100) >> 2, v),
-        0x128 | 0x12A | 0x120 | 0x122 | 0x124 | 0x126 | 0x134 => io_w16(g, o.to_u64(), v),
+        0x128 | 0x12A | 0x120 | 0x122 | 0x124 | 0x126 | 0x134 => sio_gba_write16(g, o, v),
         0x130 => (),
         0x132 => { io_w16(g, 0x132, v & 0xC3FF); key_irq_check(g) }
         0x200 => { io_w16(g, 0x200, v & 0x3FFF); update_irq_line(g) },

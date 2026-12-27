@@ -43,7 +43,7 @@ See the [README](../README.md) for setup and controls.
 - [x] Four DMA channels: immediate/VBlank/HBlank/sound FIFO timing, repeat, address control, IRQs.
 - [x] VBlank/HBlank/VCount/timer/keypad IRQ sources, IME/IE/IF wiring, Halt/IntrWait wake.
 - [x] Key input register (active-low KEYINPUT), keypad IRQ.
-- [ ] Serial / link cable (not required for single-player; stub).
+- [x] Serial / link cable multiplayer (GBA Multi-Player 16-bit and Normal 8/32-bit over non-blocking WinSock2 TCP).
 
 ### Cartridge / persistence
 - [x] ROM loading, power-of-two mirror masking, header save-type signature detection.
@@ -77,4 +77,4 @@ See the [README](../README.md) for setup and controls.
 - [x] DMG/CGB background, window, sprite priorities, palettes, OAM and VRAM DMA.
 - [x] Basic PSG mapping and cartridge RAM for ROM-only, MBC1, MBC2, MBC3 (RAM + persistent RTC), MBC5 (rumble), MBC7 (tilt + 93LC56 EEPROM) and HuC1.
 - [x] Exact LCD Mode 3 timing, STAT IRQ blocking, falling-edge DIV/TAC timer and TIMA reload delay.
-- [ ] Serial link cable multiplayer.
+- [x] Serial link cable multiplayer (GB/GBC `SB`/`SC` master & slave over loopback/LAN TCP).
