@@ -557,3 +557,254 @@ test "Game Pak bus preserves the high bank and mirrors all three wait regions" {
         destroy(g)
     }
 }
+
+fn eeprom_rom(sig: str) -> Vec<u8> {
+    let rom: Vec<u8> = Vec.filled(1024, 0)
+    let i: u64 = 0
+    while i < sig.len() {
+        rom[32 + i] = sig.byte(i)
+        i += 1
+    }
+    rom
+}
+
+@overflow(wrap)
+fn eeprom_dma_write_block(g: Gba, eeprom_addr: u32, addr_bits: u32, block: u32, payload: u64) needs { std.Unsafe } {
+    let buf: u32 = 0x02000000
+    let p = buf
+    // Upper bits of each halfword are intentionally noisy; EEPROM uses only bit 0.
+    write16(g, p, 0xFFFE | 1); p += 2
+    write16(g, p, 0xFFFE | 0); p += 2
+    let i = addr_bits
+    while i > 0 {
+        i -= 1
+        write16(g, p, 0xA5A0 | ((block >> i) & 1))
+        p += 2
+    }
+    let j: u64 = 64
+    while j > 0 {
+        j -= 1
+        write16(g, p, 0x5A50 | ((payload >> j) & 1).to_u32())
+        p += 2
+    }
+    write16(g, p, 0xFFFE | 0)
+    let count = 2 + addr_bits + 64 + 1
+    io_write32(g, 0x0D4, buf)
+    io_write32(g, 0x0D8, eeprom_addr)
+    io_write32(g, 0x0DC, 0x80000000 | count)
+}
+
+@overflow(wrap)
+fn eeprom_dma_read_block(g: Gba, eeprom_addr: u32, addr_bits: u32, block: u32) -> u64 needs { std.Unsafe } {
+    let req: u32 = 0x02000400
+    let dst: u32 = 0x02000800
+    let p = req
+    write16(g, p, 1); p += 2
+    write16(g, p, 1); p += 2
+    let i = addr_bits
+    while i > 0 {
+        i -= 1
+        write16(g, p, (block >> i) & 1)
+        p += 2
+    }
+    write16(g, p, 0)
+    io_write32(g, 0x0D4, req)
+    io_write32(g, 0x0D8, eeprom_addr)
+    io_write32(g, 0x0DC, 0x80000000 | (2 + addr_bits + 1))
+    io_write32(g, 0x0D4, eeprom_addr)
+    io_write32(g, 0x0D8, dst)
+    io_write32(g, 0x0DC, 0x80000000 | 68)
+    assert read16(g, dst) == 0
+    assert read16(g, dst + 2) == 0
+    assert read16(g, dst + 4) == 0
+    assert read16(g, dst + 6) == 0
+    let word: u64 = 0
+    let k: u32 = 0
+    while k < 64 {
+        let bit = read16(g, dst + 8 + k * 2)
+        assert bit == 0 || bit == 1
+        word = (word << 1) | bit.to_u64()
+        k += 1
+    }
+    word
+}
+
+test "eeprom 4Kbit writes and reads 64-bit blocks via DMA3 and isolates /CS2" {
+    provide { Mem, std.Unsafe } {
+        let g = start(eeprom_rom("EEPROM_V122"))
+        assert g.save_kind == SAVE_EEPROM
+        assert save_view_len(g) == 0x2000
+        assert read16(g, 0x0D000000) == 1
+        assert read16(g, 0x0DFFFF00) == 1
+        // /CS2 (SRAM/Flash space) must not interact with the EEPROM state machine.
+        assert read8(g, 0x0E000000) == 0xFF
+        write8(g, 0x0E000000, 1)
+        write8(g, 0x0E000000, 1)
+        assert read16(g, 0x0D000000) == 1
+
+        let payload: u64 = 0xDEADBEEF_01234567
+        eeprom_dma_write_block(g, 0x0D000000, 6, 0x3F, payload)
+        assert g.dirty.read() == 1
+        assert save_view_len(g) == 512
+        assert read16(g, 0x0D000000) == 1
+        // Stored in wire order (MSB byte first) at block 63 (offset 504..511).
+        assert g.save.read_at(504) == 0xDE
+        assert g.save.read_at(505) == 0xAD
+        assert g.save.read_at(506) == 0xBE
+        assert g.save.read_at(507) == 0xEF
+        assert g.save.read_at(508) == 0x01
+        assert g.save.read_at(509) == 0x23
+        assert g.save.read_at(510) == 0x45
+        assert g.save.read_at(511) == 0x67
+
+        assert eeprom_dma_read_block(g, 0x0DFFFF00, 6, 0x3F) == payload
+        assert read16(g, 0x0DFFFF00) == 1
+        // Unwritten blocks remain erased (all 0xFF).
+        assert eeprom_dma_read_block(g, 0x0D000000, 6, 0) == 0xFFFF_FFFF_FFFF_FFFF
+
+        // Re-enabling DMA3 without rewriting DMA3CNT_L reloads the latched count (68).
+        let req: u32 = 0x02000400
+        write16(g, req + 0, 1); write16(g, req + 2, 1)
+        let b: u32 = 0
+        while b < 6 { write16(g, req + 4 + b * 2, 1); b += 1 }
+        write16(g, req + 16, 0)
+        io_write32(g, 0x0D4, req)
+        io_write32(g, 0x0D8, 0x0D000000)
+        io_write32(g, 0x0DC, 0x80000009)
+        io_write32(g, 0x0D4, 0x0D000000)
+        io_write32(g, 0x0D8, 0x02000A00)
+        io_write32(g, 0x0DC, 0x80000044)
+        // Re-trigger same 68-halfword read after a second 9-bit request.
+        io_write32(g, 0x0D4, req)
+        io_write32(g, 0x0D8, 0x0D000000)
+        io_write32(g, 0x0DC, 0x80000009)
+        io_write32(g, 0x0D4, 0x0D000000)
+        io_write32(g, 0x0D8, 0x02000C00)
+        io_write16(g, 0x0DC, 68)
+        io_write16(g, 0x0DE, 0x8000)
+        assert read16(g, 0x02000C00) == 0
+        assert read16(g, 0x02000C08) == 1
+        // Now re-enable DMA3CNT_H directly with latched count=68 after resetting read.
+        io_write32(g, 0x0D4, req)
+        io_write32(g, 0x0D8, 0x0D000000)
+        io_write16(g, 0x0DC, 9)
+        io_write16(g, 0x0DE, 0x8000)
+        io_write32(g, 0x0D4, 0x0D000000)
+        io_write32(g, 0x0D8, 0x02000E00)
+        io_write16(g, 0x0DC, 68)
+        io_write16(g, 0x0DE, 0x8000)
+        io_write32(g, 0x0D4, 0x0D000000)
+        io_write32(g, 0x0D8, 0x02001000)
+        write16(g, 0x02001088, 0xBEEF)
+        io_write16(g, 0x0DE, 0x8000)
+        // Sentinel immediately past 68 halfwords must remain untouched.
+        assert read16(g, 0x02001088) == 0xBEEF
+        destroy(g)
+    }
+}
+
+test "eeprom 64Kbit persists high blocks across reset and save reload" {
+    provide { Mem, std.Unsafe } {
+        let rom = eeprom_rom("EEPROM_V124")
+        let g = start(rom)
+        let high_val: u64 = 0xCAFEBABE_10203040
+        let low_val: u64 = 0x01234567_89ABCDEF
+        eeprom_dma_write_block(g, 0x0DFFFF00, 14, 0x03FF, high_val)
+        // Upper 4 bits of a 14-bit address are ignored (0x3405 masks to block 5).
+        eeprom_dma_write_block(g, 0x0DFFFF00, 14, 0x3405, low_val)
+        assert save_view_len(g) == 8192
+        assert eeprom_dma_read_block(g, 0x0DFFFF00, 14, 0x03FF) == high_val
+        assert eeprom_dma_read_block(g, 0x0DFFFF00, 14, 5) == low_val
+
+        // Start a read and reset mid-stream: FSM returns to idle while save data stays intact.
+        let req: u32 = 0x02000400
+        write16(g, req, 1); write16(g, req + 2, 1)
+        let i: u32 = 0
+        while i < 15 { write16(g, req + 4 + i * 2, 0); i += 1 }
+        io_write32(g, 0x0D4, req)
+        io_write32(g, 0x0D8, 0x0DFFFF00)
+        io_write32(g, 0x0DC, 0x80000011)
+        assert read16(g, 0x0DFFFF00) == 0
+        let _ = reset(g)
+        assert read16(g, 0x0DFFFF00) == 1
+        assert save_view_len(g) == 8192
+
+        // Snapshot save bytes, reload into a fresh emulator, and read back via DMA3.
+        let saved: Vec<u8> = []
+        let k: u64 = 0
+        while k < save_view_len(g) {
+            saved.push_byte(g.save.read_at(k))
+            k += 1
+        }
+        destroy(g)
+
+        let g2 = start(rom)
+        load_save(g2, saved)
+        assert g2.dirty.read() == 0
+        assert save_view_len(g2) == 8192
+        assert eeprom_dma_read_block(g2, 0x0DFFFF00, 14, 0x03FF) == high_val
+        assert eeprom_dma_read_block(g2, 0x0DFFFF00, 14, 5) == low_val
+        destroy(g2)
+    }
+}
+
+test "eeprom on a 32 MiB ROM maps only 0x0DFFFF00..0x0DFFFFFF and preserves upper ROM" {
+    provide { Mem, std.Unsafe } {
+        let g0 = allocate_machine(0x1000010, 0)
+        assert g0.arena != 0
+        g0.rom.write_at(0x1000000, 0x11)
+        g0.rom.write_at(0x1000001, 0x22)
+        g0.rom.write_at(0x1000002, 0x33)
+        g0.rom.write_at(0x1000003, 0x44)
+        let g = setup_save(g0, SAVE_EEPROM)
+        let _ = reset(g)
+        // Below 0x0DFFFF00 is still Game Pak ROM on > 16 MiB cartridges.
+        assert read16(g, 0x0D000000) == 0x2211
+        assert read32(g, 0x0D000000) == 0x44332211
+        write16(g, 0x0D000000, 1)
+        assert read16(g, 0x0DFFFF00) == 1
+        let val: u64 = 0x11223344_55667788
+        eeprom_dma_write_block(g, 0x0DFFFF00, 14, 0x0123, val)
+        assert eeprom_dma_read_block(g, 0x0DFFFF00, 14, 0x0123) == val
+        assert read32(g, 0x0D000000) == 0x44332211
+        destroy(g)
+    }
+}
+
+test "eeprom load_save infers 512B width and aborted reads accept a fresh command" {
+    provide { Mem, std.Unsafe } {
+        let rom = eeprom_rom("EEPROM_V122")
+        let g = start(rom)
+        let img: Vec<u8> = Vec.filled(512, 0xFF)
+        let b: u64 = 0
+        while b < 8 { img[7 * 8 + b] = (b + 1).to_u8(); b += 1 }
+        load_save(g, img)
+        assert save_view_len(g) == 512
+
+        // Issue a 6-bit read bit-by-bit (no DMA3) to confirm load_save set 6-bit width.
+        write16(g, 0x0DFFFF00, 1)
+        write16(g, 0x0DFFFF00, 1)
+        // Block 7 = 0b000111
+        write16(g, 0x0DFFFF00, 0); write16(g, 0x0DFFFF00, 0); write16(g, 0x0DFFFF00, 0)
+        write16(g, 0x0DFFFF00, 1); write16(g, 0x0DFFFF00, 1); write16(g, 0x0DFFFF00, 1)
+        write16(g, 0x0DFFFF00, 0)
+        // Read only the 4 dummy bits + 6 data bits (aborting early).
+        let k: u32 = 0
+        while k < 4 { assert read16(g, 0x0DFFFF00) == 0; k += 1 }
+        k = 0
+        while k < 6 { let _ = read16(g, 0x0DFFFF00); k += 1 }
+
+        // A fresh DMA3 read must cleanly cancel the unfinished read tail.
+        assert eeprom_dma_read_block(g, 0x0DFFFF00, 6, 7) == 0x01020304_05060708
+
+        // Loading an 8 KiB file and then reading with 9-bit DMA3 narrows save_view_len to 512B.
+        let padded: Vec<u8> = Vec.filled(8192, 0xFF)
+        b = 0
+        while b < 8 { padded[7 * 8 + b] = (0xA0 + b).to_u8(); b += 1 }
+        load_save(g, padded)
+        assert save_view_len(g) == 8192
+        assert eeprom_dma_read_block(g, 0x0DFFFF00, 6, 7) == 0xA0A1A2A3_A4A5A6A7
+        assert save_view_len(g) == 512
+        destroy(g)
+    }
+}

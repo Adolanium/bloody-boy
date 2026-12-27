@@ -77,14 +77,18 @@ pub fn dma_write_count(g: Gba, ch: u32, v: u32) needs { std.Unsafe } {
 @overflow(wrap)
 pub fn dma_write_control(g: Gba, ch: u32, v: u32) needs { std.Unsafe } {
     let ctrl = v & 0xFFFF
+    let was_on = d_get(g, ch, D_ON)
     io_w16(g, d_reg(ch, 3), ctrl)
     if (ctrl & 0x8000) == 0 {
         d_set(g, ch, D_ON, 0)
         return
     }
-    // A fresh enable reloads the programmed addresses. Only internal cursors advance.
-    d_set(g, ch, D_SRC, io_r32(g, d_reg(ch, 0)))
-    d_set(g, ch, D_DST, io_r32(g, d_reg(ch, 1)))
+    // A fresh enable reloads the programmed addresses and latched word count.
+    if was_on == 0 {
+        d_set(g, ch, D_SRC, io_r32(g, d_reg(ch, 0)))
+        d_set(g, ch, D_DST, io_r32(g, d_reg(ch, 1)))
+        d_set(g, ch, D_CUR, d_get(g, ch, D_LATCH))
+    }
     d_set(g, ch, D_CTRL, ctrl)
     d_set(g, ch, D_ON, 1)
     let timing = (ctrl >> 12) & 3
@@ -134,9 +138,12 @@ fn dma_run(g: Gba, ch: u32) needs { std.Unsafe } {
         return
     }
     let left = d_get(g, ch, D_CUR)
-    let total = left
     if left == 0 { left = count_normalize(ch, 0) }
+    let total = left
     let n = left
+    if ch == 3 && !wide && is_eeprom_addr(g, dst & 0x0FFFFFFF) {
+        eeprom_dma_begin(g, n)
+    }
     while n > 0 {
         let v = if wide { read32(g, src) } else { read16(g, src) }
         if wide { write32(g, dst, v) } else { write16(g, dst, v) }

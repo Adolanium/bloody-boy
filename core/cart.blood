@@ -1,16 +1,27 @@
 namespace bba.core
 
+@inline(always)
 @overflow(wrap)
 fn sc_get(g: Gba, off: u64) -> u32 needs { std.Unsafe } {
-    g.scratch.read_at(off).to_u32() | (g.scratch.read_at(off + 1).to_u32() << 8) | (g.scratch.read_at(off + 2).to_u32() << 16) | (g.scratch.read_at(off + 3).to_u32() << 24)
+    std.ffi.MutPtr.from_raw<u32>(g.scratch.raw() + off).read()
 }
 
+@inline(always)
 @overflow(wrap)
 fn sc_set(g: Gba, off: u64, v: u32) needs { std.Unsafe } {
-    g.scratch.write_at(off, (v & 0xFF).to_u8())
-    g.scratch.write_at(off + 1, ((v >> 8) & 0xFF).to_u8())
-    g.scratch.write_at(off + 2, ((v >> 16) & 0xFF).to_u8())
-    g.scratch.write_at(off + 3, ((v >> 24) & 0xFF).to_u8())
+    std.ffi.MutPtr.from_raw<u32>(g.scratch.raw() + off).write(v)
+}
+
+@inline(always)
+@overflow(wrap)
+fn sc_get64(g: Gba, off: u64) -> u64 needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u64>(g.scratch.raw() + off).read()
+}
+
+@inline(always)
+@overflow(wrap)
+fn sc_set64(g: Gba, off: u64, v: u64) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u64>(g.scratch.raw() + off).write(v)
 }
 
 /// Fills the save backing store with erased-flash value 0xFF.
@@ -34,11 +45,30 @@ pub fn load_save(g: Gba, bytes: [u8]) needs { std.Unsafe } {
         g.save.write_at(i, bytes[i])
         i += 1
     }
+    if g.save_kind == SAVE_EEPROM {
+        if bytes.len() == 0 {
+            sc_set(g, SC_EEPROM_BUF, 0)
+            sc_set(g, SC_SAVE_LEN, 0x2000)
+        } else if bytes.len() <= 0x200 {
+            sc_set(g, SC_EEPROM_BUF, 6)
+            sc_set(g, SC_SAVE_LEN, 0x200)
+        } else {
+            sc_set(g, SC_EEPROM_BUF, 14)
+            sc_set(g, SC_SAVE_LEN, 0x2000)
+        }
+        sc_set(g, SC_EEPROM_STATE, EEPROM_IDLE)
+    }
     g.dirty.write(0)
 }
 
 @overflow(wrap)
-pub fn save_view_len(g: Gba) -> u64 { g.save_len.to_u64() }
+pub fn save_view_len(g: Gba) -> u64 needs { std.Unsafe } {
+    if g.save_kind == SAVE_EEPROM {
+        let n = sc_get(g, SC_SAVE_LEN)
+        if n != 0 { return n.to_u64() }
+    }
+    g.save_len.to_u64()
+}
 
 /// Finds a literal signature in the cartridge ROM.
 @overflow(wrap)
@@ -83,6 +113,9 @@ fn setup_save(g: Gba, k: u32) -> Gba needs { std.Unsafe } {
     let out = g
     out.save_kind = k
     out.save_len = if k == SAVE_FLASH128 { 0x20000 } else if k == SAVE_FLASH64 { 0x10000 } else if k == SAVE_EEPROM { 0x2000 } else { 0x8000 }
+    sc_set(out, SC_SAVE_LEN, out.save_len)
+    sc_set(out, SC_EEPROM_BUF, 0)
+    sc_set(out, SC_EEPROM_STATE, EEPROM_IDLE)
     save_erase_all(out)
     out
 }
@@ -99,7 +132,14 @@ fn save_index(g: Gba, off: u32) -> u64 needs { std.Unsafe } {
 }
 
 @overflow(wrap)
-pub fn cart_read(g: Gba, low: u32, width: u32) -> u32 needs { std.Unsafe } {
+pub fn cart_bus_read(g: Gba, a: u32, width: u32) -> u32 needs { std.Unsafe } {
+    if (a >> 24) == 13 {
+        if is_eeprom_addr(g, a) { return eeprom_read_bit(g) }
+        let off = a & g.rom_mask
+        return if width == 1 { rom_byte(g, off) } else if width == 2 { rom_half(g, off) } else { rom_word(g, off) }
+    }
+    let raw = a & 0x00FFFFFF
+    let low = if width == 1 { raw } else if width == 2 { raw & 0x1FFFE } else { raw & 0x1FFFC }
     let k = g.save_kind
     if k == SAVE_SRAM {
         let v: u32 = 0
@@ -128,11 +168,13 @@ pub fn cart_read(g: Gba, low: u32, width: u32) -> u32 needs { std.Unsafe } {
         }
         return v
     }
-    if k == SAVE_EEPROM {
-        // EEPROM is a serial device; the data line reads as 1 when idle.
-        return 1
-    }
+    // EEPROM lives on Wait State 2 (0x0Dxxxxxx), not /CS2 (0x0Exxxxxx).
     0xFF
+}
+
+@overflow(wrap)
+pub fn cart_read(g: Gba, low: u32, width: u32) -> u32 needs { std.Unsafe } {
+    cart_bus_read(g, 0x0E000000 | (low & 0x00FFFFFF), width)
 }
 
 pub const FLASH_READ_ARRAY: u32 = 0
@@ -251,7 +293,13 @@ fn flash_write(g: Gba, low: u32, value: u32) needs { std.Unsafe } {
 }
 
 @overflow(wrap)
-pub fn cart_write(g: Gba, low: u32, width: u32, value: u32) needs { std.Unsafe } {
+pub fn cart_bus_write(g: Gba, a: u32, width: u32, value: u32) needs { std.Unsafe } {
+    if (a >> 24) == 13 {
+        if is_eeprom_addr(g, a) { eeprom_write_bit(g, value & 1) }
+        return
+    }
+    let raw = a & 0x00FFFFFF
+    let low = if width == 1 { raw } else if width == 2 { raw & 0x1FFFE } else { raw & 0x1FFFC }
     let k = g.save_kind
     if k == SAVE_SRAM {
         let i: u32 = 0
@@ -270,20 +318,150 @@ pub fn cart_write(g: Gba, low: u32, width: u32, value: u32) needs { std.Unsafe }
         }
         return
     }
-    if k == SAVE_EEPROM {
-        eeprom_write_bit(g, value & 1)
-    }
+}
+
+@overflow(wrap)
+pub fn cart_write(g: Gba, low: u32, width: u32, value: u32) needs { std.Unsafe } {
+    cart_bus_write(g, 0x0E000000 | (low & 0x00FFFFFF), width, value)
 }
 
 @overflow(wrap)
 pub fn cart_reset(g: Gba) needs { std.Unsafe } {
     sc_set(g, SC_FLASH_MODE, FLASH_READ_ARRAY)
     sc_set(g, SC_FLASH_BANK, 0)
+    sc_set(g, SC_EEPROM_STATE, EEPROM_IDLE)
 }
 
-// EEPROM serial protocol (placeholder state machine, filled in later).
+// ---------------------------------------------------------------------------
+// GBA serial EEPROM (4 Kbit / 512 B with 6-bit addresses and 64 Kbit / 8 KiB
+// with 14-bit addresses). 64-bit blocks are stored in wire order (MSB first,
+// first transmitted byte at offset +0) for .sav compatibility with standard
+// GBA emulators.
+// ---------------------------------------------------------------------------
+
+pub const EEPROM_IDLE: u32 = 0
+pub const EEPROM_CMD: u32 = 1
+pub const EEPROM_READ_ADDR: u32 = 2
+pub const EEPROM_READ_STOP: u32 = 3
+pub const EEPROM_READ_DATA: u32 = 4
+pub const EEPROM_WRITE_ADDR: u32 = 5
+pub const EEPROM_WRITE_DATA: u32 = 6
+pub const EEPROM_WRITE_STOP: u32 = 7
+
+/// Detects 4 Kbit (9/73 bits) vs 64 Kbit (17/81 bits) EEPROM width from a DMA3
+/// command transfer length and starts a fresh serial frame.
 @overflow(wrap)
-fn eeprom_write_bit(g: Gba, bit: u32) needs { std.Unsafe } {
-    let _ = g
-    let _ = bit
+pub fn eeprom_dma_begin(g: Gba, count: u32) needs { std.Unsafe } {
+    if count == 9 || count == 73 {
+        sc_set(g, SC_EEPROM_BUF, 6)
+        sc_set(g, SC_SAVE_LEN, 0x200)
+        sc_set(g, SC_EEPROM_STATE, EEPROM_IDLE)
+    } else if count == 17 || count == 81 {
+        sc_set(g, SC_EEPROM_BUF, 14)
+        sc_set(g, SC_SAVE_LEN, 0x2000)
+        sc_set(g, SC_EEPROM_STATE, EEPROM_IDLE)
+    }
+}
+
+@overflow(wrap)
+pub fn eeprom_write_bit(g: Gba, bit: u32) needs { std.Unsafe } {
+    let b = bit & 1
+    let state = sc_get(g, SC_EEPROM_STATE)
+    if state == EEPROM_READ_DATA {
+        sc_set(g, SC_EEPROM_STATE, EEPROM_IDLE)
+        state = EEPROM_IDLE
+    }
+    let width: u32 = if sc_get(g, SC_EEPROM_BUF) == 6 { 6 } else { 14 }
+    let mask: u32 = if width == 6 { 0x3F } else { 0x3FF }
+    match state {
+        EEPROM_IDLE => {
+            if b != 0 {
+                sc_set(g, SC_EEPROM_STATE, EEPROM_CMD)
+            }
+        }
+        EEPROM_CMD => {
+            sc_set(g, SC_EEPROM_ADDR, 0)
+            sc_set(g, SC_EEPROM_COUNT, 0)
+            sc_set64(g, SC_EEPROM_BITS, 0)
+            sc_set(g, SC_EEPROM_STATE, if b != 0 { EEPROM_READ_ADDR } else { EEPROM_WRITE_ADDR })
+        }
+        EEPROM_READ_ADDR => {
+            let addr = (sc_get(g, SC_EEPROM_ADDR) << 1) | b
+            let count = sc_get(g, SC_EEPROM_COUNT) + 1
+            sc_set(g, SC_EEPROM_ADDR, addr)
+            sc_set(g, SC_EEPROM_COUNT, count)
+            if count >= width {
+                sc_set(g, SC_EEPROM_STATE, EEPROM_READ_STOP)
+            }
+        }
+        EEPROM_READ_STOP => {
+            let base = ((sc_get(g, SC_EEPROM_ADDR) & mask) << 3).to_u64()
+            let word: u64 = 0
+            let i: u64 = 0
+            while i < 8 {
+                word = (word << 8) | g.save.read_at(base + i).to_u64()
+                i += 1
+            }
+            sc_set64(g, SC_EEPROM_BITS, word)
+            sc_set(g, SC_EEPROM_READ, 68)
+            sc_set(g, SC_EEPROM_STATE, EEPROM_READ_DATA)
+        }
+        EEPROM_WRITE_ADDR => {
+            let addr = (sc_get(g, SC_EEPROM_ADDR) << 1) | b
+            let count = sc_get(g, SC_EEPROM_COUNT) + 1
+            sc_set(g, SC_EEPROM_ADDR, addr)
+            sc_set(g, SC_EEPROM_COUNT, count)
+            if count >= width {
+                sc_set(g, SC_EEPROM_COUNT, 0)
+                sc_set64(g, SC_EEPROM_BITS, 0)
+                sc_set(g, SC_EEPROM_STATE, EEPROM_WRITE_DATA)
+            }
+        }
+        EEPROM_WRITE_DATA => {
+            let word = (sc_get64(g, SC_EEPROM_BITS) << 1) | b.to_u64()
+            let count = sc_get(g, SC_EEPROM_COUNT) + 1
+            sc_set64(g, SC_EEPROM_BITS, word)
+            sc_set(g, SC_EEPROM_COUNT, count)
+            if count >= 64 {
+                sc_set(g, SC_EEPROM_STATE, EEPROM_WRITE_STOP)
+            }
+        }
+        EEPROM_WRITE_STOP => {
+            let base = ((sc_get(g, SC_EEPROM_ADDR) & mask) << 3).to_u64()
+            let word = sc_get64(g, SC_EEPROM_BITS)
+            let i: u64 = 0
+            while i < 8 {
+                let shift = (7 - i) * 8
+                g.save.write_at(base + i, ((word >> shift) & 0xFF).to_u8())
+                i += 1
+            }
+            g.dirty.write(1)
+            sc_set(g, SC_EEPROM_STATE, EEPROM_IDLE)
+        }
+        _ => sc_set(g, SC_EEPROM_STATE, EEPROM_IDLE)
+    }
+}
+
+@overflow(wrap)
+pub fn eeprom_read_bit(g: Gba) -> u32 needs { std.Unsafe } {
+    if sc_get(g, SC_EEPROM_STATE) != EEPROM_READ_DATA {
+        return 1
+    }
+    let rem = sc_get(g, SC_EEPROM_READ)
+    if rem == 0 {
+        sc_set(g, SC_EEPROM_STATE, EEPROM_IDLE)
+        return 1
+    }
+    rem -= 1
+    sc_set(g, SC_EEPROM_READ, rem)
+    let bit: u32 = if rem >= 64 {
+        0
+    } else {
+        let word = sc_get64(g, SC_EEPROM_BITS)
+        ((word >> rem.to_u64()) & 1).to_u32()
+    }
+    if rem == 0 {
+        sc_set(g, SC_EEPROM_STATE, EEPROM_IDLE)
+    }
+    bit
 }

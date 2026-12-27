@@ -146,7 +146,7 @@ Preferences live in `%LOCALAPPDATA%\BloodyBoy-v1.settings`. Changes to speed, vo
 <p align="center">Bloody Boy identifies cartridges by their headers, including dual-mode <code>.gb</code> and raw <code>.bin</code> images.</p>
 
 <p align="center">Use uncompressed images. Classic cartridge types include ROM-only, MBC1, MBC2, MBC3 RAM, and MBC5.<br>
-GBA EEPROM support is incomplete. Keep backups of your saves.</p>
+GBA saves support SRAM, 64K/128K Flash, and 512B/8K EEPROM. Keep backups of your saves.</p>
 
 <h2 align="center">Under the hood</h2>
 

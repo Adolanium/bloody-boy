@@ -19,7 +19,7 @@ See the [README](../README.md) for setup and controls.
 - [x] I/O register read/write paths for video, sound, DMA, timers, IRQ, keys, waitstate.
 - [ ] Open-bus emulation and waitstate timing.
 - [x] Save hardware: SRAM, FLASH 64K/128K with command state machine and bank switching.
-- [ ] EEPROM serial protocol.
+- [x] EEPROM serial protocol (4Kbit/512B and 64Kbit/8KB via DMA3 on Wait State 2).
 - [ ] RTC / GPIO.
 
 ### Video
