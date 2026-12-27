@@ -1,6 +1,6 @@
 Package {
     name: "bba.gui"
-    version: "0.1.0"
+    version: "0.3.0"
     entry: "bba.gui.main"
     deps: [Dep { name: "bba.core", source: .Path { path: "../core" }, allow_ffi: true }]
     ffi: Ffi {
@@ -93,10 +93,13 @@ Package {
             "waveOutClose",
             "timeBeginPeriod",
             "timeEndPeriod",
+            "joyGetPosEx",
+            "XInputGetState",
+            "XInputSetState",
             "bba_wndproc",
         ]
         windows: Link {
-            libs: ["user32", "gdi32", "comdlg32", "winmm", "kernel32", "shell32", "comctl32", "uxtheme", "dwmapi"]
+            libs: ["user32", "gdi32", "comdlg32", "winmm", "xinput", "kernel32", "shell32", "comctl32", "uxtheme", "dwmapi"]
         }
     }
 }

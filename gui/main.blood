@@ -117,6 +117,12 @@ pub extern service W32 {
     fn waveOutClose(hwo: u64) -> u32 = "waveOutClose"
     fn timeBeginPeriod(ms: u32) -> u32 = "timeBeginPeriod"
     fn timeEndPeriod(ms: u32) -> u32 = "timeEndPeriod"
+    fn joyGetPosEx(id: u32, info: u64) -> u32 = "joyGetPosEx"
+}
+
+pub extern service X32 {
+    fn XInputGetState(user: u32, state: u64) -> u32 = "XInputGetState"
+    fn XInputSetState(user: u32, vib: u64) -> u32 = "XInputSetState"
 }
 
 // ---------------------------------------------------------------------------
@@ -146,6 +152,13 @@ const ST_AUD_EMPTY: u64 = 0x50   // queue drained unexpectedly between frames
 const ST_MENU: u64 = 0x58
 const ST_VOLUME: u64 = 0x60
 const ST_CHOICE: u64 = 0x64
+const ST_SLOT: u64 = 0x68        // u32 active save-state slot (1..9)
+const ST_DRC_PHASE: u64 = 0x6C   // u32 Q16 fractional resampler phase
+const ST_DRC_INTEG: u64 = 0x70   // i32 PI controller integrator
+const ST_DRC_PREVL: u64 = 0x74   // i32 previous left audio sample
+const ST_DRC_PREVR: u64 = 0x78   // i32 previous right audio sample
+const ST_TOAST_CODE: u64 = 0x7C  // u32 short title-bar status flash
+const ST_TOAST_NS: u64 = 0x80    // u64 expiry clock for status flash
 const OFF_LABEL: u64 = 0x1200
 
 const OFF_WC: u64 = 0x0100       // WNDCLASSEXW (80 bytes)
@@ -261,6 +274,25 @@ fn build_menu(m: std.ffi.MutPtr<u8>) needs { U32, std.Unsafe } {
     menu_item(m, emu, 1, "&Pause / Resume")
     menu_item(m, emu, 2, "&Reset")
     menu_item(m, emu, 0, "")
+    let slot = mr32(m, ST_SLOT)
+    let active_slot: u32 = if slot >= 1 && slot <= 9 { slot } else { 1 }
+    menu_item(m, emu, 130, "&Save state (slot $active_slot)\tF6")
+    menu_item(m, emu, 131, "&Load state (slot $active_slot)\tF7")
+    let slots = submenu(m, emu, "S&tate slot\tF8")
+    let si: u64 = 1
+    while si <= 9 {
+        menu_item(m, slots, 160 + si, "Slot $si")
+        si += 1
+    }
+    let save_slots = submenu(m, emu, "Save to s&lot")
+    let load_slots = submenu(m, emu, "Load &from slot")
+    si = 1
+    while si <= 9 {
+        menu_item(m, save_slots, 140 + si, "Slot $si")
+        menu_item(m, load_slots, 150 + si, "Slot $si")
+        si += 1
+    }
+    menu_item(m, emu, 0, "")
     let speed = submenu(m, emu, "Base &play speed")
     menu_item(m, speed, 100, "&Normal (1x)")
     menu_item(m, speed, 101, "&2x")
@@ -310,8 +342,10 @@ fn refresh_menu(m: std.ffi.MutPtr<u8>, paused: bool, speed: u32, mute: u32) need
     check_item(bar, 95, dark(m))
     check_item(bar, 1, paused)
     check_item(bar, 64, mr32(m, ST_INTSCALE) != 0)
+    let slot = mr32(m, ST_SLOT)
     let i: u32 = 0
     while i <= 10 {
+        if i >= 1 && i <= 9 { check_item(bar, 160 + i, slot == i) }
         if i >= 1 && i <= 4 { check_item(bar, 120 + i, m8(m, PROFILE + 2) == i) }
         if i < 5 { check_item(bar, 100 + i, speed == i) }
         if i < 3 { check_item(bar, 110 + i, mute == i) }
@@ -418,6 +452,9 @@ fn wnd_inner(hwnd: u64, msg: u32, wp: u64, lp: u64) -> u64 needs { U32, G32, W32
         let vk = (wp & 0xFF).to_u32()
         if vk == 0x70 { choose_command(m, 93) }
         else if vk == 0x71 { choose_command(m, 94) }
+        else if vk == 0x75 { choose_command(m, 130) } // F6 quick save state
+        else if vk == 0x76 { choose_command(m, 131) } // F7 quick load state
+        else if vk == 0x77 { choose_command(m, 132) } // F8 cycle state slot
         else if (lp & 0x4000_0000) == 0 { on_key_down(st, vk) }
         if vk == 0x79 { return U32.DefWindowProcW(hwnd, msg, wp, lp) }
         return 0
@@ -481,6 +518,10 @@ fn flush_audio(m: std.ffi.MutPtr<u8>) needs { W32, std.Unsafe } {
     mw32(m, ST_RING_COUNT, 0)
     mw32(m, ST_RING_R, 0)
     mw32(m, ST_RING_W, 0)
+    mw32(m, ST_DRC_PHASE, 0)
+    mw32(m, ST_DRC_INTEG, 0)
+    mw32(m, ST_DRC_PREVL, 0)
+    mw32(m, ST_DRC_PREVR, 0)
     mw32(m, ST_MUTED, 1)
 }
 
@@ -541,6 +582,25 @@ fn scale_sample(sample: i16, volume: i32) -> i16 {
     (sample.to_i32() * volume / 100).to_i16()
 }
 
+/// PI controller for dynamic audio rate control: returns (step_q16, next_integrator),
+/// clamping pitch skew within +/-0.5% (+/-328 / 65536).
+fn drc_compute_step(queued: i32, target: i32, integ0: i32) -> (u32, i32) {
+    let err = queued - target
+    let integ = std.num.clamp(integ0 + err / 64, -128, 128)
+    let skew = std.num.clamp(err / 24 + integ / 4, -328, 328)
+    ((65536 + skew).to_u32(), integ)
+}
+
+fn inflight_buffers(mask: u32) -> u32 {
+    let n: u32 = 0
+    let i: u32 = 0
+    while i < 4 {
+        if (mask & (1 << i)) != 0 { n += 1 }
+        i += 1
+    }
+    n
+}
+
 fn audio_after_frame(g: bba.core.Gba, m: std.ffi.MutPtr<u8>, st: u64, muted: bool) needs { W32, std.Unsafe } {
     let len = bba.core.audio_frames(g)
     if mr32(m, ST_AUDIO) != 0 && !muted && len > 0 {
@@ -550,16 +610,36 @@ fn audio_after_frame(g: bba.core.Gba, m: std.ffi.MutPtr<u8>, st: u64, muted: boo
         let volume = mr32(m, ST_VOLUME).to_i32()
         let count = mr32(m, ST_RING_COUNT)
         let w = mr32(m, ST_RING_W)
-        let i: u32 = 0
-        while i < len && count < RING_FRAMES {
-            let so = (i << 1).to_u64()
-            let dst = (((w + i) & (RING_FRAMES - 1)) << 1).to_u64()
-            ring.write_at(dst, scale_sample(src.read_at(so), volume))
-            ring.write_at(dst + 1, scale_sample(src.read_at(so + 1), volume))
-            i += 1
+        let queued = (count + inflight_buffers(mr32(m, ST_INFLIGHT)) * ABUF_FRAMES).to_i32()
+        let drc = drc_compute_step(queued, (3 * ABUF_FRAMES).to_i32(), mr32(m, ST_DRC_INTEG).to_i32())
+        let step = drc.0
+        mw32(m, ST_DRC_INTEG, drc.1.to_u32())
+        let phase = mr32(m, ST_DRC_PHASE)
+        let prev_l = mr32(m, ST_DRC_PREVL).to_i32()
+        let prev_r = mr32(m, ST_DRC_PREVR).to_i32()
+        let limit = len << 16
+        let written: u32 = 0
+        while phase < limit && count < RING_FRAMES {
+            let idx = phase >> 16
+            let frac = (phase & 0xFFFF).to_i32()
+            let cur_l = src.read_at((idx << 1).to_u64()).to_i32()
+            let cur_r = src.read_at(((idx << 1) + 1).to_u64()).to_i32()
+            let p_l = if idx == 0 { prev_l } else { src.read_at(((idx - 1) << 1).to_u64()).to_i32() }
+            let p_r = if idx == 0 { prev_r } else { src.read_at((((idx - 1) << 1) + 1).to_u64()).to_i32() }
+            let l = p_l + (((cur_l - p_l) * frac) >> 16)
+            let r = p_r + (((cur_r - p_r) * frac) >> 16)
+            let dst = (((w + written) & (RING_FRAMES - 1)) << 1).to_u64()
+            ring.write_at(dst, scale_sample(l.to_i16(), volume))
+            ring.write_at(dst + 1, scale_sample(r.to_i16(), volume))
+            phase += step
+            written += 1
             count += 1
         }
-        mw32(m, ST_RING_W, (w + i) & (RING_FRAMES - 1))
+        mw32(m, ST_DRC_PHASE, if phase >= limit { phase - limit } else { 0 })
+        let last = ((len - 1) << 1).to_u64()
+        mw32(m, ST_DRC_PREVL, src.read_at(last).to_i32().to_u32())
+        mw32(m, ST_DRC_PREVR, src.read_at(last + 1).to_i32().to_u32())
+        mw32(m, ST_RING_W, (w + written) & (RING_FRAMES - 1))
         mw32(m, ST_RING_COUNT, count)
         audio_drain(m, st)
     }
@@ -630,6 +710,15 @@ fn toggle_fullscreen(m: std.ffi.MutPtr<u8>, st: u64) needs { U32, std.Unsafe } {
 // ---------------------------------------------------------------------------
 
 fn sav_path_for(rom_path: str) -> str {
+    replace_ext(rom_path, ".sav")
+}
+
+fn state_path_for(rom_path: str, slot: u32) -> str {
+    let d: u32 = if slot >= 1 && slot <= 9 { slot } else { 1 }
+    replace_ext(rom_path, ".ss$d")
+}
+
+fn replace_ext(rom_path: str, ext: str) -> str {
     let bs: [u8] = rom_path
     let out: Vec<u8> = []
     let last_dot: u64 = 0xFFFF_FFFF_FFFF_FFFF
@@ -643,10 +732,7 @@ fn sav_path_for(rom_path: str) -> str {
     let cut = if last_dot != 0xFFFF_FFFF_FFFF_FFFF { last_dot } else { bs.len() }
     let j: u64 = 0
     while j < cut { out.push_byte(bs[j]); j += 1 }
-    out.push_byte(0x2E)
-    out.push_byte(0x73)
-    out.push_byte(0x61)
-    out.push_byte(0x76)
+    out.push_str(ext)
     std.bytes.to_str(out) ?? ""
 }
 
@@ -682,7 +768,7 @@ fn init_ui(m: std.ffi.MutPtr<u8>, st: u64) needs { K32, U32, std.Unsafe } {
     wstr(m, OFF_CLS, "BloodyBoy")
     wstr(m, OFF_TITLE, "Bloody Boy")
     // OPENFILENAMEW expects pairs of terminated strings and an extra NUL.
-    let filters: Vec<str> = ["Game cartridges", "*.gba;*.agb;*.gb;*.gbc;*.sgb;*.bin", "Game Boy Advance", "*.gba;*.agb;*.bin", "Game Boy Color", "*.gbc", "Game Boy", "*.gb;*.sgb", "All files", "*.*"]
+    let filters: Vec<str> = ["Game cartridges", "*.gba;*.agb;*.gb;*.gbc;*.sgb;*.bin;*.zip", "Game Boy Advance", "*.gba;*.agb;*.bin", "Game Boy Color", "*.gbc", "Game Boy", "*.gb;*.sgb", "ZIP archives", "*.zip", "All files", "*.*"]
     let at = OFF_FILTER
     let n: u64 = 0
     while n < filters.len() {
@@ -719,7 +805,7 @@ fn init_ui(m: std.ffi.MutPtr<u8>, st: u64) needs { K32, U32, std.Unsafe } {
 // Main loop.
 // ---------------------------------------------------------------------------
 
-fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, bba.core.Mem, std.Unsafe, K32, U32, G32, C32, W32 } {
+fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, bba.core.Mem, std.Unsafe, K32, U32, G32, C32, W32, X32 } {
     let st = K32.VirtualAlloc(0, MEM_SIZE, 0x3000, 4)
     if st == 0 { return 1 }
     let m = std.ffi.MutPtr.from_raw<u8>(st)
@@ -740,6 +826,7 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
     mw64(m, ST_HWND, hwnd)
     mw32(m, ST_RUN, 1)
     mw32(m, ST_INTSCALE, 1)
+    mw32(m, ST_SLOT, 1)
     let _ = U32.SetWindowLongPtrW(hwnd, 0xFFFF_FFFF_FFFF_FFEB, st)
     let prefs = profile_path(m)
     load_profile(m, prefs)
@@ -824,6 +911,29 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
                 fps_frames = 0
                 if mr32(m, ST_RUN) == 0 { continue }
             }
+            if choice == 130 || (choice >= 141 && choice <= 149) {
+                let slot = if choice == 130 { mr32(m, ST_SLOT) } else { choice - 140 }
+                let sp = state_path_for(rom_path, slot)
+                let snap = bba.core.save_state(g)
+                let ok = true
+                try { std.sys.Fs.write(sp, snap)? } catch { std.sys.IoError { .. } => { ok = false } }
+                mw32(m, ST_TOAST_CODE, if ok { 1 } else { 3 })
+                mw64(m, ST_TOAST_NS, std.sys.Clock.now() + 2_000_000_000)
+            }
+            if choice == 131 || (choice >= 151 && choice <= 159) {
+                let slot = if choice == 131 { mr32(m, ST_SLOT) } else { choice - 150 }
+                let sp = state_path_for(rom_path, slot)
+                let snap = std.sys.Fs.read(sp) ?? Vec.new()
+                let ok = snap.len() > 0 && bba.core.load_state(g, snap)
+                if ok { flush_audio(m); paused = false }
+                mw32(m, ST_TOAST_CODE, if ok { 2 } else { 4 })
+                mw64(m, ST_TOAST_NS, std.sys.Clock.now() + 2_000_000_000)
+            }
+            if choice == 132 || (choice >= 161 && choice <= 169) {
+                let next_slot = if choice == 132 { (mr32(m, ST_SLOT) % 9) + 1 } else { choice - 160 }
+                mw32(m, ST_SLOT, next_slot)
+                build_menu(m)
+            }
             if (cmd & 1) != 0 { paused = !paused }
             if (cmd & 2) != 0 {
                 let pending_save = g.dirty.read()
@@ -859,9 +969,10 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
             refresh_menu(m, paused, ff_idx, mute_mode)
         }
 
-        // Input state and fast-forward / mute modes.
-        bba.core.set_keys(g, mr32(m, ST_KEYS))
-        let held = (mr32(m, ST_HOT) & 1) != 0
+        // Input state (keyboard + gamepad) and fast-forward / mute modes.
+        let gp = poll_gamepad(m, st)
+        bba.core.set_keys(g, mr32(m, ST_KEYS) | gp.0)
+        let held = (mr32(m, ST_HOT) & 1) != 0 || gp.1
         let active_rate = if held { m8(m, PROFILE + 2) } else { ff_idx }
         let speed = rate_value(active_rate)
         let ff_active = speed != 1
@@ -930,8 +1041,18 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
             let sound = if save_failed { "Save failed" } else if !has_audio { "No audio" } else if muted { "Muted" } else { "Vol ${mr32(m, ST_VOLUME)}%" }
             let status = if paused { "Paused" } else { "${fps_x10 / 10}.${fps_x10 % 10} FPS  ${speed_pct}%" }
             let rate = if held { "  |  Turbo ${ffname}" } else if ff_idx != 0 { "  |  ${ffname}" } else { "" }
+            let toast = if t2 < mr64(m, ST_TOAST_NS) {
+                let sl = mr32(m, ST_SLOT)
+                match mr32(m, ST_TOAST_CODE) {
+                    1 => "  |  Saved slot $sl"
+                    2 => "  |  Loaded slot $sl"
+                    3 => "  |  State save failed"
+                    4 => "  |  No state in slot $sl"
+                    _ => ""
+                }
+            } else { "" }
             let console = if g.system == 2 { "GBC" } else if g.system == 1 { "GB" } else { "GBA" }
-            let title = "Bloody Boy  |  ${console}  |  ${status}${rate}  |  ${sound}"
+            let title = "Bloody Boy  |  ${console}  |  ${status}${rate}  |  ${sound}${toast}"
             wstr(m, OFF_TXT, title)
             let _ = U32.SetWindowTextW(hwnd, st + OFF_TXT)
         }
@@ -950,6 +1071,7 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
         let _ = W32.waveOutClose(mr64(m, ST_HWO))
     }
     let _ = W32.timeEndPeriod(1)
+    set_gamepad_rumble(m, st, false)
     bba.core.destroy(g)
     if mr32(m, ST_FS) != 0 { let _ = U32.DestroyMenu(mr64(m, ST_MENU)) }
     let _ = U32.DestroyWindow(hwnd)
@@ -958,9 +1080,19 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
-    provide { bba.core.Mem, std.Unsafe, K32, U32, G32, C32, W32 } {
+    provide { bba.core.Mem, std.Unsafe, K32, U32, G32, C32, W32, X32 } {
         gui_run()
     }
+}
+
+test "dynamic audio rate control steers gently within +/-0.5% bounds" {
+    let steady = drc_compute_step(3072, 3072, 0)
+    assert steady.0 == 65536 && steady.1 == 0
+    let low = drc_compute_step(1024, 3072, 0)
+    assert low.0 < 65536 && low.0 >= 65208
+    let high = drc_compute_step(8192, 3072, 128)
+    assert high.0 > 65536 && high.0 <= 65864
+    assert state_path_for("C:\\Games\\My Game.zip", 3) == "C:\\Games\\My Game.ss3"
 }
 
 test "volume scales signed PCM without overflow or changes at unity" {

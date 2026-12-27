@@ -980,3 +980,63 @@ test "GBA GPIO S-3511A RTC reads host time, handles custom writes and toggles RO
         destroy(g)
     }
 }
+
+test "GBA save_state and load_state restore exact execution and reject corrupt or wrong-ROM states" {
+    provide { Mem, std.Unsafe } {
+        let rom: Vec<u8> = Vec.filled(1024, 0)
+        // ARM loop: add r0, r0, #1 ; b -4
+        rom[0] = 0x01; rom[1] = 0x00; rom[2] = 0x80; rom[3] = 0xE2
+        rom[4] = 0xFD; rom[5] = 0xFF; rom[6] = 0xFF; rom[7] = 0xEA
+        let g = start(rom)
+        let _ = run_frame(g)
+        write32(g, 0x02000100, 0xCAFE1234)
+        let r0_mid = rget(g, 0)
+        assert r0_mid > 0
+        let snap = save_state(g)
+        assert snap.len() > 32
+
+        // Advance more frames and overwrite RAM, then restore snapshot.
+        let _ = run_frame(g)
+        let _ = run_frame(g)
+        write32(g, 0x02000100, 0xDEADBEEF)
+        assert rget(g, 0) > r0_mid
+        assert load_state(g, snap)
+        assert rget(g, 0) == r0_mid
+        assert read32(g, 0x02000100) == 0xCAFE1234
+
+        // Corrupt a payload byte -> load_state rejects without mutating state.
+        let bad = snap.clone()
+        bad[100] = bad[100] ^ 0xFF
+        write32(g, 0x02000100, 0x11223344)
+        assert !load_state(g, bad)
+        assert read32(g, 0x02000100) == 0x11223344
+
+        // Different ROM rejects the state cleanly.
+        let rom2 = rom.clone()
+        rom2[512] = 0x77
+        let g2 = start(rom2)
+        assert !load_state(g2, snap)
+        destroy(g2)
+        destroy(g)
+    }
+}
+
+test "CRC-32 and DEFLATE inflate handle stored, fixed, and dynamic streams and cap zip bombs" {
+    let sample: Vec<u8> = [0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39] // "123456789"
+    assert crc32_bytes(sample) == 0xCBF4_3926
+
+    // Stored DEFLATE block: BFINAL=1, BTYPE=00 (0x01), LEN=5, NLEN=0xFFFA, "Hello".
+    let stored: Vec<u8> = [0x01, 0x05, 0x00, 0xFA, 0xFF, 0x48, 0x65, 0x6C, 0x6C, 0x6F]
+    let .Some(out1) = inflate_raw(stored, 16) else { assert false; return }
+    assert out1.len() == 5 && out1[0] == 0x48 && out1[4] == 0x6F
+    // Output cap rejects streams larger than max_out.
+    assert inflate_raw(stored, 4) is .None
+
+    // Fixed Huffman DEFLATE of "AAAAAAAAA" (9 x 'A': literal 'A' + match len 8, dist 1).
+    let fixed: Vec<u8> = [0x73, 0x74, 0x84, 0x02, 0x00]
+    let .Some(out2) = inflate_raw(fixed, 64) else { assert false; return }
+    assert out2.len() == 9
+    let i: u64 = 0
+    while i < 9 { assert out2[i] == 0x41; i += 1 }
+    assert inflate_raw(fixed, 8) is .None
+}

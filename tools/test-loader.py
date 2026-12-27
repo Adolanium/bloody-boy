@@ -4,6 +4,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import zipfile
 
 
 def check(root, name, length, expected, signatures=()):
@@ -196,4 +197,21 @@ with tempfile.TemporaryDirectory() as tmp:
         (222, b"EEPROM_V"), (mb, b"FLASH_V"), (31 * mb - 1, b"FLASH1M_V")])
     check_eeprom_roundtrip(folder, "eeprom512", 6, 512, 3, bytes.fromhex("0123456789abcdef"), 4)
     check_eeprom_roundtrip(folder, "eeprom8k", 14, 8192, 677, bytes.fromhex("fedcba9876543210"), 678)
-    print("All ten loader and EEPROM integration cases passed.")
+
+    # ZIP integration tests: dynamic DEFLATE + Stored ZIP archives containing GBA & EEPROM ROMs.
+    exe = str(Path(sys.argv[1]).resolve())
+    for mode_name, comp in [("zip_deflate", zipfile.ZIP_DEFLATED), ("zip_stored", zipfile.ZIP_STORED)]:
+        rom_data = build_eeprom_writer_rom(6, 5, bytes.fromhex("a1b2c3d4e5f60718"))
+        # Add varied padding to force dynamic Huffman trees in ZIP_DEFLATED.
+        rom_data = rom_data + bytes((i * 73 + (i >> 3)) & 0xFF for i in range(4096))
+        zpath = folder / f"{mode_name}.zip"
+        with zipfile.ZipFile(zpath, "w", compression=comp) as zf:
+            zf.writestr("readme.txt", "ignored non-rom file")
+            zf.writestr("nested/game.gba", rom_data)
+        zout = folder / f"{mode_name}.sav"
+        subprocess.run([exe, "--headless", str(zpath), "1", "--save-out", str(zout)],
+                       capture_output=True, check=True, timeout=20)
+        zbytes = zout.read_bytes()
+        assert len(zbytes) == 512 and zbytes[40:48] == bytes.fromhex("a1b2c3d4e5f60718"), mode_name
+
+    print("All twelve loader, EEPROM and ZIP integration cases passed.")

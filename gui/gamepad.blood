@@ -1,0 +1,101 @@
+namespace bba.gui
+
+const OFF_XINPUT: u64 = 0x1B000     // 16 bytes XINPUT_STATE
+const OFF_XVIB: u64 = 0x1B010       // 4 bytes XINPUT_VIBRATION
+const OFF_JOYINFO: u64 = 0x1B020    // 52 bytes JOYINFOEX
+const ST_GP_RX: u64 = 0x1B060       // i32 right-stick X (-32768..32767)
+const ST_GP_RY: u64 = 0x1B064       // i32 right-stick Y (-32768..32767)
+const ST_GP_RUMBLE: u64 = 0x1B068   // u32 last rumble strength sent
+const GP_DEADZONE: i32 = 8192
+
+@inline(always)
+fn sign16(v: u32) -> i32 {
+    let x = v & 0xFFFF
+    if (x & 0x8000) != 0 { x.to_i32() - 65536 } else { x.to_i32() }
+}
+
+/// Converts XInput buttons, triggers and left stick into (gba_keys, turbo_held).
+pub fn xinput_to_keys(buttons: u32, rt: u32, lx: i32, ly: i32) -> (u32, bool) {
+    let keys: u32 = 0
+    if (buttons & 0x9000) != 0 { keys |= 1 }      // A or Y -> A
+    if (buttons & 0x6000) != 0 { keys |= 2 }      // B or X -> B
+    if (buttons & 0x0020) != 0 { keys |= 4 }      // Back -> Select
+    if (buttons & 0x0010) != 0 { keys |= 8 }      // Start -> Start
+    if (buttons & 0x0008) != 0 || lx > GP_DEADZONE { keys |= 16 }   // Right
+    if (buttons & 0x0004) != 0 || lx < -GP_DEADZONE { keys |= 32 }  // Left
+    if (buttons & 0x0001) != 0 || ly > GP_DEADZONE { keys |= 64 }   // Up
+    if (buttons & 0x0002) != 0 || ly < -GP_DEADZONE { keys |= 128 } // Down
+    if (buttons & 0x0200) != 0 { keys |= 256 }    // RB -> R
+    if (buttons & 0x0100) != 0 { keys |= 512 }    // LB -> L
+    (keys, rt > 128)
+}
+
+/// Converts winmm JOYINFOEX buttons, POV hat and X/Y axes into (gba_keys, turbo_held).
+pub fn joy_to_keys(buttons: u32, xpos: u32, ypos: u32, pov: u32) -> (u32, bool) {
+    let keys: u32 = 0
+    if (buttons & 1) != 0 { keys |= 1 }           // Button 1 -> A
+    if (buttons & 2) != 0 { keys |= 2 }           // Button 2 -> B
+    if (buttons & 64) != 0 || (buttons & 256) != 0 { keys |= 4 }  // Select
+    if (buttons & 128) != 0 || (buttons & 512) != 0 { keys |= 8 } // Start
+    if (buttons & 32) != 0 { keys |= 256 }        // R
+    if (buttons & 16) != 0 { keys |= 512 }        // L
+    if xpos > 49152 { keys |= 16 }
+    else if xpos < 16384 { keys |= 32 }
+    if ypos < 16384 { keys |= 64 }
+    else if ypos > 49152 { keys |= 128 }
+    if pov < 36000 {
+        if pov <= 4500 || pov >= 31500 { keys |= 64 }
+        if pov >= 4500 && pov <= 13500 { keys |= 16 }
+        if pov >= 13500 && pov <= 22500 { keys |= 128 }
+        if pov >= 22500 && pov <= 31500 { keys |= 32 }
+    }
+    (keys, (buttons & 8) != 0)
+}
+
+/// Polls player-0 XInput controller, falling back to winmm joystick 0 if disconnected.
+fn poll_gamepad(m: std.ffi.MutPtr<u8>, st: u64) -> (u32, bool) needs { X32, W32, std.Unsafe } {
+    if X32.XInputGetState(0, st + OFF_XINPUT) == 0 {
+        let buttons = mr16(m, OFF_XINPUT + 4)
+        let rt = m8(m, OFF_XINPUT + 7)
+        let lx = sign16(mr16(m, OFF_XINPUT + 8))
+        let ly = sign16(mr16(m, OFF_XINPUT + 10))
+        let rx = sign16(mr16(m, OFF_XINPUT + 12))
+        let ry = sign16(mr16(m, OFF_XINPUT + 14))
+        mw32(m, ST_GP_RX, rx.to_u32())
+        mw32(m, ST_GP_RY, ry.to_u32())
+        return xinput_to_keys(buttons, rt, lx, ly)
+    }
+    mw32(m, ST_GP_RX, 0)
+    mw32(m, ST_GP_RY, 0)
+    mw32(m, OFF_JOYINFO + 0, 52)
+    mw32(m, OFF_JOYINFO + 4, 0xFF)
+    if W32.joyGetPosEx(0, st + OFF_JOYINFO) == 0 {
+        let xpos = mr32(m, OFF_JOYINFO + 8)
+        let ypos = mr32(m, OFF_JOYINFO + 12)
+        let buttons = mr32(m, OFF_JOYINFO + 32)
+        let pov = mr32(m, OFF_JOYINFO + 40)
+        return joy_to_keys(buttons, xpos, ypos, pov)
+    }
+    (0, false)
+}
+
+fn set_gamepad_rumble(m: std.ffi.MutPtr<u8>, st: u64, on: bool) needs { X32, std.Unsafe } {
+    let level: u32 = if on { 0x6000 } else { 0 }
+    if mr32(m, ST_GP_RUMBLE) == level { return }
+    mw32(m, ST_GP_RUMBLE, level)
+    mw16(m, OFF_XVIB + 0, level)
+    mw16(m, OFF_XVIB + 2, level)
+    let _ = X32.XInputSetState(0, st + OFF_XVIB)
+}
+
+test "gamepad mapping converts XInput and winmm inputs into GBA key masks" {
+    let r1 = xinput_to_keys(0x1010, 200, 20000, 0) // A + Start + right stick + RT turbo
+    assert r1.0 == (1 | 8 | 16)
+    assert r1.1
+    let r2 = xinput_to_keys(0x0300, 0, -2000, -15000) // LB + RB + down (X inside deadzone)
+    assert r2.0 == (256 | 512 | 128)
+    assert !r2.1
+    let j1 = joy_to_keys(0x13, 32768, 32768, 4500) // A + B + L + POV up-right
+    assert j1.0 == (1 | 2 | 512 | 64 | 16)
+    assert !j1.1
+}

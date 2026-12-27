@@ -36,7 +36,7 @@ See the [README](../README.md) for setup and controls.
 - [x] PSG channels: 2 square, wave, noise; envelope, sweep, length, frame sequencer.
 - [x] Direct Sound A/B FIFOs clocked by Timer 0/1, DMA refill, mixing and master volume.
 - [x] Correct PSG sequencer timing and independent FIFO gains. Prime waveOut with three buffers on start and recovery.
-- [ ] Audio sync and buffering in the frontend (best-effort ring buffer; no dynamic rate control yet).
+- [x] Audio sync and buffering in the frontend (PI-controlled dynamic audio rate control with linear resampling).
 
 ### Timing, DMA, IRQ, input
 - [x] Four timers with prescalers, cascade, reload, overflow IRQs.
@@ -65,11 +65,11 @@ See the [README](../README.md) for setup and controls.
       fast-forward (auto mode) with opt-out (Mute off).
 - [x] Persistent saves: `.sav` next to the ROM auto-loaded on open, written back when dirty (checked about once per second)
       and on exit.
-- [ ] Dynamic audio rate control / underrun tuning (currently best-effort buffering).
+- [x] Dynamic audio rate control / underrun tuning (±0.5% PI-steered linear resampler over waveOut fill level).
 - [x] Native File, Emulation, View, Settings and Help menus with keyboard shortcuts, checked choices and app volume in 10% steps.
 - [x] Native tabbed Windows preferences dialog (F2), persistent playback settings, remappable buttons and shortcuts, hold/toggle fast-forward and separate speed targets.
 - [x] Optional dark title bar, menus, start screen and settings. Separate Emulation menu targets for base and fast-forward speed.
-- [ ] Gamepad and save states (out of scope for now).
+- [x] Gamepad support (XInput + winmm fallback), 9-slot checksummed save states (F6/F7/F8), and `.zip` cartridge extraction (DEFLATE/Stored).
 
 ## Game Boy and Game Boy Color
 

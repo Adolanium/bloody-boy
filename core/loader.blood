@@ -30,13 +30,37 @@ pub fn open_cartridge(path: str) -> Option<Gba> needs { Mem, std.Unsafe } {
     let length: Vec<u64> = [0]
     if Mem.file_size(file, mut length) == 0 { return .None }
     let size = length[0]
-    if size < 192 || size > MAX_ROM { return .None }
+    if size < 22 || size > MAX_ROM + 0x100000 { return .None }
     let section = Mem.mapping(file, 0, 2, 0, 0, 0)
     if section == 0 { return .None }
     defer { let _ = Mem.close(section) }
     let address = Mem.map_view(section, 4, 0, 0, size)
     if address == 0 { return .None }
     let data = std.ffi.MutPtr.from_raw<u8>(address)
+    // Support compressed .zip archives containing a single cartridge image.
+    let lower_path = std.text.ascii_lower_str(path)
+    let is_zip = std.text.ends_with(lower_path, ".zip") || (size >= 4 && data.read_at(0) == 0x50 && data.read_at(1) == 0x4B && data.read_at(2) == 0x03 && data.read_at(3) == 0x04)
+    if is_zip {
+        let archive: Vec<u8> = Vec.with_capacity(size)
+        let zi: u64 = 0
+        while zi < size { archive.push_byte(data.read_at(zi)); zi += 1 }
+        let _ = Mem.unmap(address)
+        let .Some(extracted) = zip_extract_cartridge(archive) else { return .None }
+        let entry_name = extracted.0
+        let rom_bytes = extracted.1
+        if !cartridge_header_ok(entry_name, rom_bytes, rom_bytes.len()) { return .None }
+        let gz = create(rom_bytes)
+        if gz.arena == 0 { return .None }
+        sync_host_time(gz)
+        if gb_prefix_supported(rom_bytes, rom_bytes.len()) { return .Some(gb_setup(gz)) }
+        let gz1 = cart_setup(gz)
+        let _ = reset(gz1)
+        return .Some(gz1)
+    }
+    if size < 192 || size > MAX_ROM {
+        let _ = Mem.unmap(address)
+        return .None
+    }
     let header: Vec<u8> = []
     let i: u64 = 0
     while i < 0x150 && i < size {

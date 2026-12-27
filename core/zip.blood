@@ -1,0 +1,446 @@
+namespace bba.core
+
+// IEEE 802.3 CRC-32 (shared by save states and ZIP verification).
+@overflow(wrap)
+pub fn crc32_bytes(data: [u8]) -> u32 {
+    let crc: u32 = 0xFFFF_FFFF
+    let i: u64 = 0
+    while i < data.len() {
+        crc ^= data[i].to_u32()
+        let b: u32 = 0
+        while b < 8 {
+            crc = if (crc & 1) != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 }
+            b += 1
+        }
+        i += 1
+    }
+    crc ^ 0xFFFF_FFFF
+}
+
+@inline(always)
+@overflow(wrap)
+fn slice_u16le(data: [u8], off: u64) -> u32 {
+    data[off].to_u32() | (data[off + 1].to_u32() << 8)
+}
+
+@inline(always)
+@overflow(wrap)
+fn slice_u32le(data: [u8], off: u64) -> u32 {
+    data[off].to_u32() | (data[off + 1].to_u32() << 8) | (data[off + 2].to_u32() << 16) | (data[off + 3].to_u32() << 24)
+}
+
+const LEN_BASE: [u32; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+    35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258
+]
+const LEN_EXTRA: [u32; 29] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+    3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0
+]
+const DIST_BASE: [u32; 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+    257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577
+]
+const DIST_EXTRA: [u32; 30] = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
+    7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13
+]
+const CL_ORDER: [u64; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+@overflow(wrap)
+fn huff_build(lens: [u8], start: u64, n: u64, mut counts: Vec<u16>, mut syms: Vec<u16>) -> bool {
+    let i: u64 = 0
+    while i < 16 { counts[i] = 0; i += 1 }
+    i = 0
+    while i < n {
+        let l = lens[start + i].to_u64()
+        if l > 15 { return false }
+        if l != 0 { counts[l] = counts[l] + 1 }
+        i += 1
+    }
+    let left: i32 = 1
+    let len: u64 = 1
+    while len <= 15 {
+        left = (left << 1) - counts[len].to_i32()
+        if left < 0 { return false }
+        len += 1
+    }
+    let offs: [u16; 16] = [0; 16]
+    len = 1
+    while len < 15 {
+        offs[len + 1] = offs[len] + counts[len]
+        len += 1
+    }
+    i = 0
+    while i < n {
+        let l = lens[start + i].to_u64()
+        if l != 0 {
+            let p = offs[l].to_u64()
+            syms[p] = i.to_u16()
+            offs[l] = offs[l] + 1
+        }
+        i += 1
+    }
+    true
+}
+
+/// Decompresses a raw RFC 1951 DEFLATE stream, bounded by `max_out` bytes.
+@overflow(wrap)
+pub fn inflate_raw(src: [u8], max_out: u64) -> Option<Vec<u8>> {
+    let out: Vec<u8> = Vec.with_capacity(if max_out < 65536 { max_out } else { 65536 })
+    let pos: u64 = 0
+    let bitbuf: u32 = 0
+    let bitcnt: u32 = 0
+
+    let lc: Vec<u16> = Vec.filled(16, 0)
+    let ls: Vec<u16> = Vec.filled(288, 0)
+    let dc: Vec<u16> = Vec.filled(16, 0)
+    let ds: Vec<u16> = Vec.filled(32, 0)
+    let cc: Vec<u16> = Vec.filled(16, 0)
+    let cs: Vec<u16> = Vec.filled(19, 0)
+    let lengths: Vec<u8> = Vec.filled(320, 0)
+
+    let done = false
+    while !done {
+        // Read 3-bit block header (BFINAL + BTYPE).
+        while bitcnt < 3 {
+            if pos >= src.len() { return .None }
+            bitbuf |= src[pos].to_u32() << bitcnt
+            pos += 1
+            bitcnt += 8
+        }
+        let bfinal = bitbuf & 1
+        let btype = (bitbuf >> 1) & 3
+        bitbuf >>= 3
+        bitcnt -= 3
+        if bfinal != 0 { done = true }
+
+        if btype == 0 {
+            // Stored (uncompressed) block: align to next byte boundary.
+            let back = (bitcnt >> 3).to_u64()
+            pos -= back
+            bitbuf = 0
+            bitcnt = 0
+            if pos + 4 > src.len() { return .None }
+            let blen = slice_u16le(src, pos)
+            let bnlen = slice_u16le(src, pos + 2)
+            pos += 4
+            if (blen ^ 0xFFFF) != bnlen { return .None }
+            let bl = blen.to_u64()
+            if pos + bl > src.len() || out.len() + bl > max_out { return .None }
+            let k: u64 = 0
+            while k < bl {
+                out.push_byte(src[pos + k])
+                k += 1
+            }
+            pos += bl
+            continue
+        }
+        if btype == 3 { return .None }
+
+        if btype == 1 {
+            // Fixed Huffman trees (RFC 1951 section 3.2.6).
+            let i: u64 = 0
+            while i < 144 { lengths[i] = 8; i += 1 }
+            while i < 256 { lengths[i] = 9; i += 1 }
+            while i < 280 { lengths[i] = 7; i += 1 }
+            while i < 288 { lengths[i] = 8; i += 1 }
+            if !huff_build(lengths, 0, 288, mut lc, mut ls) { return .None }
+            i = 0
+            while i < 32 { lengths[i] = 5; i += 1 }
+            if !huff_build(lengths, 0, 32, mut dc, mut ds) { return .None }
+        } else {
+            // Dynamic Huffman trees (RFC 1951 section 3.2.7).
+            while bitcnt < 14 {
+                if pos >= src.len() { return .None }
+                bitbuf |= src[pos].to_u32() << bitcnt
+                pos += 1
+                bitcnt += 8
+            }
+            let hlit = (bitbuf & 31).to_u64() + 257
+            let hdist = ((bitbuf >> 5) & 31).to_u64() + 1
+            let hclen = ((bitbuf >> 10) & 15).to_u64() + 4
+            bitbuf >>= 14
+            bitcnt -= 14
+            if hlit > 286 || hdist > 30 { return .None }
+
+            let cl_lens: Vec<u8> = Vec.filled(19, 0)
+            let ci: u64 = 0
+            while ci < hclen {
+                while bitcnt < 3 {
+                    if pos >= src.len() { return .None }
+                    bitbuf |= src[pos].to_u32() << bitcnt
+                    pos += 1
+                    bitcnt += 8
+                }
+                cl_lens[CL_ORDER[ci]] = (bitbuf & 7).to_u8()
+                bitbuf >>= 3
+                bitcnt -= 3
+                ci += 1
+            }
+            if !huff_build(cl_lens, 0, 19, mut cc, mut cs) { return .None }
+
+            let total = hlit + hdist
+            let idx: u64 = 0
+            while idx < total {
+                // Decode one code-length symbol.
+                let code: u32 = 0
+                let first: u32 = 0
+                let base_idx: u32 = 0
+                let sym: u32 = 999
+                let bl: u64 = 1
+                while bl <= 15 {
+                    if bitcnt == 0 {
+                        if pos >= src.len() { return .None }
+                        bitbuf = src[pos].to_u32()
+                        pos += 1
+                        bitcnt = 8
+                    }
+                    code |= bitbuf & 1
+                    bitbuf >>= 1
+                    bitcnt -= 1
+                    let cnt = cc[bl].to_u32()
+                    if code < first + cnt {
+                        sym = cs[(base_idx + code - first).to_u64()].to_u32()
+                        break
+                    }
+                    base_idx += cnt
+                    first = (first + cnt) << 1
+                    code <<= 1
+                    bl += 1
+                }
+                if sym == 999 { return .None }
+                if sym < 16 {
+                    lengths[idx] = sym.to_u8()
+                    idx += 1
+                } else {
+                    let rep: u64 = 0
+                    let fill: u8 = 0
+                    if sym == 16 {
+                        if idx == 0 { return .None }
+                        while bitcnt < 2 {
+                            if pos >= src.len() { return .None }
+                            bitbuf |= src[pos].to_u32() << bitcnt
+                            pos += 1
+                            bitcnt += 8
+                        }
+                        rep = (bitbuf & 3).to_u64() + 3
+                        bitbuf >>= 2
+                        bitcnt -= 2
+                        fill = lengths[idx - 1]
+                    } else if sym == 17 {
+                        while bitcnt < 3 {
+                            if pos >= src.len() { return .None }
+                            bitbuf |= src[pos].to_u32() << bitcnt
+                            pos += 1
+                            bitcnt += 8
+                        }
+                        rep = (bitbuf & 7).to_u64() + 3
+                        bitbuf >>= 3
+                        bitcnt -= 3
+                    } else {
+                        while bitcnt < 7 {
+                            if pos >= src.len() { return .None }
+                            bitbuf |= src[pos].to_u32() << bitcnt
+                            pos += 1
+                            bitcnt += 8
+                        }
+                        rep = (bitbuf & 127).to_u64() + 11
+                        bitbuf >>= 7
+                        bitcnt -= 7
+                    }
+                    if idx + rep > total { return .None }
+                    let r: u64 = 0
+                    while r < rep {
+                        lengths[idx] = fill
+                        idx += 1
+                        r += 1
+                    }
+                }
+            }
+            if lengths[256] == 0 { return .None }
+            if !huff_build(lengths, 0, hlit, mut lc, mut ls) { return .None }
+            if !huff_build(lengths, hlit, hdist, mut dc, mut ds) { return .None }
+        }
+
+        // Decode literal/length and distance symbols until End-Of-Block (256).
+        while true {
+            let code: u32 = 0
+            let first: u32 = 0
+            let base_idx: u32 = 0
+            let sym: u32 = 999
+            let bl: u64 = 1
+            while bl <= 15 {
+                if bitcnt == 0 {
+                    if pos >= src.len() { return .None }
+                    bitbuf = src[pos].to_u32()
+                    pos += 1
+                    bitcnt = 8
+                }
+                code |= bitbuf & 1
+                bitbuf >>= 1
+                bitcnt -= 1
+                let cnt = lc[bl].to_u32()
+                if code < first + cnt {
+                    sym = ls[(base_idx + code - first).to_u64()].to_u32()
+                    break
+                }
+                base_idx += cnt
+                first = (first + cnt) << 1
+                code <<= 1
+                bl += 1
+            }
+            if sym == 999 { return .None }
+            if sym < 256 {
+                if out.len() >= max_out { return .None }
+                out.push_byte(sym.to_u8())
+            } else if sym == 256 {
+                break
+            } else {
+                let li = (sym - 257).to_u64()
+                if li >= 29 { return .None }
+                let ex = LEN_EXTRA[li]
+                while bitcnt < ex {
+                    if pos >= src.len() { return .None }
+                    bitbuf |= src[pos].to_u32() << bitcnt
+                    pos += 1
+                    bitcnt += 8
+                }
+                let mlen = (LEN_BASE[li] + (bitbuf & ((1 << ex) - 1))).to_u64()
+                bitbuf >>= ex
+                bitcnt -= ex
+
+                // Decode distance symbol.
+                let dcode: u32 = 0
+                let dfirst: u32 = 0
+                let dbase: u32 = 0
+                let dsym: u32 = 999
+                let dbl: u64 = 1
+                while dbl <= 15 {
+                    if bitcnt == 0 {
+                        if pos >= src.len() { return .None }
+                        bitbuf = src[pos].to_u32()
+                        pos += 1
+                        bitcnt = 8
+                    }
+                    dcode |= bitbuf & 1
+                    bitbuf >>= 1
+                    bitcnt -= 1
+                    let cnt = dc[dbl].to_u32()
+                    if dcode < dfirst + cnt {
+                        dsym = ds[(dbase + dcode - dfirst).to_u64()].to_u32()
+                        break
+                    }
+                    dbase += cnt
+                    dfirst = (dfirst + cnt) << 1
+                    dcode <<= 1
+                    dbl += 1
+                }
+                if dsym >= 30 { return .None }
+                let dex = DIST_EXTRA[dsym.to_u64()]
+                while bitcnt < dex {
+                    if pos >= src.len() { return .None }
+                    bitbuf |= src[pos].to_u32() << bitcnt
+                    pos += 1
+                    bitcnt += 8
+                }
+                let dist = (DIST_BASE[dsym.to_u64()] + (bitbuf & ((1 << dex) - 1))).to_u64()
+                bitbuf >>= dex
+                bitcnt -= dex
+
+                if dist == 0 || dist > out.len() || out.len() + mlen > max_out { return .None }
+                let m: u64 = 0
+                while m < mlen {
+                    let b = out[out.len() - dist]
+                    out.push_byte(b)
+                    m += 1
+                }
+            }
+        }
+    }
+    .Some(out)
+}
+
+fn is_cartridge_ext(name: str) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    std.text.ends_with(lower, ".gba") || std.text.ends_with(lower, ".agb") ||
+    std.text.ends_with(lower, ".gbc") || std.text.ends_with(lower, ".gb") ||
+    std.text.ends_with(lower, ".sgb") || std.text.ends_with(lower, ".bin")
+}
+
+/// Extracts the first supported cartridge entry from an uncompressed or DEFLATE-compressed ZIP archive.
+@overflow(wrap)
+pub fn zip_extract_cartridge(archive: [u8]) -> Option<(str, Vec<u8>)> {
+    let total = archive.len()
+    if total < 22 { return .None }
+    // Locate End of Central Directory (PK\x05\x06).
+    let min_off: u64 = if total > 65557 { total - 65557 } else { 0 }
+    let eocd: u64 = 0xFFFF_FFFF_FFFF_FFFF
+    let p: u64 = total - 22
+    while true {
+        if slice_u32le(archive, p) == 0x0605_4B50 {
+            let clen = slice_u16le(archive, p + 20).to_u64()
+            if p + 22 + clen == total {
+                eocd = p
+                break
+            }
+        }
+        if p == min_off { break }
+        p -= 1
+    }
+    if eocd == 0xFFFF_FFFF_FFFF_FFFF { return .None }
+
+    let entries = slice_u16le(archive, eocd + 10).to_u64()
+    let cd_size = slice_u32le(archive, eocd + 12).to_u64()
+    let cd_off = slice_u32le(archive, eocd + 16).to_u64()
+    if cd_off + cd_size > total { return .None }
+
+    let cur = cd_off
+    let idx: u64 = 0
+    while idx < entries && cur + 46 <= cd_off + cd_size {
+        if slice_u32le(archive, cur) != 0x0201_4B50 { return .None }
+        let method = slice_u16le(archive, cur + 10)
+        let expected_crc = slice_u32le(archive, cur + 16)
+        let comp_size = slice_u32le(archive, cur + 20).to_u64()
+        let uncomp_size = slice_u32le(archive, cur + 24).to_u64()
+        let name_len = slice_u16le(archive, cur + 28).to_u64()
+        let extra_len = slice_u16le(archive, cur + 30).to_u64()
+        let cmt_len = slice_u16le(archive, cur + 32).to_u64()
+        let local_off = slice_u32le(archive, cur + 42).to_u64()
+        let next_cur = cur + 46 + name_len + extra_len + cmt_len
+        if next_cur > cd_off + cd_size { return .None }
+
+        let name_bytes: Vec<u8> = []
+        let ni: u64 = 0
+        while ni < name_len {
+            name_bytes.push_byte(archive[cur + 46 + ni])
+            ni += 1
+        }
+        let name = std.bytes.to_str(name_bytes) ?? ""
+        if is_cartridge_ext(name) && (method == 0 || method == 8) && uncomp_size >= 192 && uncomp_size <= MAX_ROM {
+            if local_off + 30 > total { return .None }
+            if slice_u32le(archive, local_off) != 0x0403_4B50 { return .None }
+            let l_name = slice_u16le(archive, local_off + 26).to_u64()
+            let l_extra = slice_u16le(archive, local_off + 28).to_u64()
+            let data_off = local_off + 30 + l_name + l_extra
+            if data_off + comp_size > total { return .None }
+            let comp: Vec<u8> = Vec.with_capacity(comp_size)
+            let ci: u64 = 0
+            while ci < comp_size {
+                comp.push_byte(archive[data_off + ci])
+                ci += 1
+            }
+            let raw: Vec<u8> = if method == 0 {
+                comp
+            } else {
+                let .Some(inflated) = inflate_raw(comp, uncomp_size) else { return .None }
+                inflated
+            }
+            if raw.len() != uncomp_size || crc32_bytes(raw) != expected_crc { return .None }
+            return .Some((name, raw))
+        }
+        cur = next_cur
+        idx += 1
+    }
+    .None
+}

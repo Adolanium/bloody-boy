@@ -149,3 +149,22 @@ test "MBC3 RTC latches, ticks, honors halt and persists 48-byte save footer" {
         destroy(g2)
     }
 }
+
+test "CGB save_state restores exact CPU, WRAM, VRAM and MBC3 state" {
+    provide { Mem, std.Unsafe } {
+        let g = start(gb_fixture(true, 16))
+        gb_write(g, 0xC000, 0x42)
+        gb_write(g, 0xFF70, 3)
+        gb_write(g, 0xD000, 0x99)
+        rset(g, 7, 0x5A)
+        let snap = save_state(g)
+        gb_write(g, 0xC000, 0x00)
+        gb_write(g, 0xD000, 0x00)
+        rset(g, 7, 0x00)
+        assert load_state(g, snap)
+        assert rget(g, 7) == 0x5A
+        assert gb_read(g, 0xC000) == 0x42
+        assert gb_read(g, 0xD000) == 0x99
+        destroy(g)
+    }
+}

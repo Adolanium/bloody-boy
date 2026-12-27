@@ -1,0 +1,136 @@
+namespace bba.core
+
+// Versioned binary save-state snapshot for GBA, DMG and CGB.
+// Every mutable field lives inside `g.arena`; raw pointers in `Gba` are
+// reconstructed from the arena base and are never serialized.
+const STATE_MAGIC: u32 = 0x5341_4242 // "BBAS"
+const STATE_VERSION: u32 = 1
+const STATE_HEADER: u64 = 32
+const STATE_SCRATCH_LEN: u64 = 0x2100
+const STATE_BGBUF_LEN: u64 = 0x40
+
+@overflow(wrap)
+fn state_rom_sig(g: Gba) -> u32 needs { std.Unsafe } {
+    let n: u64 = std.num.min(g.rom_bytes.to_u64(), 65536)
+    let h: u32 = 0x811C_9DC5 ^ g.rom_bytes
+    let i: u64 = 0
+    while i < n {
+        h = (h ^ g.rom.read_at(i).to_u32()) * 16777619
+        i += 1
+    }
+    h
+}
+
+@overflow(wrap)
+fn push_region(mut out: Vec<u8>, ptr: std.ffi.MutPtr<u8>, len: u64) needs { std.Unsafe } {
+    let i: u64 = 0
+    while i < len {
+        out.push_byte(ptr.read_at(i))
+        i += 1
+    }
+}
+
+@overflow(wrap)
+fn load_region(ptr: std.ffi.MutPtr<u8>, data: [u8], off: u64, len: u64) -> u64 needs { std.Unsafe } {
+    let i: u64 = 0
+    while i < len {
+        ptr.write_at(i, data[off + i])
+        i += 1
+    }
+    off + len
+}
+
+@overflow(wrap)
+fn state_region_sizes(g: Gba) -> (u64, u64, u64, u64, u64, u64) {
+    if g.system == 0 {
+        (0x40000, 0x8000, 0x400, 0x400, 0x18000, 0x400)
+    } else {
+        (0x10000, 0, 0x400, 0x400, 0x4000, 0xA0)
+    }
+}
+
+/// Captures a complete, checksummed snapshot of the running emulator.
+@overflow(wrap)
+pub fn save_state(g: Gba) -> Vec<u8> needs { std.Unsafe } {
+    let (ew, iw, io, pal, vr, oam) = state_region_sizes(g)
+    let slen = save_view_len(g)
+    let bg_len: u64 = if g.system == 0 { 0 } else { STATE_BGBUF_LEN }
+    let payload_len = ew + iw + io + pal + vr + oam + STATE_SCRATCH_LEN + bg_len + slen
+    let payload: Vec<u8> = Vec.with_capacity(payload_len)
+    push_region(mut payload, g.ewram, ew)
+    push_region(mut payload, g.iwram, iw)
+    push_region(mut payload, g.io, io)
+    push_region(mut payload, g.pal, pal)
+    push_region(mut payload, g.vram, vr)
+    push_region(mut payload, g.oam, oam)
+    push_region(mut payload, g.scratch, STATE_SCRATCH_LEN)
+    if bg_len > 0 {
+        push_region(mut payload, std.ffi.MutPtr.from_raw<u8>(g.bg_buf.raw()), bg_len)
+    }
+    push_region(mut payload, g.save, slen)
+
+    let crc = crc32_bytes(payload)
+    let out: Vec<u8> = Vec.with_capacity(STATE_HEADER + payload_len)
+    out.push_u32_le(STATE_MAGIC)
+    out.push_u32_le(STATE_VERSION)
+    out.push_u32_le(g.system)
+    out.push_u32_le(state_rom_sig(g))
+    out.push_u32_le(g.save_kind)
+    out.push_u32_le(slen.to_u32())
+    out.push_u32_le(payload_len.to_u32())
+    out.push_u32_le(crc)
+    out.push_bytes(payload)
+    out
+}
+
+/// Validates and restores a previously captured snapshot. Returns false without
+/// mutating emulator state if the snapshot is corrupt or belongs to another ROM.
+@overflow(wrap)
+pub fn load_state(g: Gba, data: [u8]) -> bool needs { std.Unsafe } {
+    if data.len() < STATE_HEADER { return false }
+    if slice_u32le(data, 0) != STATE_MAGIC { return false }
+    if slice_u32le(data, 4) != STATE_VERSION { return false }
+    if slice_u32le(data, 8) != g.system { return false }
+    if slice_u32le(data, 12) != state_rom_sig(g) { return false }
+    if slice_u32le(data, 16) != g.save_kind { return false }
+    let slen = slice_u32le(data, 20).to_u64()
+    let payload_len = slice_u32le(data, 24).to_u64()
+    let expected_crc = slice_u32le(data, 28)
+    let (ew, iw, io, pal, vr, oam) = state_region_sizes(g)
+    let bg_len: u64 = if g.system == 0 { 0 } else { STATE_BGBUF_LEN }
+    let max_save: u64 = g.save_len.to_u64() + (if gb_has_rtc(g) { 48 } else { 0 })
+    if slen > max_save { return false }
+    let expected_len = ew + iw + io + pal + vr + oam + STATE_SCRATCH_LEN + bg_len + slen
+    if payload_len != expected_len || data.len() != STATE_HEADER + payload_len { return false }
+
+    // Verify CRC-32 before touching any live emulator memory.
+    let crc: u32 = 0xFFFF_FFFF
+    let ci: u64 = STATE_HEADER
+    while ci < data.len() {
+        crc ^= data[ci].to_u32()
+        let b: u32 = 0
+        while b < 8 {
+            crc = if (crc & 1) != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 }
+            b += 1
+        }
+        ci += 1
+    }
+    if (crc ^ 0xFFFF_FFFF) != expected_crc { return false }
+
+    let off = STATE_HEADER
+    off = load_region(g.ewram, data, off, ew)
+    off = load_region(g.iwram, data, off, iw)
+    off = load_region(g.io, data, off, io)
+    off = load_region(g.pal, data, off, pal)
+    off = load_region(g.vram, data, off, vr)
+    off = load_region(g.oam, data, off, oam)
+    off = load_region(g.scratch, data, off, STATE_SCRATCH_LEN)
+    if bg_len > 0 {
+        off = load_region(std.ffi.MutPtr.from_raw<u8>(g.bg_buf.raw()), data, off, bg_len)
+    }
+    let _ = load_region(g.save, data, off, slen)
+    g.audio_len.write(0)
+    reset_playback(g)
+    g.dirty.write(1)
+    true
+}
