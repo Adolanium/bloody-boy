@@ -55,6 +55,8 @@ pub fn reset(g: Gba) -> u32 needs { std.Unsafe } {
     g.hblank.write(0)
     g.dirty.write(0)
     g.irq_line.write(0)
+    sc_set(g, HW_BIOS_LAST, BIOS_BOOT_WORD)
+    prefetch_reset(g)
 
     // Clear memories to the BIOS's post-boot state.
     let k: u64 = 0
@@ -71,6 +73,10 @@ pub fn reset(g: Gba) -> u32 needs { std.Unsafe } {
     while k < 0x400 { g.io.write_at(k, 0); k += 1 }
 
     io_w16(g, R_DISPCNT.to_u64(), 0x0080) // forced blank, mode 0
+    io_w16(g, R_BG2PA.to_u64(), 0x0100)
+    io_w16(g, R_BG2PA.to_u64() + 6, 0x0100)
+    io_w16(g, R_BG3PA.to_u64(), 0x0100)
+    io_w16(g, R_BG3PA.to_u64() + 6, 0x0100)
     io_w16(g, R_SOUNDBIAS.to_u64(), 0x0200)
     io_w(g, R_POSTFLG.to_u64(), 1)
 

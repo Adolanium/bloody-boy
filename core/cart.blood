@@ -179,6 +179,10 @@ pub fn cart_bus_read(g: Gba, a: u32, width: u32) -> u32 needs { std.Unsafe } {
         return v
     }
     // EEPROM lives on Wait State 2 (0x0Dxxxxxx), not /CS2 (0x0Exxxxxx).
+    // Cartridges with an ADXL202E tilt sensor expose latched X/Y axes on 0x0E008200..0x0E0085FF.
+    if k == SAVE_EEPROM && (raw & 0xFFFF) >= 0x8200 && (raw & 0xFFFF) <= 0x8500 {
+        return gba_tilt_read(g, raw)
+    }
     0xFF
 }
 
@@ -331,6 +335,9 @@ pub fn cart_bus_write(g: Gba, a: u32, width: u32, value: u32) needs { std.Unsafe
             i += 1
         }
         return
+    }
+    if k == SAVE_EEPROM && ((raw & 0xFFFF) == 0x8000 || (raw & 0xFFFF) == 0x8100) {
+        gba_tilt_write(g, raw, value)
     }
 }
 

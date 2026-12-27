@@ -19,6 +19,8 @@ fn gb_mapper(kind: u32) -> u32 {
         5 | 6 => 2
         15 | 16 | 17 | 18 | 19 => 3
         25 | 26 | 27 | 28 | 29 | 30 => 5
+        0x22 => 7
+        0xFF => 6
         _ => 255
     }
 }
@@ -74,7 +76,7 @@ fn gb_setup(g: Gba) -> Gba needs { std.Unsafe } {
     let out = g
     out.system = if (g.rom.read_at(0x143) & 128) != 0 { 2 } else { 1 }
     out.mapper = gb_mapper(g.rom.read_at(0x147).to_u32())
-    out.save_len = if out.mapper == 2 { 512 } else {
+    out.save_len = if out.mapper == 2 { 512 } else if out.mapper == 7 { 256 } else {
         match g.rom.read_at(0x149) {
             1 => 2048
             2 => 8192
@@ -86,6 +88,9 @@ fn gb_setup(g: Gba) -> Gba needs { std.Unsafe } {
     }
     save_erase_all(out)
     if gb_has_rtc(out) { mbc3_rtc_init(out) }
+    if out.mapper == 7 { mbc7_init(out) }
+    sc_set(out, HW_HUC1_IR, 0)
+    sc_set(out, HW_RUMBLE, 0)
     gb_reset(out)
     out
 }
@@ -111,7 +116,11 @@ fn gb_reset(g: Gba) needs { std.Unsafe } {
     rset(g, 8, 0xFFFE)
     rset(g, 9, 0x100)
     rset(g, 13, 1)
-    rset(g, 15, if g.mapper == 0 { 1 } else { 0 })
+    rset(g, 15, if g.mapper == 0 || g.mapper == 6 { 1 } else { 0 })
+    sc_set(g, HW_HUC1_IR, 0)
+    sc_set(g, HW_RUMBLE, 0)
+    if g.mapper == 7 { mbc7_init(g) }
+    g.bg_buf.write_at(7, 172)
     gb_set_io(g, 0, 0xCF)
     gb_set_io(g, 15, 1)
     gb_set_io(g, 0x40, 0x91)
@@ -141,6 +150,20 @@ fn gb_reset(g: Gba) needs { std.Unsafe } {
 fn gb_bank_write(g: Gba, a: u32, v: u32) needs { std.Unsafe } {
     let m = g.mapper
     if m == 0 { return }
+    if m == 7 { mbc7_bank_write(g, a, v); return }
+    if m == 6 {
+        // HuC1: 0x0000..0x1FFF selects IR mode (0x0E) vs RAM mode; 0x2000..0x3FFF ROM bank; 0x4000..0x5FFF RAM bank.
+        if a < 0x2000 {
+            sc_set(g, HW_HUC1_IR, if (v & 0x0F) == 0x0E { 1 } else { 0 })
+            rset(g, 15, 1)
+        } else if a < 0x4000 {
+            let bank = v & 0x3F
+            rset(g, 13, if bank == 0 { 1 } else { bank })
+        } else if a < 0x6000 {
+            rset(g, 14, v & 3)
+        }
+        return
+    }
     if m == 2 {
         if a < 0x4000 {
             if (a & 256) == 0 { rset(g, 15, if (v & 15) == 10 { 1 } else { 0 }) }
@@ -158,7 +181,12 @@ fn gb_bank_write(g: Gba, a: u32, v: u32) needs { std.Unsafe } {
             rset(g, 13, if bank == 0 { 1 } else { bank })
         }
     } else if a < 0x6000 {
-        rset(g, 14, v & (if m == 1 { 3 } else if m == 5 && g.rom.read_at(0x147) >= 28 { 7 } else { 15 }))
+        if m == 5 && g.rom.read_at(0x147) >= 28 {
+            sc_set(g, HW_RUMBLE, if (v & 8) != 0 { 1 } else { 0 })
+            rset(g, 14, v & 7)
+        } else {
+            rset(g, 14, v & (if m == 1 { 3 } else { 15 }))
+        }
     } else if m == 1 { g.bg_buf.write_at(0, v & 1) }
     else if m == 3 { mbc3_rtc_latch_write(g, v) }
 }
@@ -195,6 +223,8 @@ pub fn gb_read(g: Gba, addr: u32) -> u32 needs { std.Unsafe } {
     }
     if a < 0xA000 { return g.vram.read_at(((gb_io(g, 0x4F) & 1) * 8192 + (a & 8191)).to_u64()).to_u32() }
     if a < 0xC000 {
+        if g.mapper == 7 { return mbc7_read(g, a) }
+        if g.mapper == 6 && sc_get(g, HW_HUC1_IR) != 0 { return 0xC0 }
         if rget(g, 15) == 0 { return 255 }
         if g.mapper == 3 && rget(g, 14) >= 8 { return mbc3_rtc_read(g, rget(g, 14)) }
         if g.save_len == 0 { return 255 }
@@ -280,6 +310,8 @@ fn gb_write(g: Gba, addr: u32, value: u32) needs { std.Unsafe } {
         return
     }
     if a < 0xC000 {
+        if g.mapper == 7 { mbc7_write(g, a, v); return }
+        if g.mapper == 6 && sc_get(g, HW_HUC1_IR) != 0 { return }
         if rget(g, 15) != 0 {
             if g.mapper == 3 && rget(g, 14) >= 8 {
                 mbc3_rtc_write(g, rget(g, 14), v)
@@ -306,9 +338,53 @@ fn gb_write(g: Gba, addr: u32, value: u32) needs { std.Unsafe } {
                 return
             }
         }
-        4 => { g.bg_buf.write_at(1, 0); return }
-        0x41 => { gb_set_io(g, i, (v & 0x78) | (gb_io(g, i) & 7)); return }
+        4 => { g.bg_buf.write_at(1, 0); gb_timer_check_edge(g); return }
+        5 => {
+            // Writing TIMA during the 4-cycle overflow delay cancels reload; writing on the reload cycle is ignored.
+            let dly = g.bg_buf.read_at(6)
+            if dly == 0x100 { return }
+            if dly > 0 { g.bg_buf.write_at(6, 0) }
+            gb_set_io(g, 5, v)
+            return
+        }
+        6 => {
+            gb_set_io(g, 6, v)
+            if g.bg_buf.read_at(6) == 0x100 { gb_set_io(g, 5, v) }
+            return
+        }
+        7 => { gb_set_io(g, 7, v); gb_timer_check_edge(g); return }
+        0x40 => {
+            let was_on = (gb_io(g, 0x40) & 128) != 0
+            gb_set_io(g, 0x40, v)
+            let now_on = (v & 128) != 0
+            if was_on && !now_on {
+                g.line.write(0)
+                g.bg_buf.write_at(2, 0)
+                g.bg_buf.write_at(3, 0)
+                g.bg_buf.write_at(4, 0)
+                gb_set_io(g, 0x44, 0)
+                gb_set_io(g, 0x41, gb_io(g, 0x41) & 120)
+            } else if !was_on && now_on {
+                g.line.write(0)
+                g.bg_buf.write_at(2, 0)
+                g.bg_buf.write_at(3, 0)
+                g.bg_buf.write_at(4, 0)
+                gb_set_io(g, 0x44, 0)
+                gb_stat_update(g, 0, 2)
+            }
+            return
+        }
+        0x41 => {
+            gb_set_io(g, i, (v & 0x78) | (gb_io(g, i) & 7))
+            if (gb_io(g, 0x40) & 128) != 0 { gb_stat_update(g, g.line.read(), gb_io(g, 0x41) & 3) }
+            return
+        }
         0x44 => { return }
+        0x45 => {
+            gb_set_io(g, 0x45, v)
+            if (gb_io(g, 0x40) & 128) != 0 { gb_stat_update(g, g.line.read(), gb_io(g, 0x41) & 3) }
+            return
+        }
         0x46 => {
             let k: u32 = 0
             while k < 160 {

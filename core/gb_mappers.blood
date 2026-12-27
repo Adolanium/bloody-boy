@@ -1,0 +1,218 @@
+namespace bba.core
+
+// MBC7 (cartridge type 0x22) accelerometer + 256-byte 93LC56 Microwire serial EEPROM.
+// State inside SC_MBC7 (0x00D0..0x00FF):
+const M7_EN1: u64 = SC_MBC7 + 0       // u32 RAM enable 1 (0x0A written to 0x0000..0x1FFF)
+const M7_EN2: u64 = SC_MBC7 + 4       // u32 RAM enable 2 (0x40 written to 0x4000..0x5FFF)
+const M7_AX: u64 = SC_MBC7 + 8        // u32 latched 16-bit accel X (center 0x81D0)
+const M7_AY: u64 = SC_MBC7 + 12       // u32 latched 16-bit accel Y (center 0x81D0)
+const M7_LATCH: u64 = SC_MBC7 + 16    // u32 0=idle, 1=erased (0x55), 2=latched (0xAA)
+const M7_STATE: u64 = SC_MBC7 + 20    // u32 EEPROM FSM state
+const M7_PINS: u64 = SC_MBC7 + 24     // u32 last written CS/SK/DI + output DO in bit 0
+const M7_CMD: u64 = SC_MBC7 + 28      // u32 command / target word address
+const M7_BITS: u64 = SC_MBC7 + 32     // u32 bit counter
+const M7_SHIFT: u64 = SC_MBC7 + 36    // u32 16-bit shift register
+const M7_WEN: u64 = SC_MBC7 + 40      // u32 write-enable latch (EWEN/EWDS)
+
+const M7_EE_IDLE: u32 = 0
+const M7_EE_CMD: u32 = 1
+const M7_EE_READ: u32 = 2
+const M7_EE_WRITE: u32 = 3
+const M7_EE_WRAL: u32 = 4
+
+@overflow(wrap)
+pub fn mbc7_init(g: Gba) needs { std.Unsafe } {
+    sc_set(g, M7_EN1, 0)
+    sc_set(g, M7_EN2, 0)
+    sc_set(g, M7_AX, 0x8000)
+    sc_set(g, M7_AY, 0x8000)
+    sc_set(g, M7_LATCH, 0)
+    sc_set(g, M7_STATE, M7_EE_IDLE)
+    sc_set(g, M7_PINS, 1) // DO=1 when idle/ready
+    sc_set(g, M7_CMD, 0)
+    sc_set(g, M7_BITS, 0)
+    sc_set(g, M7_SHIFT, 0)
+    sc_set(g, M7_WEN, 0)
+}
+
+@overflow(wrap)
+pub fn mbc7_bank_write(g: Gba, a: u32, v: u32) needs { std.Unsafe } {
+    if a < 0x2000 {
+        sc_set(g, M7_EN1, if (v & 0x0F) == 0x0A { 1 } else { 0 })
+    } else if a < 0x4000 {
+        let bank = v & 0x7F
+        rset(g, 13, if bank == 0 { 1 } else { bank })
+    } else if a < 0x6000 {
+        sc_set(g, M7_EN2, if v == 0x40 { 1 } else { 0 })
+    }
+}
+
+@overflow(wrap)
+fn mbc7_eeprom_write(g: Gba, v: u32) needs { std.Unsafe } {
+    let prev = sc_get(g, M7_PINS)
+    let cs = (v >> 7) & 1
+    let sk = (v >> 6) & 1
+    let di = (v >> 1) & 1
+    let prev_sk = (prev >> 6) & 1
+    let dout = prev & 1
+    if cs == 0 {
+        sc_set(g, M7_STATE, M7_EE_IDLE)
+        sc_set(g, M7_PINS, (v & 0xFE) | 1)
+        return
+    }
+    if prev_sk == 0 && sk == 1 {
+        let state = sc_get(g, M7_STATE)
+        match state {
+            M7_EE_IDLE => {
+                if di != 0 {
+                    sc_set(g, M7_STATE, M7_EE_CMD)
+                    sc_set(g, M7_CMD, 0)
+                    sc_set(g, M7_BITS, 0)
+                }
+            }
+            M7_EE_CMD => {
+                let cmd = ((sc_get(g, M7_CMD) << 1) | di) & 0x3FF
+                let bits = sc_get(g, M7_BITS) + 1
+                sc_set(g, M7_CMD, cmd)
+                sc_set(g, M7_BITS, bits)
+                if bits == 10 {
+                    let op = (cmd >> 8) & 3
+                    let arg = cmd & 0xFF
+                    let word = arg & 0x7F
+                    if op == 2 {
+                        // READ: emit dummy 0 bit now, then 16 data bits MSB-first on subsequent edges.
+                        let val = le16(g.save, (word * 2).to_u64())
+                        sc_set(g, M7_SHIFT, val)
+                        sc_set(g, M7_BITS, 16)
+                        sc_set(g, M7_STATE, M7_EE_READ)
+                        dout = 0
+                    } else if op == 1 {
+                        // WRITE: collect 16 data bits MSB-first.
+                        sc_set(g, M7_CMD, word)
+                        sc_set(g, M7_SHIFT, 0)
+                        sc_set(g, M7_BITS, 0)
+                        sc_set(g, M7_STATE, M7_EE_WRITE)
+                    } else if op == 3 {
+                        // ERASE single word to 0xFFFF.
+                        if sc_get(g, M7_WEN) != 0 {
+                            put16(g.save, (word * 2).to_u64(), 0xFFFF)
+                            g.dirty.write(1)
+                        }
+                        sc_set(g, M7_STATE, M7_EE_IDLE)
+                        dout = 1
+                    } else {
+                        let sub = (arg >> 6) & 3
+                        if sub == 3 {
+                            sc_set(g, M7_WEN, 1)
+                            sc_set(g, M7_STATE, M7_EE_IDLE)
+                        } else if sub == 0 {
+                            sc_set(g, M7_WEN, 0)
+                            sc_set(g, M7_STATE, M7_EE_IDLE)
+                        } else if sub == 2 {
+                            // ERAL: erase all 128 words to 0xFFFF.
+                            if sc_get(g, M7_WEN) != 0 {
+                                let i: u64 = 0
+                                while i < 256 { g.save.write_at(i, 0xFF); i += 1 }
+                                g.dirty.write(1)
+                            }
+                            sc_set(g, M7_STATE, M7_EE_IDLE)
+                        } else {
+                            // WRAL: collect 16 data bits, then fill all 128 words.
+                            sc_set(g, M7_SHIFT, 0)
+                            sc_set(g, M7_BITS, 0)
+                            sc_set(g, M7_STATE, M7_EE_WRAL)
+                        }
+                        dout = 1
+                    }
+                }
+            }
+            M7_EE_READ => {
+                let bits = sc_get(g, M7_BITS)
+                if bits > 0 {
+                    let sh = sc_get(g, M7_SHIFT)
+                    dout = (sh >> 15) & 1
+                    sc_set(g, M7_SHIFT, (sh << 1) & 0xFFFF)
+                    sc_set(g, M7_BITS, bits - 1)
+                    if bits == 1 { sc_set(g, M7_STATE, M7_EE_IDLE) }
+                } else {
+                    dout = 1
+                    sc_set(g, M7_STATE, M7_EE_IDLE)
+                }
+            }
+            M7_EE_WRITE => {
+                let sh = ((sc_get(g, M7_SHIFT) << 1) | di) & 0xFFFF
+                let bits = sc_get(g, M7_BITS) + 1
+                sc_set(g, M7_SHIFT, sh)
+                sc_set(g, M7_BITS, bits)
+                if bits == 16 {
+                    if sc_get(g, M7_WEN) != 0 {
+                        let word = sc_get(g, M7_CMD) & 0x7F
+                        put16(g.save, (word * 2).to_u64(), sh)
+                        g.dirty.write(1)
+                    }
+                    sc_set(g, M7_STATE, M7_EE_IDLE)
+                    dout = 1
+                }
+            }
+            M7_EE_WRAL => {
+                let sh = ((sc_get(g, M7_SHIFT) << 1) | di) & 0xFFFF
+                let bits = sc_get(g, M7_BITS) + 1
+                sc_set(g, M7_SHIFT, sh)
+                sc_set(g, M7_BITS, bits)
+                if bits == 16 {
+                    if sc_get(g, M7_WEN) != 0 {
+                        let i: u64 = 0
+                        while i < 128 { put16(g.save, i * 2, sh); i += 1 }
+                        g.dirty.write(1)
+                    }
+                    sc_set(g, M7_STATE, M7_EE_IDLE)
+                    dout = 1
+                }
+            }
+            _ => sc_set(g, M7_STATE, M7_EE_IDLE)
+        }
+    }
+    sc_set(g, M7_PINS, (v & 0xFE) | (dout & 1))
+}
+
+@overflow(wrap)
+pub fn mbc7_read(g: Gba, a: u32) -> u32 needs { std.Unsafe } {
+    if sc_get(g, M7_EN1) == 0 || sc_get(g, M7_EN2) == 0 || a >= 0xB000 { return 0xFF }
+    match (a >> 4) & 0x0F {
+        2 => sc_get(g, M7_AX) & 0xFF
+        3 => (sc_get(g, M7_AX) >> 8) & 0xFF
+        4 => sc_get(g, M7_AY) & 0xFF
+        5 => (sc_get(g, M7_AY) >> 8) & 0xFF
+        6 => 0
+        7 => 0xFF
+        8 => sc_get(g, M7_PINS) & 0xC3
+        _ => 0xFF
+    }
+}
+
+@overflow(wrap)
+pub fn mbc7_write(g: Gba, a: u32, v: u32) needs { std.Unsafe } {
+    if sc_get(g, M7_EN1) == 0 || sc_get(g, M7_EN2) == 0 || a >= 0xB000 { return }
+    match (a >> 4) & 0x0F {
+        0 => {
+            if v == 0x55 {
+                sc_set(g, M7_AX, 0x8000)
+                sc_set(g, M7_AY, 0x8000)
+                sc_set(g, M7_LATCH, 1)
+            }
+        }
+        1 => {
+            if v == 0xAA && sc_get(g, M7_LATCH) == 1 {
+                let tx = sc_get(g, HW_TILT_X).to_i32()
+                let ty = sc_get(g, HW_TILT_Y).to_i32()
+                let ax = (0x81D0 - (tx * 0x70) / 32768) & 0xFFFF
+                let ay = (0x81D0 - (ty * 0x70) / 32768) & 0xFFFF
+                sc_set(g, M7_AX, ax.to_u32())
+                sc_set(g, M7_AY, ay.to_u32())
+                sc_set(g, M7_LATCH, 2)
+            }
+        }
+        8 => mbc7_eeprom_write(g, v)
+        _ => ()
+    }
+}

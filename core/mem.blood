@@ -41,7 +41,7 @@ pub fn read8(g: Gba, addr: u32) -> u32 needs { std.Unsafe } {
     let rg = a >> 24
     let low = a & 0x00FFFFFF
     match rg {
-        0 => g.bios.read_at((low & 0x3FFF).to_u64()).to_u32()
+        0 => bios_bus_read(g, a, 1)
         2 => g.ewram.read_at((low & 0x3FFFF).to_u64()).to_u32()
         3 => g.iwram.read_at((low & 0x7FFF).to_u64()).to_u32()
         4 => io_read8(g, low & 0x3FF)
@@ -51,7 +51,7 @@ pub fn read8(g: Gba, addr: u32) -> u32 needs { std.Unsafe } {
         8 => if low >= 0xC4 && low <= 0xC9 && gpio_readable(g) { cart_bus_read(g, a, 1) } else { rom_byte(g, a & g.rom_mask) }
         9 | 10 | 11 | 12 => rom_byte(g, a & g.rom_mask)
         13 | 14 | 15 => cart_bus_read(g, a, 1)
-        _ => g.open_bus.read() & 0xFF
+        _ => open_bus_read(g, a, 1)
     }
 }
 
@@ -62,7 +62,7 @@ pub fn read16(g: Gba, addr: u32) -> u32 needs { std.Unsafe } {
     let rg = a >> 24
     let low = a & 0x00FFFFFF
     match rg {
-        0 => le16(g.bios, (low & 0x3FFE).to_u64())
+        0 => bios_bus_read(g, a, 2)
         2 => le16(g.ewram, (low & 0x3FFFE).to_u64())
         3 => le16(g.iwram, (low & 0x7FFE).to_u64())
         4 => io_read16(g, low & 0x3FE),
@@ -72,7 +72,7 @@ pub fn read16(g: Gba, addr: u32) -> u32 needs { std.Unsafe } {
         8 => if low >= 0xC4 && low <= 0xC9 && gpio_readable(g) { cart_bus_read(g, a, 2) } else { rom_half(g, a & g.rom_mask) }
         9 | 10 | 11 | 12 => rom_half(g, a & g.rom_mask)
         13 | 14 | 15 => cart_bus_read(g, a, 2)
-        _ => g.open_bus.read() & 0xFFFF
+        _ => open_bus_read(g, a, 2)
     }
 }
 
@@ -83,7 +83,7 @@ pub fn read32(g: Gba, addr: u32) -> u32 needs { std.Unsafe } {
     let rg = a >> 24
     let low = a & 0x00FFFFFF
     match rg {
-        0 => le32(g.bios, (low & 0x3FFC).to_u64())
+        0 => bios_bus_read(g, a, 4)
         2 => le32(g.ewram, (low & 0x3FFFC).to_u64())
         3 => le32(g.iwram, (low & 0x7FFC).to_u64())
         4 => {
@@ -96,7 +96,7 @@ pub fn read32(g: Gba, addr: u32) -> u32 needs { std.Unsafe } {
         8 => if low >= 0xC4 && low <= 0xC9 && gpio_readable(g) { cart_bus_read(g, a, 4) } else { rom_word(g, a & g.rom_mask) }
         9 | 10 | 11 | 12 => rom_word(g, a & g.rom_mask)
         13 | 14 | 15 => cart_bus_read(g, a, 4)
-        _ => g.open_bus.read()
+        _ => open_bus_read(g, a, 4)
     }
 }
 
@@ -111,9 +111,7 @@ pub fn write8(g: Gba, addr: u32, value: u32) needs { std.Unsafe } {
         2 => g.ewram.write_at((low & 0x3FFFF).to_u64(), v.to_u8())
         3 => g.iwram.write_at((low & 0x7FFF).to_u64(), v.to_u8())
         4 => io_write8(g, low & 0x3FF, v)
-        5 => g.pal.write_at((low & 0x3FF).to_u64(), v.to_u8())
-        6 => g.vram.write_at(vram_map(low & 0x1FFFF), v.to_u8())
-        7 => g.oam.write_at((low & 0x3FF).to_u64(), v.to_u8())
+        5 | 6 | 7 => video_write8(g, rg, low, v)
         8 => if low >= 0xC4 && low <= 0xC9 { cart_bus_write(g, a, 1, v) }
         13 | 14 | 15 => cart_bus_write(g, a, 1, v)
         _ => ()

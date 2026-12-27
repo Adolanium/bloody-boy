@@ -166,6 +166,7 @@ pub fn bios_irq_return(g: Gba) needs { std.Unsafe } {
     rset(g, 13, sp + 24)
     restore_spsr(g)
     let cpsr = g.cpsr.read()
+    sc_set(g, HW_BIOS_LAST, BIOS_IRQ_WORD)
     tick(g, 1)
     let target = lr - 4
     if (cpsr & CPSR_T) != 0 {

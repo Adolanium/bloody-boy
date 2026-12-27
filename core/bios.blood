@@ -33,6 +33,7 @@ pub fn hle_swi(g: Gba, number: u32, ret: u32, is_thumb: bool) needs { std.Unsafe
         0x2A => swi_sound_bias(g, rget(g, 0))
         _ => { let _ = ret; let _ = is_thumb }
     }
+    sc_set(g, HW_BIOS_LAST, BIOS_SWI_WORD)
 }
 
 @overflow(wrap)
@@ -235,11 +236,17 @@ fn swi_lz77(g: Gba, src0: u32, dst0: u32, vram: bool) needs { std.Unsafe } {
 @inline(always)
 @overflow(wrap)
 fn lz_put(g: Gba, dst0: u32, index: u32, b: u32, vram: bool) needs { std.Unsafe } {
-    // The "Vram" variants write 16-bit units, but the decompressed byte stream is packed
-    // normally (two bytes per halfword). Our VRAM is byte addressable, so both variants
-    // store the same byte stream.
-    let _ = vram
-    write8(g, dst0 + index, b & 0xFF)
+    let addr = dst0 + index
+    if vram {
+        // Real GBA VRAM rejects 8-bit OBJ writes and duplicates 8-bit BG writes, so
+        // the BIOS *Vram variants write 16-bit halfwords.
+        let base = addr & 0xFFFF_FFFE
+        let cur = read16(g, base)
+        let merged = if (addr & 1) == 0 { (cur & 0xFF00) | (b & 0xFF) } else { (cur & 0x00FF) | ((b & 0xFF) << 8) }
+        write16(g, base, merged)
+        return
+    }
+    write8(g, addr, b & 0xFF)
 }
 
 @inline(always)
@@ -282,9 +289,8 @@ fn swi_rl(g: Gba, src0: u32, dst0: u32, vram: bool) needs { std.Unsafe } {
         }
     }
     // The BIOS pads the output with zeros up to a 4-byte boundary (a halfword if odd for VRAM).
-    if vram && (written & 1) != 0 { write16(g, dst0 + written, 0); written += 1 }
     while (written & 3) != 0 {
-        write8(g, dst0 + written, 0)
+        lz_put(g, dst0, written, 0, vram)
         written += 1
     }
 }

@@ -1040,3 +1040,153 @@ test "CRC-32 and DEFLATE inflate handle stored, fixed, and dynamic streams and c
     while i < 9 { assert out2[i] == 0x41; i += 1 }
     assert inflate_raw(fixed, 8) is .None
 }
+
+test "WAITCNT waitstates, Game Pak prefetch, BIOS protection, and open-bus match GBA hardware" {
+    provide { Mem, std.Unsafe } {
+        let rom: Vec<u8> = Vec.filled(1024, 0)
+        // Two sequential ARM NOPs + MUL + NOP at 0x08000000:
+        // 0: mov r0, #1    (E3A00001)
+        // 4: mov r1, #0x10 (E3A01010)
+        // 8: mul r2, r0, r1 (E0020190) -> 2 internal cycles fill prefetch buffer!
+        // C: mov r3, #7    (E3A03007)
+        let code: Vec<u32> = [0xE3A00001, 0xE3A01010, 0xE0020190, 0xE3A03007]
+        let ci: u64 = 0
+        while ci < code.len() {
+            let w = code[ci]
+            rom[ci * 4 + 0] = (w & 0xFF).to_u8()
+            rom[ci * 4 + 1] = ((w >> 8) & 0xFF).to_u8()
+            rom[ci * 4 + 2] = ((w >> 16) & 0xFF).to_u8()
+            rom[ci * 4 + 3] = ((w >> 24) & 0xFF).to_u8()
+            ci += 1
+        }
+        let g = start(rom)
+        // Put recognizable word inside BIOS memory.
+        put32(g.bios, 0, 0xDEAD_BEEF)
+        // PC is 0x08000000 (>= 0x4000): reading BIOS returns protected last BIOS opcode, NOT 0xDEADBEEF.
+        assert read32(g, 0x0000_0000) == BIOS_BOOT_WORD
+        assert read16(g, 0x0000_0002) == ((BIOS_BOOT_WORD >> 16) & 0xFFFF)
+        // While executing inside BIOS (PC < 0x4000), reads return actual BIOS memory.
+        rset(g, 15, 0x0000_0108)
+        assert read32(g, 0x0000_0000) == 0xDEAD_BEEF
+        // Reading >= 0x4000 in region 0 returns open-bus (last fetched opcode).
+        rset(g, 15, 0x0800_0008)
+        arm_step(g)
+        assert read32(g, 0x0000_4000) == 0xE3A00001
+        assert read16(g, 0x0100_0002) == 0xE3A0
+
+        // Compare execution cycles with WS0 fast waitstates without vs with prefetch enabled.
+        let _ = reset(g)
+        io_write16(g, R_WAITCNT, 0x0018) // WS0 N=2, S=1, prefetch OFF
+        let t0 = g.now.read()
+        arm_step(g); arm_step(g); arm_step(g); arm_step(g)
+        let dt_off = g.now.read() - t0
+
+        let _ = reset(g)
+        io_write16(g, R_WAITCNT, 0x4018) // WS0 N=2, S=1, prefetch ON
+        let t1 = g.now.read()
+        arm_step(g); arm_step(g); arm_step(g); arm_step(g)
+        let dt_on = g.now.read() - t1
+        // Prefetch fills during MUL internal cycles and saves wait cycles on the following fetch!
+        assert dt_on < dt_off
+        destroy(g)
+    }
+}
+
+test "GBA GREENSWAP and 8-bit video bus write rules match hardware" {
+    provide { Mem, std.Unsafe } {
+        let g = start(tiny_rom())
+        io_write16(g, R_DISPCNT, 0x0403) // Mode 3 bitmap, BG2 on
+        // 8-bit write to Palette duplicates byte across the halfword.
+        write8(g, 0x0500_0001, 0x3A)
+        assert read16(g, 0x0500_0000) == 0x3A3A
+        // 8-bit write to BG VRAM duplicates byte across the halfword.
+        write8(g, 0x0600_0005, 0x7C)
+        assert read16(g, 0x0600_0004) == 0x7C7C
+        // 8-bit write to OBJ VRAM (>= 0x14000 in bitmap mode) and OAM are ignored.
+        write16(g, 0x0601_4000, 0x1234)
+        write8(g, 0x0601_4000, 0x99)
+        assert read16(g, 0x0601_4000) == 0x1234
+        write16(g, 0x0700_0000, 0x5678)
+        write8(g, 0x0700_0000, 0xAA)
+        assert read16(g, 0x0700_0000) == 0x5678
+
+        // Mode 3 pixels (0,0)=pure green (0x03E0) and (1,0)=pure red (0x001F).
+        write16(g, 0x0600_0000, 0x03E0)
+        write16(g, 0x0600_0002, 0x001F)
+        io_write16(g, 0x002, 0) // GREENSWAP off
+        ppu_reload_refs(g)
+        render_line(g, 0)
+        assert g.fb.read_at(0) == 0xFF00FF00
+        assert g.fb.read_at(1) == 0xFFFF0000
+        io_write16(g, 0x002, 1) // GREENSWAP on: green moves from pixel 0 to pixel 1 (making pixel 0 black, pixel 1 yellow!)
+        ppu_reload_refs(g)
+        render_line(g, 0)
+        assert g.fb.read_at(0) == 0xFF000000
+        assert g.fb.read_at(1) == 0xFFFFFF00
+        destroy(g)
+    }
+}
+
+test "GBA tilt sensor, Boktai solar sensor, and WarioWare gyro/rumble respond to host inputs" {
+    provide { Mem, std.Unsafe } {
+        // 1. ADXL202E tilt sensor on an EEPROM cartridge.
+        let rom_t: Vec<u8> = Vec.filled(1024, 0)
+        let sig: [u8] = "EEPROM_V124"
+        let i: u64 = 0
+        while i < sig.len() { rom_t[0xC0 + i] = sig[i]; i += 1 }
+        let gt = start(rom_t)
+        set_tilt(gt, 16384, -16384)
+        write8(gt, 0x0E00_8000, 0x55)
+        write8(gt, 0x0E00_8100, 0xAA)
+        let xlo = read8(gt, 0x0E00_8200)
+        let xhi = read8(gt, 0x0E00_8300)
+        let ylo = read8(gt, 0x0E00_8400)
+        let yhi = read8(gt, 0x0E00_8500)
+        assert (xhi & 0x80) != 0 // sample ready flag
+        let xv = xlo | ((xhi & 0xF) << 8)
+        let yv = ylo | ((yhi & 0xF) << 8)
+        assert xv == 0x320 && yv == 0x420
+        destroy(gt)
+
+        // 2. Boktai solar sensor (game code "U3IE").
+        let rom_s: Vec<u8> = Vec.filled(1024, 0)
+        rom_s[0xAC] = 0x55; rom_s[0xAD] = 0x33; rom_s[0xAE] = 0x49; rom_s[0xAF] = 0x45
+        let gs = start(rom_s)
+        set_solar_level(gs, 10) // bright sunlight -> threshold 32 clocks
+        write16(gs, 0x0800_00C8, 1) // GPIO readable
+        write16(gs, 0x0800_00C6, 7) // pins 0..2 output, pin 3 input
+        write16(gs, 0x0800_00C4, 2) // RST=1 (CS=0)
+        write16(gs, 0x0800_00C4, 0) // RST=0
+        let clocks: u32 = 0
+        while (read16(gs, 0x0800_00C4) & 8) == 0 && clocks < 255 {
+            write16(gs, 0x0800_00C4, 1)
+            write16(gs, 0x0800_00C4, 0)
+            clocks += 1
+        }
+        assert clocks == 32
+        destroy(gs)
+
+        // 3. WarioWare Twisted gyro + rumble (game code "RZWE").
+        let rom_g: Vec<u8> = Vec.filled(1024, 0)
+        rom_g[0xAC] = 0x52; rom_g[0xAD] = 0x5A; rom_g[0xAE] = 0x57; rom_g[0xAF] = 0x45
+        let gg = start(rom_g)
+        set_tilt(gg, 16384, 0) // expected 12-bit sample = 0x6C0 + 0x200 = 0x8C0
+        write16(gg, 0x0800_00C8, 1)
+        write16(gg, 0x0800_00C6, 0x0B) // pins 0, 1, 3 output; pin 2 data input
+        write16(gg, 0x0800_00C4, 0x08) // rumble ON
+        assert rumble_active(gg)
+        write16(gg, 0x0800_00C4, 0x01) // rumble OFF, pin 0 rising edge latches gyro
+        assert !rumble_active(gg)
+        let sample: u32 = 0
+        let b: u32 = 0
+        while b < 16 {
+            let bit = (read16(gg, 0x0800_00C4) >> 2) & 1
+            sample = (sample << 1) | bit
+            write16(gg, 0x0800_00C4, 0x02) // CLK high
+            write16(gg, 0x0800_00C4, 0x00) // CLK low shifts next bit
+            b += 1
+        }
+        assert sample == 0x08C0
+        destroy(gg)
+    }
+}

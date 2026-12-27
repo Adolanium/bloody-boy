@@ -526,6 +526,18 @@ fn render_line(g: Gba, y: u32) needs { std.Unsafe } {
         x += 1
     }
 
+    // GREENSWAP (0x04000002 bit 0): swap green channel between adjacent even/odd pixel pairs.
+    if (io_r16(g, 2) & 1) != 0 {
+        let gx: u32 = 0
+        while gx < 240 {
+            let p0 = g.fb.read_at((row + gx).to_u64())
+            let p1 = g.fb.read_at((row + gx + 1).to_u64())
+            g.fb.write_at((row + gx).to_u64(), (p0 & 0xFFFF_00FF) | (p1 & 0x0000_FF00))
+            g.fb.write_at((row + gx + 1).to_u64(), (p1 & 0xFFFF_00FF) | (p0 & 0x0000_FF00))
+            gx += 2
+        }
+    }
+
     // Advance the internal reference points of active affine layers.
     if mode == 1 || mode == 2 {
         let layer: u32 = 2
@@ -624,7 +636,7 @@ pub fn ppu_event(g: Gba) -> bool needs { std.Unsafe } {
             update_irq_line(g)
         }
         g.hblank.write(1)
-        dma_trigger(g, 2)
+        if line < 160 { dma_trigger(g, 2) }
         g.ppu_phase.write(2)
         g.ppu_next.write(t + 226)
         return false

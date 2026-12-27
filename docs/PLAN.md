@@ -12,15 +12,15 @@ See the [README](../README.md) for setup and controls.
 - [x] Mode banking (FIQ/IRQ/SVC/ABT/UND/USR/SYS), exception entry and return.
 - [x] HLE BIOS: IRQ wrapper convention, SWI set (IntrWait/VBlankIntrWait, Div, Sqrt, ArcTan/ArcTan2, CpuSet/CpuFastSet,
       BitUnPack, decompression, affine helpers, MidiKey2Freq, SoundBias, RegisterRamReset, SoftReset).
-- [ ] Cycle accuracy refinements (instruction timing, multiply cycle counts, prefetch buffer).
+- [x] Cycle accuracy refinements (WAITCNT waitstates, multiply cycle counts, Game Pak prefetch buffer).
 
 ### Memory and bus
 - [x] 16-bit bus map: BIOS, EWRAM, IWRAM, I/O, palette, VRAM mirroring, OAM, ROM mirrors, cartridge save space.
 - [x] I/O register read/write paths for video, sound, DMA, timers, IRQ, keys, waitstate.
-- [ ] Open-bus emulation and waitstate timing.
+- [x] Open-bus emulation, BIOS read protection, and WAITCNT waitstate timing.
 - [x] Save hardware: SRAM, FLASH 64K (`FLASH_V`/`FLASH512_V`) / 128K (`FLASH1M_V`) with command state machine and bank switching.
 - [x] EEPROM serial protocol (4Kbit/512B and 64Kbit/8KB via DMA3 on Wait State 2).
-- [x] RTC / GPIO (Seiko S-3511A 3-wire RTC on `0x080000C4`–`0x080000C8`).
+- [x] RTC / GPIO and cartridge sensors (Seiko S-3511A RTC, ADXL202E tilt, WarioWare gyro/rumble, Boktai solar sensor).
 
 ### Video
 - [x] Timing: 228 scanlines x 1232 cycles, VBlank/HBlank/VCount flags and IRQs, DMA triggers.
@@ -29,7 +29,7 @@ See the [README](../README.md) for setup and controls.
 - [x] Bitmap modes 3/4/5.
 - [x] OBJ renderer: normal/affine/double-size, flips, 4/8bpp, priorities, mosaic, semi-transparent, OBJ window.
 - [x] Windowing, blending (alpha, brighten, darken), forced blank.
-- [ ] Palette/VRAM/OAM access timing restrictions; green swap.
+- [x] Palette/VRAM/OAM 8-bit access rules, visible-line HBlank DMA, and green swap (`GREENSWAP`).
 - [x] Correct 1D/2D OBJ tile addressing, wrapped sprite Y and BG0/OBJ blend IDs.
 
 ### Audio
@@ -75,5 +75,6 @@ See the [README](../README.md) for setup and controls.
 
 - [x] SM83 instruction decoder, interrupts, timers, joypad, color speed switch and banked RAM.
 - [x] DMG/CGB background, window, sprite priorities, palettes, OAM and VRAM DMA.
-- [x] Basic PSG mapping and cartridge RAM for ROM-only, MBC1, MBC2, MBC3 (RAM + persistent RTC) and MBC5.
-- [ ] Exact LCD mode timing, timer edge cases, serial link and specialty mappers.
+- [x] Basic PSG mapping and cartridge RAM for ROM-only, MBC1, MBC2, MBC3 (RAM + persistent RTC), MBC5 (rumble), MBC7 (tilt + 93LC56 EEPROM) and HuC1.
+- [x] Exact LCD Mode 3 timing, STAT IRQ blocking, falling-edge DIV/TAC timer and TIMA reload delay.
+- [ ] Serial link cable multiplayer.

@@ -159,6 +159,7 @@ const ST_DRC_PREVL: u64 = 0x74   // i32 previous left audio sample
 const ST_DRC_PREVR: u64 = 0x78   // i32 previous right audio sample
 const ST_TOAST_CODE: u64 = 0x7C  // u32 short title-bar status flash
 const ST_TOAST_NS: u64 = 0x80    // u64 expiry clock for status flash
+const ST_SOLAR: u64 = 0x88       // u32 Boktai solar sensor level (0..10)
 const OFF_LABEL: u64 = 0x1200
 
 const OFF_WC: u64 = 0x0100       // WNDCLASSEXW (80 bytes)
@@ -306,6 +307,13 @@ fn build_menu(m: std.ffi.MutPtr<u8>) needs { U32, std.Unsafe } {
     menu_item(m, fast, 122, "&4x")
     menu_item(m, fast, 123, "&8x")
     menu_item(m, fast, 124, "&Unlimited")
+    menu_item(m, emu, 0, "")
+    let solar = submenu(m, emu, "S&olar sensor\tF9")
+    let sl: u32 = 0
+    while sl <= 10 {
+        menu_item(m, solar, 170 + sl.to_u64(), "${sl * 10}%")
+        sl += 1
+    }
     let view = submenu(m, bar, "&View")
     menu_item(m, view, 16, "&Fullscreen")
     menu_item(m, view, 64, "&Integer scaling")
@@ -343,12 +351,14 @@ fn refresh_menu(m: std.ffi.MutPtr<u8>, paused: bool, speed: u32, mute: u32) need
     check_item(bar, 1, paused)
     check_item(bar, 64, mr32(m, ST_INTSCALE) != 0)
     let slot = mr32(m, ST_SLOT)
+    let solar = mr32(m, ST_SOLAR)
     let i: u32 = 0
     while i <= 10 {
         if i >= 1 && i <= 9 { check_item(bar, 160 + i, slot == i) }
         if i >= 1 && i <= 4 { check_item(bar, 120 + i, m8(m, PROFILE + 2) == i) }
         if i < 5 { check_item(bar, 100 + i, speed == i) }
         if i < 3 { check_item(bar, 110 + i, mute == i) }
+        check_item(bar, 170 + i, solar == i)
         check_item(bar, 200 + i, mr32(m, ST_VOLUME) == i * 10)
         i += 1
     }
@@ -455,6 +465,7 @@ fn wnd_inner(hwnd: u64, msg: u32, wp: u64, lp: u64) -> u64 needs { U32, G32, W32
         else if vk == 0x75 { choose_command(m, 130) } // F6 quick save state
         else if vk == 0x76 { choose_command(m, 131) } // F7 quick load state
         else if vk == 0x77 { choose_command(m, 132) } // F8 cycle state slot
+        else if vk == 0x78 { choose_command(m, 181) } // F9 cycle solar sensor level
         else if (lp & 0x4000_0000) == 0 { on_key_down(st, vk) }
         if vk == 0x79 { return U32.DefWindowProcW(hwnd, msg, wp, lp) }
         return 0
@@ -827,6 +838,7 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
     mw32(m, ST_RUN, 1)
     mw32(m, ST_INTSCALE, 1)
     mw32(m, ST_SLOT, 1)
+    mw32(m, ST_SOLAR, 5)
     let _ = U32.SetWindowLongPtrW(hwnd, 0xFFFF_FFFF_FFFF_FFEB, st)
     let prefs = profile_path(m)
     load_profile(m, prefs)
@@ -934,6 +946,14 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
                 mw32(m, ST_SLOT, next_slot)
                 build_menu(m)
             }
+            if choice == 181 || (choice >= 170 && choice <= 180) {
+                let next_solar = if choice == 181 { (mr32(m, ST_SOLAR) + 2) % 12 } else { choice - 170 }
+                let clamped = if next_solar > 10 { 0 } else { next_solar }
+                mw32(m, ST_SOLAR, clamped)
+                bba.core.set_solar_level(g, clamped)
+                mw32(m, ST_TOAST_CODE, 5)
+                mw64(m, ST_TOAST_NS, std.sys.Clock.now() + 2_000_000_000)
+            }
             if (cmd & 1) != 0 { paused = !paused }
             if (cmd & 2) != 0 {
                 let pending_save = g.dirty.read()
@@ -969,9 +989,11 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
             refresh_menu(m, paused, ff_idx, mute_mode)
         }
 
-        // Input state (keyboard + gamepad) and fast-forward / mute modes.
+        // Input state (keyboard + gamepad), cartridge sensors, and fast-forward / mute modes.
         let gp = poll_gamepad(m, st)
         bba.core.set_keys(g, mr32(m, ST_KEYS) | gp.0)
+        bba.core.set_tilt(g, mr32(m, ST_GP_RX).to_i32(), mr32(m, ST_GP_RY).to_i32())
+        bba.core.set_solar_level(g, mr32(m, ST_SOLAR))
         let held = (mr32(m, ST_HOT) & 1) != 0 || gp.1
         let active_rate = if held { m8(m, PROFILE + 2) } else { ff_idx }
         let speed = rate_value(active_rate)
@@ -1018,6 +1040,7 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
             next_tick = now
         }
 
+        set_gamepad_rumble(m, st, !paused && bba.core.rumble_active(g))
         blit(g, m, st)
 
         // Periodic save write-back while the cartridge flash is dirty.
@@ -1048,6 +1071,7 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
                     2 => "  |  Loaded slot $sl"
                     3 => "  |  State save failed"
                     4 => "  |  No state in slot $sl"
+                    5 => "  |  Solar ${mr32(m, ST_SOLAR) * 10}%"
                     _ => ""
                 }
             } else { "" }

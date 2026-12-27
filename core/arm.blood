@@ -19,9 +19,10 @@ pub fn arm_step(g: Gba) needs { std.Unsafe } {
     let addr = rget(g, 15) - 8
     if addr == 0x13C && (cpsr & 0x1F) == MODE_IRQ { bios_irq_return(g); return }
     let instr = read32(g, addr)
+    if addr < 0x4000 { sc_set(g, HW_BIOS_LAST, instr) }
     rset(g, 15, addr + 12)
     g.open_bus.write(instr)
-    tick(g, 1)
+    tick(g, 1 + fetch_wait_cycles(g, addr, true).to_u64())
     let cond = instr >> 28
     if cond != 14 && !cond_pass(cond, cpsr) { return }
     let group = (instr >> 25) & 7
@@ -292,7 +293,9 @@ fn arm_mul(g: Gba, instr: u32, cpsr: u32, addr: u32) needs { std.Unsafe } {
     let acc = if rn == 15 { addr + 8 } else { rget(g, rn) }
     let res = a * b
     if accum { res += acc }
-    tick(g, (1 + mult_cycles(b) + if accum { 1 } else { 0 }).to_u64())
+    let mc = 1 + mult_cycles(b) + (if accum { 1 } else { 0 })
+    prefetch_step(g, mc)
+    tick(g, mc.to_u64())
     if rd != 15 {
         rset(g, rd, res)
         if s { g.cpsr.write((cpsr & 0x3FFF_FFFF) | (nz_flags(res))) }
@@ -323,7 +326,9 @@ fn arm_mull(g: Gba, instr: u32, cpsr: u32, addr: u32) needs { std.Unsafe } {
         let lo = rget(g, rdlo).to_u64()
         res += (hi << 32) | lo
     }
-    tick(g, (1 + mult_cycles(b) + 1 + if accum { 1 } else { 0 }).to_u64())
+    let mc = 2 + mult_cycles(b) + (if accum { 1 } else { 0 })
+    prefetch_step(g, mc)
+    tick(g, mc.to_u64())
     rset(g, rdlo, (res & 0xFFFF_FFFF).to_u32())
     rset(g, rdhi, (res >> 32).to_u32())
     if s {
@@ -343,12 +348,16 @@ fn arm_swp(g: Gba, instr: u32, addr: u32) needs { std.Unsafe } {
     let src = if rm == 15 { addr + 12 } else { rget(g, rm) }
     tick(g, 3)
     if byte {
+        charge_data_cycles(g, base, 1, false)
         let tmp = read8(g, base)
+        charge_data_cycles(g, base, 1, false)
         write8(g, base, src & 0xFF)
         rset(g, rd, tmp)
     } else {
+        charge_data_cycles(g, base & 0xFFFFFFFC, 4, false)
         let tmp = read32(g, base & 0xFFFFFFFC)
         let rotated = ror32(tmp, (base & 3) * 8)
+        charge_data_cycles(g, base & 0xFFFFFFFC, 4, false)
         write32(g, base & 0xFFFFFFFC, ror32(src, (base & 3) * 8))
         rset(g, rd, rotated)
     }
@@ -388,6 +397,7 @@ fn arm_halfword(g: Gba, instr: u32, addr: u32) needs { std.Unsafe } {
     let wb = if p { w } else { true }
     let wbv = if u { base + off } else { base - off }
     tick(g, 2)
+    charge_data_cycles(g, ea, if l && sh == 2 { 1 } else { 2 }, false)
     if l {
         let value: u32 = 0
         if sh == 1 {
@@ -450,6 +460,7 @@ fn arm_ldrstr(g: Gba, instr: u32, cpsr: u32, addr: u32) needs { std.Unsafe } {
     let wbv = if u { base + off } else { base - off }
     let wb = (p && w) || !p
     tick(g, 1)
+    charge_data_cycles(g, ea, if b { 1 } else { 4 }, false)
     if l {
         let value: u32 = 0
         if b {
@@ -510,7 +521,9 @@ fn arm_block(g: Gba, instr: u32, addr: u32) needs { std.Unsafe } {
         i = 0
         while i < 16 {
             if ((list >> i) & 1) != 0 {
-                vals[idx.to_u64()] = read32(g, start + idx * 4)
+                let ea = start + idx * 4
+                charge_data_cycles(g, ea, 4, idx != 0)
+                vals[idx.to_u64()] = read32(g, ea)
                 idx += 1
             }
             i += 1
@@ -546,8 +559,10 @@ fn arm_block(g: Gba, instr: u32, addr: u32) needs { std.Unsafe } {
         i = 0
         while i < 16 {
             if ((list >> i) & 1) != 0 {
+                let ea = start + idx * 4
+                charge_data_cycles(g, ea, 4, idx != 0)
                 let v = if i == 15 { addr + 12 } else { rget(g, i) }
-                write32(g, start + idx * 4, v)
+                write32(g, ea, v)
                 idx += 1
             }
             i += 1

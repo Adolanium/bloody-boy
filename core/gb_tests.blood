@@ -84,6 +84,9 @@ test "joypad matrix, interrupt, WRAM echo, banked saves and timer reload" {
         gb_write(g, 0xFF06, 99)
         gb_write(g, 0xFF07, 5)
         gb_tick(g, 16)
+        assert gb_read(g, 0xFF05) == 0
+        assert (gb_read(g, 0xFF0F) & 4) == 0
+        gb_tick(g, 4)
         assert gb_read(g, 0xFF05) == 99
         assert (gb_read(g, 0xFF0F) & 4) != 0
         destroy(g)
@@ -166,5 +169,131 @@ test "CGB save_state restores exact CPU, WRAM, VRAM and MBC3 state" {
         assert gb_read(g, 0xC000) == 0x42
         assert gb_read(g, 0xD000) == 0x99
         destroy(g)
+    }
+}
+
+test "GB falling-edge DIV/TAC timer glitch, TIMA cancel window, and STAT IRQ blocking" {
+    provide { Mem, std.Unsafe } {
+        let g = start(gb_fixture(false, 1))
+        // Falling-edge glitch: advance DIV to 8 (bit 3 = 1 with TAC=5), then reset DIV -> TIMA increments immediately!
+        gb_write(g, 0xFF04, 0)
+        gb_write(g, 0xFF05, 10)
+        gb_write(g, 0xFF07, 5)
+        gb_tick(g, 8)
+        assert gb_read(g, 0xFF05) == 10
+        gb_write(g, 0xFF04, 0)
+        assert gb_read(g, 0xFF05) == 11
+
+        // Cancel TIMA overflow reload by writing TIMA during the 4 T-cycle reload window.
+        gb_write(g, 0xFF0F, 0)
+        gb_write(g, 0xFF05, 255)
+        gb_write(g, 0xFF06, 0x77)
+        gb_tick(g, 16)
+        assert gb_read(g, 0xFF05) == 0
+        gb_write(g, 0xFF05, 0x33) // cancels pending TMA reload and IRQ
+        gb_tick(g, 4)
+        assert gb_read(g, 0xFF05) == 0x33
+        assert (gb_read(g, 0xFF0F) & 4) == 0
+
+        // STAT IRQ blocking: LYC==LY active keeps STAT line high so enabling Mode 2 does NOT double-fire.
+        gb_write(g, 0xFF45, 0)
+        gb_write(g, 0xFF0F, 0)
+        gb_write(g, 0xFF41, 0x40) // LYC IRQ enabled while LY==0 -> raises STAT IRQ once
+        assert (gb_read(g, 0xFF0F) & 2) != 0
+        gb_write(g, 0xFF0F, 0)
+        gb_write(g, 0xFF41, 0x60) // Also enable Mode 2 while line is already high -> blocked!
+        assert (gb_read(g, 0xFF0F) & 2) == 0
+        destroy(g)
+    }
+}
+
+test "HuC1 IR/RAM banking, MBC5 rumble, and MBC7 accelerometer + 93LC56 EEPROM work end to end" {
+    provide { Mem, std.Unsafe } {
+        // 1. HuC1 (0xFF)
+        let h = start(gb_fixture(true, 0xFF))
+        assert h.mapper == 6
+        gb_write(h, 0x0000, 0x00) // RAM mode
+        gb_write(h, 0xA000, 0xAB)
+        assert gb_read(h, 0xA000) == 0xAB
+        gb_write(h, 0x0000, 0x0E) // IR mode
+        assert gb_read(h, 0xA000) == 0xC0
+        gb_write(h, 0x0000, 0x00) // back to RAM mode
+        assert gb_read(h, 0xA000) == 0xAB
+        destroy(h)
+
+        // 2. MBC5 Rumble (0x1E = 30)
+        let r = start(gb_fixture(true, 30))
+        gb_write(r, 0x4000, 0x08)
+        assert rumble_active(r)
+        gb_write(r, 0x4000, 0x01)
+        assert !rumble_active(r)
+        destroy(r)
+
+        // 3. MBC7 (0x22): accelerometer latch + 93LC56 EEPROM EWEN -> WRITE -> READ
+        let m7 = start(gb_fixture(true, 0x22))
+        assert m7.mapper == 7 && m7.save_len == 256
+        set_tilt(m7, 16384, -16384)
+        gb_write(m7, 0x0000, 0x0A)
+        gb_write(m7, 0x4000, 0x40)
+        gb_write(m7, 0xA000, 0x55)
+        gb_write(m7, 0xA010, 0xAA)
+        let ax = gb_read(m7, 0xA020) | (gb_read(m7, 0xA030) << 8)
+        let ay = gb_read(m7, 0xA040) | (gb_read(m7, 0xA050) << 8)
+        assert ax == (0x81D0 - 0x38) && ay == (0x81D0 + 0x38)
+
+        // Helper clock closure via inline loops: CS=0x80, SK=0x40, DI=0x02.
+        // Send EWEN: start(1) + 00 + 11000000 (11 bits: 0b10011000000 = 0x4C0)
+        gb_write(m7, 0xA080, 0x00) // CS low
+        let ewen: u32 = 0x4C0
+        let bi: u32 = 11
+        while bi > 0 {
+            bi -= 1
+            let d = if ((ewen >> bi) & 1) != 0 { 2 } else { 0 }
+            gb_write(m7, 0xA080, 0x80 | d)
+            gb_write(m7, 0xA080, 0xC0 | d)
+        }
+        gb_write(m7, 0xA080, 0x00)
+
+        // WRITE word 5 = 0xCAFE: start(1) + op(01) + addr(0x05) = 0x505 (11 bits), then 0xCAFE (16 bits).
+        let wcmd: u32 = 0x505
+        bi = 11
+        while bi > 0 {
+            bi -= 1
+            let d = if ((wcmd >> bi) & 1) != 0 { 2 } else { 0 }
+            gb_write(m7, 0xA080, 0x80 | d)
+            gb_write(m7, 0xA080, 0xC0 | d)
+        }
+        let wval: u32 = 0xCAFE
+        bi = 16
+        while bi > 0 {
+            bi -= 1
+            let d = if ((wval >> bi) & 1) != 0 { 2 } else { 0 }
+            gb_write(m7, 0xA080, 0x80 | d)
+            gb_write(m7, 0xA080, 0xC0 | d)
+        }
+        gb_write(m7, 0xA080, 0x00)
+        assert m7.dirty.read() == 1
+
+        // READ word 5: start(1) + op(10) + addr(0x05) = 0x605 (11 bits), check dummy 0, then clock 16 data bits.
+        let rcmd: u32 = 0x605
+        bi = 11
+        while bi > 0 {
+            bi -= 1
+            let d = if ((rcmd >> bi) & 1) != 0 { 2 } else { 0 }
+            gb_write(m7, 0xA080, 0x80 | d)
+            gb_write(m7, 0xA080, 0xC0 | d)
+        }
+        assert (gb_read(m7, 0xA080) & 1) == 0 // dummy 0 bit
+        let got: u32 = 0
+        bi = 0
+        while bi < 16 {
+            gb_write(m7, 0xA080, 0x80)
+            gb_write(m7, 0xA080, 0xC0)
+            got = (got << 1) | (gb_read(m7, 0xA080) & 1)
+            bi += 1
+        }
+        gb_write(m7, 0xA080, 0x00)
+        assert got == 0xCAFE
+        destroy(m7)
     }
 }

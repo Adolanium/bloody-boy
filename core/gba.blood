@@ -52,6 +52,7 @@ pub const SC_OPEN_BUS: u64 = 0x0028
 pub const SC_HBLANK: u64 = 0x002C
 pub const SC_SCALARS: u64 = 0x00A0
 pub const SC_IRQLINE: u64 = 0x00C0
+pub const SC_MBC7: u64 = 0x00D0
 
 // PPU affine reference points and per-line scratch.
 pub const SC_BG2X: u64 = 0x0100
@@ -69,6 +70,7 @@ pub const SC_DMA: u64 = 0x0380
 pub const SC_PPU_NEXT: u64 = 0x0110
 pub const SC_GPIO: u64 = 0x0120
 pub const SC_MBC3_RTC: u64 = 0x0160
+pub const SC_HW: u64 = 0x01C0
 
 // Audio state words.
 pub const SC_APU: u64 = 0x1000

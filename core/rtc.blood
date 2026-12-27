@@ -101,6 +101,16 @@ pub fn gpio_init(g: Gba) needs { std.Unsafe } {
         i += 1
     }
     sc_set64(g, R_ANCHOR, 0)
+    sc_set(g, HW_RUMBLE, 0)
+    sc_set(g, HW_TILT_X, 0)
+    sc_set(g, HW_TILT_Y, 0)
+    sc_set(g, HW_SOLAR_LVL, 5)
+    sc_set(g, HW_SOLAR_CNT, 0)
+    sc_set(g, HW_TILT_LATCH_X, 0x3A0)
+    sc_set(g, HW_TILT_LATCH_Y, 0x3A0)
+    sc_set(g, HW_TILT_READY, 0)
+    sc_set(g, HW_GYRO_SHIFT, 0)
+    sc_set(g, HW_GYRO_PREV, 0)
 }
 
 @overflow(wrap)
@@ -113,6 +123,76 @@ pub fn gpio_reset(g: Gba) needs { std.Unsafe } {
     sc_set(g, R_LEN, 0)
     sc_set(g, R_SIO, 0)
     sc_set(g, R_PREV, 0)
+    sc_set(g, HW_RUMBLE, 0)
+    sc_set(g, HW_SOLAR_CNT, 0)
+    sc_set(g, HW_TILT_LATCH_X, 0x3A0)
+    sc_set(g, HW_TILT_LATCH_Y, 0x3A0)
+    sc_set(g, HW_TILT_READY, 0)
+    sc_set(g, HW_GYRO_SHIFT, 0)
+    sc_set(g, HW_GYRO_PREV, 0)
+}
+
+/// Host sensor inputs: tilt axes in -32768..32767 and Boktai solar level in 0..10.
+@overflow(wrap)
+pub fn set_tilt(g: Gba, x: i32, y: i32) needs { std.Unsafe } {
+    sc_set(g, HW_TILT_X, std.num.clamp(x, -32768, 32767).to_u32())
+    sc_set(g, HW_TILT_Y, std.num.clamp(y, -32768, 32767).to_u32())
+}
+
+@overflow(wrap)
+pub fn set_solar_level(g: Gba, level: u32) needs { std.Unsafe } {
+    sc_set(g, HW_SOLAR_LVL, if level > 10 { 10 } else { level })
+}
+
+@overflow(wrap)
+pub fn get_solar_level(g: Gba) -> u32 needs { std.Unsafe } {
+    sc_get(g, HW_SOLAR_LVL)
+}
+
+@overflow(wrap)
+pub fn rumble_active(g: Gba) -> bool needs { std.Unsafe } {
+    sc_get(g, HW_RUMBLE) != 0
+}
+
+@overflow(wrap)
+fn gba_is_boktai(g: Gba) -> bool needs { std.Unsafe } {
+    if g.rom_bytes < 0xB0 { return false }
+    g.rom.read_at(0xAC) == 0x55 && g.rom.read_at(0xAD) == 0x33 // "U3.." (Boktai 1/2/3)
+}
+
+@overflow(wrap)
+fn gba_is_gyro(g: Gba) -> bool needs { std.Unsafe } {
+    if g.rom_bytes < 0xB0 { return false }
+    g.rom.read_at(0xAC) == 0x52 && g.rom.read_at(0xAD) == 0x5A && g.rom.read_at(0xAE) == 0x57 // "RZW." (WarioWare Twisted)
+}
+
+@overflow(wrap)
+pub fn gba_tilt_write(g: Gba, off: u32, v: u32) needs { std.Unsafe } {
+    let reg = off & 0xFFFF
+    let b = v & 0xFF
+    if reg == 0x8000 && b == 0x55 {
+        sc_set(g, HW_TILT_READY, 1)
+    } else if reg == 0x8100 && b == 0xAA && sc_get(g, HW_TILT_READY) == 1 {
+        let tx = sc_get(g, HW_TILT_X).to_i32()
+        let ty = sc_get(g, HW_TILT_Y).to_i32()
+        let lx = (0x3A0 - (tx * 0x100) / 32768) & 0xFFF
+        let ly = (0x3A0 - (ty * 0x100) / 32768) & 0xFFF
+        sc_set(g, HW_TILT_LATCH_X, lx.to_u32())
+        sc_set(g, HW_TILT_LATCH_Y, ly.to_u32())
+        sc_set(g, HW_TILT_READY, 2)
+    }
+}
+
+@overflow(wrap)
+pub fn gba_tilt_read(g: Gba, off: u32) -> u32 needs { std.Unsafe } {
+    let reg = off & 0xFFFF
+    match reg {
+        0x8200 => sc_get(g, HW_TILT_LATCH_X) & 0xFF
+        0x8300 => ((sc_get(g, HW_TILT_LATCH_X) >> 8) & 0x0F) | (if sc_get(g, HW_TILT_READY) == 2 { 0x80 } else { 0 })
+        0x8400 => sc_get(g, HW_TILT_LATCH_Y) & 0xFF
+        0x8500 => (sc_get(g, HW_TILT_LATCH_Y) >> 8) & 0x0F
+        _ => 0xFF
+    }
 }
 
 @inline(always)
@@ -376,7 +456,17 @@ fn gpio_read_reg(g: Gba, off: u32) -> u32 needs { std.Unsafe } {
         0xC4 => {
             let dir = sc_get(g, G_DIR) & 0xF
             let out_pins = sc_get(g, G_DATA) & 0xF
-            let in_pins = (sc_get(g, R_SIO) & 1) << 1
+            let in_pins: u32 = if gba_is_gyro(g) {
+                ((sc_get(g, HW_GYRO_SHIFT) >> 15) & 1) << 2
+            } else {
+                let sio = (sc_get(g, R_SIO) & 1) << 1
+                let solar: u32 = if gba_is_boktai(g) {
+                    let lvl = sc_get(g, HW_SOLAR_LVL)
+                    let thresh: u32 = if lvl >= 10 { 32 } else { 232 - lvl * 20 }
+                    if sc_get(g, HW_SOLAR_CNT) >= thresh { 8 } else { 0 }
+                } else { 0 }
+                sio | solar
+            }
             (out_pins & dir) | (in_pins & ~dir)
         }
         0xC6 => sc_get(g, G_DIR) & 0xF
@@ -403,8 +493,35 @@ fn gpio_write_reg(g: Gba, off: u32, v: u32) needs { std.Unsafe } {
     match off {
         0xC4 => {
             let pins = v & 0xF
+            let dir = sc_get(g, G_DIR) & 0xF
+            let prev = sc_get(g, HW_GYRO_PREV)
             sc_set(g, G_DATA, pins)
-            rtc_step(g, pins)
+            sc_set(g, HW_GYRO_PREV, pins)
+            if gba_is_gyro(g) {
+                if (dir & 8) != 0 { sc_set(g, HW_RUMBLE, (pins >> 3) & 1) }
+                // Pin 0 rising edge latches a 12-bit angular rate sample; pin 1 falling edge shifts MSB onto pin 2.
+                if (prev & 1) == 0 && (pins & 1) != 0 {
+                    let tx = sc_get(g, HW_TILT_X).to_i32()
+                    let sample = (0x6C0 + (tx * 0x400) / 32768) & 0xFFF
+                    sc_set(g, HW_GYRO_SHIFT, sample.to_u32())
+                } else if (prev & 2) != 0 && (pins & 2) == 0 {
+                    sc_set(g, HW_GYRO_SHIFT, (sc_get(g, HW_GYRO_SHIFT) << 1) & 0xFFFF)
+                }
+            } else {
+                rtc_step(g, pins)
+                if gba_is_boktai(g) {
+                    if (pins & 4) == 0 {
+                        if (pins & 2) != 0 {
+                            sc_set(g, HW_SOLAR_CNT, 0)
+                        } else if (prev & 1) == 0 && (pins & 1) != 0 {
+                            let c = sc_get(g, HW_SOLAR_CNT)
+                            if c < 0xFF { sc_set(g, HW_SOLAR_CNT, c + 1) }
+                        }
+                    }
+                } else if (dir & 8) != 0 {
+                    sc_set(g, HW_RUMBLE, (pins >> 3) & 1)
+                }
+            }
         }
         0xC6 => sc_set(g, G_DIR, v & 0xF)
         0xC8 => sc_set(g, G_CNT, v & 1)

@@ -1,0 +1,219 @@
+namespace bba.core
+
+// Hardware timing, BIOS read protection, prefetch buffer, and sensor slots inside SC_HW (0x01C0..0x01FF).
+pub const HW_BIOS_LAST: u64 = SC_HW + 0      // u32 last opcode fetched from BIOS (PC < 0x4000)
+pub const HW_PREF_HEAD: u64 = SC_HW + 4      // u32 next Game Pak prefetch address
+pub const HW_PREF_COUNT: u64 = SC_HW + 8     // u32 buffered halfwords (0..8)
+pub const HW_PREF_REM: u64 = SC_HW + 12      // u32 cycles remaining for current prefetch halfword
+pub const HW_RUMBLE: u64 = SC_HW + 16        // u32 cartridge rumble motor active (0/1)
+pub const HW_TILT_X: u64 = SC_HW + 20        // i32 host tilt X (-32768..32767)
+pub const HW_TILT_Y: u64 = SC_HW + 24        // i32 host tilt Y (-32768..32767)
+pub const HW_SOLAR_LVL: u64 = SC_HW + 28     // u32 Boktai solar brightness (0..10)
+pub const HW_SOLAR_CNT: u64 = SC_HW + 32     // u32 Boktai solar counter
+pub const HW_TILT_LATCH_X: u64 = SC_HW + 36  // u32 GBA tilt latched X (12-bit, center 0x3A0)
+pub const HW_TILT_LATCH_Y: u64 = SC_HW + 40  // u32 GBA tilt latched Y (12-bit, center 0x3A0)
+pub const HW_TILT_READY: u64 = SC_HW + 44    // u32 GBA tilt state (0 idle, 1 armed, 2 ready)
+pub const HW_GYRO_SHIFT: u64 = SC_HW + 48    // u32 WarioWare gyro shift register
+pub const HW_GYRO_PREV: u64 = SC_HW + 52     // u32 previous GPIO pins for gyro/solar edge detection
+pub const HW_HUC1_IR: u64 = SC_HW + 56       // u32 HuC1 IR mode (0 RAM, 1 IR)
+pub const HW_RESERVED: u64 = SC_HW + 60      // u32 spare
+
+pub const BIOS_BOOT_WORD: u32 = 0xE129_F000
+pub const BIOS_SWI_WORD: u32 = 0xE3A0_2004
+pub const BIOS_IRQ_WORD: u32 = 0xE55E_C002
+
+@inline(always)
+fn wait_n_from_bits(bits: u32) -> u32 {
+    match bits & 3 {
+        0 => 4
+        1 => 3
+        2 => 2
+        _ => 8
+    }
+}
+
+/// Returns total cycles for a single 16-bit ROM access (1 + waitstates) for region 8..13.
+@overflow(wrap)
+pub fn rom_wait16(waitcnt: u32, rg: u32, seq: bool) -> u32 {
+    if rg <= 9 {
+        1 + (if seq { if (waitcnt & 0x10) != 0 { 1 } else { 2 } } else { wait_n_from_bits(waitcnt >> 2) })
+    } else if rg <= 11 {
+        1 + (if seq { if (waitcnt & 0x80) != 0 { 1 } else { 4 } } else { wait_n_from_bits(waitcnt >> 5) })
+    } else {
+        1 + (if seq { if (waitcnt & 0x400) != 0 { 1 } else { 8 } } else { wait_n_from_bits(waitcnt >> 8) })
+    }
+}
+
+/// Returns total bus access cycles for a memory region and transfer width (1, 2, or 4 bytes).
+@overflow(wrap)
+pub fn bus_access_cycles(waitcnt: u32, rg: u32, width: u32, seq: bool) -> u32 {
+    match rg {
+        0 | 3 | 4 | 7 => 1
+        5 | 6 => if width == 4 { 2 } else { 1 }
+        2 => if width == 4 { 6 } else { 3 }
+        8 | 9 | 10 | 11 | 12 | 13 => {
+            let first = rom_wait16(waitcnt, rg, seq)
+            if width == 4 { first + rom_wait16(waitcnt, rg, true) } else { first }
+        }
+        14 | 15 => 1 + wait_n_from_bits(waitcnt)
+        _ => 1
+    }
+}
+
+@overflow(wrap)
+pub fn prefetch_reset(g: Gba) needs { std.Unsafe } {
+    sc_set(g, HW_PREF_HEAD, 0)
+    sc_set(g, HW_PREF_COUNT, 0)
+    sc_set(g, HW_PREF_REM, 0)
+}
+
+/// Advances the Game Pak Prefetch Buffer during internal (I) cycles or non-ROM accesses.
+@overflow(wrap)
+pub fn prefetch_step(g: Gba, cycles: u32) needs { std.Unsafe } {
+    if cycles == 0 { return }
+    let wc = io_r16(g, R_WAITCNT.to_u64())
+    if (wc & 0x4000) == 0 { return }
+    let head = sc_get(g, HW_PREF_HEAD)
+    let rg = (head >> 24) & 0xF
+    if rg < 8 || rg > 13 { return }
+    let count = sc_get(g, HW_PREF_COUNT)
+    if count >= 8 { return }
+    let step = rom_wait16(wc, rg, true)
+    let rem = sc_get(g, HW_PREF_REM)
+    if rem == 0 { rem = step }
+    let left = cycles
+    while left > 0 && count < 8 {
+        if left >= rem {
+            left -= rem
+            count += 1
+            rem = step
+        } else {
+            rem -= left
+            left = 0
+        }
+    }
+    sc_set(g, HW_PREF_COUNT, count)
+    sc_set(g, HW_PREF_REM, rem)
+}
+
+/// Computes extra wait cycles (beyond the base 1-cycle fetch) for an instruction fetch at `addr`.
+/// Consults and updates the Game Pak Prefetch Buffer when fetching from ROM (0x08..0x0D).
+@overflow(wrap)
+pub fn fetch_wait_cycles(g: Gba, addr: u32, is_arm: bool) -> u32 needs { std.Unsafe } {
+    let rg = (addr >> 24) & 0xF
+    let width: u32 = if is_arm { 4 } else { 2 }
+    if rg < 8 || rg > 13 {
+        let total = bus_access_cycles(0, rg, width, true)
+        return if total > 1 { total - 1 } else { 0 }
+    }
+    let wc = io_r16(g, R_WAITCNT.to_u64())
+    let need: u32 = if is_arm { 2 } else { 1 }
+    let step_bytes: u32 = if is_arm { 4 } else { 2 }
+    let pref_on = (wc & 0x4000) != 0
+    let head = sc_get(g, HW_PREF_HEAD)
+    let seq = addr == head
+    let s_cyc = rom_wait16(wc, rg, true)
+    if pref_on && seq {
+        let count = sc_get(g, HW_PREF_COUNT)
+        if count >= need {
+            sc_set(g, HW_PREF_HEAD, addr + step_bytes)
+            sc_set(g, HW_PREF_COUNT, count - need)
+            return 0
+        }
+        let rem = sc_get(g, HW_PREF_REM)
+        if rem == 0 { rem = s_cyc }
+        let extra: u32 = if count == 1 && need == 2 {
+            // One halfword ready, finish fetching the second halfword sequentially.
+            if rem > 1 { rem - 1 } else { 0 }
+        } else {
+            // Queue empty on sequential ROM fetch: wait remaining + any second halfword.
+            let tot = rem + (if need == 2 { s_cyc } else { 0 })
+            if tot > 1 { tot - 1 } else { 0 }
+        }
+        sc_set(g, HW_PREF_HEAD, addr + step_bytes)
+        sc_set(g, HW_PREF_COUNT, 0)
+        sc_set(g, HW_PREF_REM, s_cyc)
+        return extra
+    }
+    // Non-sequential fetch (or prefetch disabled).
+    let total = bus_access_cycles(wc, rg, width, seq)
+    sc_set(g, HW_PREF_HEAD, addr + step_bytes)
+    sc_set(g, HW_PREF_COUNT, 0)
+    sc_set(g, HW_PREF_REM, s_cyc)
+    if total > 1 { total - 1 } else { 0 }
+}
+
+/// Accounts for data-access waitstates and prefetch interaction (flushing prefetch on ROM data reads/writes,
+/// or advancing prefetch during non-ROM data accesses).
+@overflow(wrap)
+pub fn charge_data_cycles(g: Gba, addr: u32, width: u32, seq: bool) needs { std.Unsafe } {
+    let rg = (addr >> 24) & 0xF
+    let wc = io_r16(g, R_WAITCNT.to_u64())
+    let total = bus_access_cycles(wc, rg, width, seq)
+    let extra = if total > 1 { total - 1 } else { 0 }
+    if rg >= 8 && rg <= 13 {
+        // ROM data access interrupts the Game Pak prefetch unit.
+        prefetch_reset(g)
+    } else if extra > 0 {
+        prefetch_step(g, extra)
+    }
+    if extra > 0 { tick(g, extra.to_u64()) }
+}
+
+/// Returns the rotated/sliced open-bus value for an unmapped read at `addr`.
+@overflow(wrap)
+pub fn open_bus_read(g: Gba, a: u32, width: u32) -> u32 needs { std.Unsafe } {
+    let v = g.open_bus.read()
+    if width == 1 {
+        (v >> ((a & 3) * 8)) & 0xFF
+    } else if width == 2 {
+        (v >> ((a & 2) * 8)) & 0xFFFF
+    } else {
+        v
+    }
+}
+
+/// Reads region 0 (BIOS 0x00000000..0x00003FFF; 0x00004000+ is open bus).
+/// Enforces GBA BIOS read protection: when PC >= 0x4000, returns the last BIOS opcode fetched.
+@overflow(wrap)
+pub fn bios_bus_read(g: Gba, a: u32, width: u32) -> u32 needs { std.Unsafe } {
+    let low = a & 0x00FFFFFF
+    if low >= 0x4000 { return open_bus_read(g, a, width) }
+    let cpsr = g.cpsr.read()
+    let pc = rget(g, 15) - (if (cpsr & CPSR_T) != 0 { 4 } else { 8 })
+    if pc < 0x4000 {
+        if width == 1 { return g.bios.read_at(low.to_u64()).to_u32() }
+        if width == 2 { return le16(g.bios, (low & 0x3FFE).to_u64()) }
+        return le32(g.bios, (low & 0x3FFC).to_u64())
+    }
+    let last = sc_get(g, HW_BIOS_LAST)
+    if width == 1 {
+        (last >> ((low & 3) * 8)) & 0xFF
+    } else if width == 2 {
+        (last >> ((low & 2) * 8)) & 0xFFFF
+    } else {
+        last
+    }
+}
+
+/// Enforces GBA 8-bit video bus write rules:
+/// - Palette RAM: writes duplicated halfword (v | v<<8) at halfword-aligned offset.
+/// - BG VRAM (<0x10000 in modes 0-2, <0x14000 in bitmap modes 3-5): writes duplicated halfword.
+/// - OBJ VRAM and OAM: 8-bit writes are ignored.
+@overflow(wrap)
+pub fn video_write8(g: Gba, rg: u32, low: u32, v: u32) needs { std.Unsafe } {
+    let dup = (v & 0xFF) | ((v & 0xFF) << 8)
+    if rg == 5 {
+        put16(g.pal, (low & 0x3FE).to_u64(), dup)
+        return
+    }
+    if rg == 6 {
+        let off = vram_map(low & 0x1FFFF)
+        let mode = io_r16(g, R_DISPCNT.to_u64()) & 7
+        let limit: u64 = if mode >= 3 { 0x14000 } else { 0x10000 }
+        if off < limit {
+            put16(g.vram, off & ~1u64, dup)
+        }
+    }
+    // rg == 7 (OAM): 8-bit writes are ignored by hardware.
+}
