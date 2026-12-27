@@ -96,3 +96,56 @@ test "cartridge routing checks headers and rejects unsupported mappers" {
     assert !cartridge_ok("bad.gb", gb_fixture(false, 0xFC))
     assert !cartridge_ok("bad.gb", tiny_rom())
 }
+
+test "MBC3 RTC latches, ticks, honors halt and persists 48-byte save footer" {
+    provide { Mem, std.Unsafe } {
+        let rom = gb_fixture(true, 16) // MBC3 + TIMER + RAM + BATTERY
+        let g = start(rom)
+        assert gb_has_rtc(g)
+        set_host_time(g, 2026, 12, 1, 28, 0, 0, 0, 1_700_000_000)
+        mbc3_rtc_init(g)
+        // Enable RAM/RTC and program day 511, 23:59:50.
+        gb_write(g, 0x0000, 0x0A)
+        gb_write(g, 0x4000, 0x08); gb_write(g, 0xA000, 50)
+        gb_write(g, 0x4000, 0x09); gb_write(g, 0xA000, 59)
+        gb_write(g, 0x4000, 0x0A); gb_write(g, 0xA000, 23)
+        gb_write(g, 0x4000, 0x0B); gb_write(g, 0xA000, 0xFF)
+        gb_write(g, 0x4000, 0x0C); gb_write(g, 0xA000, 0x01)
+        assert g.dirty.read() == 1
+
+        // Advance 15 seconds -> day counter overflows 511 -> 0 with carry bit 0x80 set.
+        set_host_time(g, 2026, 12, 1, 28, 0, 0, 15, 1_700_000_015)
+        gb_write(g, 0x6000, 0x00)
+        gb_write(g, 0x6000, 0x01)
+        gb_write(g, 0x4000, 0x08); assert gb_read(g, 0xA000) == 5
+        gb_write(g, 0x4000, 0x09); assert gb_read(g, 0xA000) == 0
+        gb_write(g, 0x4000, 0x0A); assert gb_read(g, 0xA000) == 0
+        gb_write(g, 0x4000, 0x0B); assert gb_read(g, 0xA000) == 0
+        gb_write(g, 0x4000, 0x0C); assert gb_read(g, 0xA000) == 0x80
+
+        // Halting freezes the counters across elapsed wall-clock time.
+        gb_write(g, 0x4000, 0x0C); gb_write(g, 0xA000, 0x40)
+        set_host_time(g, 2026, 12, 1, 28, 0, 8, 35, 1_700_000_515)
+        gb_write(g, 0x6000, 0x00); gb_write(g, 0x6000, 0x01)
+        gb_write(g, 0x4000, 0x08); assert gb_read(g, 0xA000) == 5
+
+        // Unhalt, persist save + 48-byte RTC footer, reload 1h 1m 1s later.
+        gb_write(g, 0x4000, 0x0C); gb_write(g, 0xA000, 0x00)
+        let slen = save_view_len(g)
+        assert slen == 32768 + 48
+        let saved: Vec<u8> = []
+        let k: u64 = 0
+        while k < slen { saved.push_byte(g.save.read_at(k)); k += 1 }
+        destroy(g)
+
+        let g2 = start(rom)
+        set_host_time(g2, 2026, 12, 1, 28, 1, 9, 36, 1_700_004_176)
+        load_save(g2, saved)
+        gb_write(g2, 0x0000, 0x0A)
+        gb_write(g2, 0x6000, 0x00); gb_write(g2, 0x6000, 0x01)
+        gb_write(g2, 0x4000, 0x08); assert gb_read(g2, 0xA000) == 6
+        gb_write(g2, 0x4000, 0x09); assert gb_read(g2, 0xA000) == 1
+        gb_write(g2, 0x4000, 0x0A); assert gb_read(g2, 0xA000) == 1
+        destroy(g2)
+    }
+}

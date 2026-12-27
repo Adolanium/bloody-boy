@@ -10,17 +10,17 @@ See the [README](../README.md) for setup and controls.
       halfword/signed transfers, single and block transfers, branches, BX, SWI.
 - [x] Thumb instruction set: all 19 formats.
 - [x] Mode banking (FIQ/IRQ/SVC/ABT/UND/USR/SYS), exception entry and return.
-- [x] HLE BIOS: IRQ wrapper convention, SWI set (IntrWait/VBlankIntrWait, Div, Sqrt, CpuSet/CpuFastSet,
-      decompression, affine helpers, SoundBias, RegisterRamReset, SoftReset).
+- [x] HLE BIOS: IRQ wrapper convention, SWI set (IntrWait/VBlankIntrWait, Div, Sqrt, ArcTan/ArcTan2, CpuSet/CpuFastSet,
+      BitUnPack, decompression, affine helpers, MidiKey2Freq, SoundBias, RegisterRamReset, SoftReset).
 - [ ] Cycle accuracy refinements (instruction timing, multiply cycle counts, prefetch buffer).
 
 ### Memory and bus
 - [x] 16-bit bus map: BIOS, EWRAM, IWRAM, I/O, palette, VRAM mirroring, OAM, ROM mirrors, cartridge save space.
 - [x] I/O register read/write paths for video, sound, DMA, timers, IRQ, keys, waitstate.
 - [ ] Open-bus emulation and waitstate timing.
-- [x] Save hardware: SRAM, FLASH 64K/128K with command state machine and bank switching.
+- [x] Save hardware: SRAM, FLASH 64K (`FLASH_V`/`FLASH512_V`) / 128K (`FLASH1M_V`) with command state machine and bank switching.
 - [x] EEPROM serial protocol (4Kbit/512B and 64Kbit/8KB via DMA3 on Wait State 2).
-- [ ] RTC / GPIO.
+- [x] RTC / GPIO (Seiko S-3511A 3-wire RTC on `0x080000C4`–`0x080000C8`).
 
 ### Video
 - [x] Timing: 228 scanlines x 1232 cycles, VBlank/HBlank/VCount flags and IRQs, DMA triggers.
@@ -75,5 +75,5 @@ See the [README](../README.md) for setup and controls.
 
 - [x] SM83 instruction decoder, interrupts, timers, joypad, color speed switch and banked RAM.
 - [x] DMG/CGB background, window, sprite priorities, palettes, OAM and VRAM DMA.
-- [x] Basic PSG mapping and cartridge RAM for ROM-only, MBC1, MBC2, MBC3 and MBC5.
-- [ ] Exact LCD mode timing, timer edge cases, serial link, RTC persistence and specialty mappers.
+- [x] Basic PSG mapping and cartridge RAM for ROM-only, MBC1, MBC2, MBC3 (RAM + persistent RTC) and MBC5.
+- [ ] Exact LCD mode timing, timer edge cases, serial link and specialty mappers.

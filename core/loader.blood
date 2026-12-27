@@ -1,13 +1,13 @@
 namespace bba.core
 
 // Scan independent 1 MiB windows so save detection does not fault the
-// entire image into the playback view. Eight bytes of overlap cover a
-// split FLASH1M_V. Preserve signature precedence across all windows.
+// entire image into the playback view. Ten bytes of overlap cover a
+// split FLASH512_V or FLASH1M_V. Preserve signature precedence across all windows.
 fn mapped_save(section: u64, size: u64) -> u32 needs { Mem, std.Unsafe } {
     let at: u64 = 0
     let best = SAVE_SRAM
     while at < size {
-        let len = std.num.min(size - at, 0x100000 + 8)
+        let len = std.num.min(size - at, 0x100000 + 10)
         let address = Mem.map_view(section, 4, 0, at.to_u32(), len)
         if address == 0 { return SAVE_NONE }
         let kind = save_signature(std.ffi.MutPtr.from_raw<u8>(address), len)
@@ -52,6 +52,7 @@ pub fn open_cartridge(path: str) -> Option<Gba> needs { Mem, std.Unsafe } {
         let _ = Mem.unmap(address)
         return .None
     }
+    sync_host_time(g)
     if gb_prefix_supported(header, size) { return .Some(gb_setup(g)) }
     let kind = mapped_save(section, size)
     if kind == SAVE_NONE {

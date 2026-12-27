@@ -12,6 +12,8 @@ pub fn hle_swi(g: Gba, number: u32, ret: u32, is_thumb: bool) needs { std.Unsafe
         0x06 => swi_div(g, rget(g, 0), rget(g, 1))
         0x07 => swi_div(g, rget(g, 1), rget(g, 0))
         0x08 => { let v = rget(g, 0); rset(g, 0, isqrt(v)); rset(g, 1, 0) }
+        0x09 => swi_arctan(g, rget(g, 0))
+        0x0A => swi_arctan2(g, rget(g, 0), rget(g, 1))
         0x0B => swi_cpuset(g, rget(g, 0), rget(g, 1), rget(g, 2))
         0x0C => swi_cpufastset(g, rget(g, 0), rget(g, 1), rget(g, 2))
         0x0D => rset(g, 0, 0xBAAE187F)
@@ -465,15 +467,114 @@ fn sin_q(quad: u32, frac: u32) -> i32 {
     }
 }
 
+/// Fixed-point ArcTan matching the GBA BIOS polynomial (signed 1.14 input -> signed 16-bit angle).
 @overflow(wrap)
-fn swi_bit_unpack(g: Gba, src0: u32, dst0: u32, info: u32) needs { std.Unsafe } {
-    let _ = g
-    let _ = src0
-    let _ = dst0
-    let _ = info
+fn bios_atan_core(tan_i32: i32) -> i32 {
+    let t = tan_i32.to_i64()
+    let a = -((t * t) >> 14)
+    let b: i64 = ((0xA9 * a) >> 14) + 0x390
+    b = ((b * a) >> 14) + 0x91C
+    b = ((b * a) >> 14) + 0xFB6
+    b = ((b * a) >> 14) + 0x16AA
+    b = ((b * a) >> 14) + 0x2081
+    b = ((b * a) >> 14) + 0x3651
+    b = ((b * a) >> 14) + 0xA2F9
+    ((t * b) >> 16).to_i32()
 }
 
 @overflow(wrap)
-fn swi_midi_key_to_freq(g: Gba, key: u32, fine: u32, _unused: u32) needs { std.Unsafe } {
-    let _ = (g, key, fine, _unused)
+fn swi_arctan(g: Gba, raw: u32) needs { std.Unsafe } {
+    let t = sx16(raw & 0xFFFF)
+    let res = bios_atan_core(t)
+    rset(g, 0, res.to_u32())
+    rset(g, 1, (-((t.to_i64() * t.to_i64()) >> 14)).to_u32())
+    rset(g, 3, 0x170)
+}
+
+@overflow(wrap)
+fn swi_arctan2(g: Gba, raw_x: u32, raw_y: u32) needs { std.Unsafe } {
+    let x = sx16(raw_x & 0xFFFF)
+    let y = sx16(raw_y & 0xFFFF)
+    let angle: i32 = if y == 0 {
+        if x >= 0 { 0 } else { 0x8000 }
+    } else if x == 0 {
+        if y >= 0 { 0x4000 } else { 0xC000 }
+    } else {
+        let ax = if x < 0 { -x } else { x }
+        let ay = if y < 0 { -y } else { y }
+        if ax >= ay {
+            let ratio = ((y.to_i64() << 14) / x.to_i64()).to_i32()
+            let a = bios_atan_core(ratio)
+            if x >= 0 { a } else { 0x8000 + a }
+        } else {
+            let ratio = ((x.to_i64() << 14) / y.to_i64()).to_i32()
+            let a = bios_atan_core(ratio)
+            if y >= 0 { 0x4000 - a } else { 0xC000 - a }
+        }
+    }
+    rset(g, 0, (angle & 0xFFFF).to_u32())
+    rset(g, 3, 0x170)
+}
+
+@overflow(wrap)
+fn swi_bit_unpack(g: Gba, src0: u32, dst0: u32, info: u32) needs { std.Unsafe } {
+    let len = read16(g, info)
+    let src_bits = read8(g, info + 2)
+    let dst_bits = read8(g, info + 3)
+    let off_raw = read32(g, info + 4)
+    let data_off = off_raw & 0x7FFF_FFFF
+    let zero_flag = (off_raw & 0x8000_0000) != 0
+    if src_bits == 0 || dst_bits == 0 || src_bits > 8 || dst_bits > 32 { return }
+    let src_mask: u32 = (1 << src_bits) - 1
+    let dst_mask: u32 = if dst_bits == 32 { 0xFFFF_FFFF } else { (1 << dst_bits) - 1 }
+    let out_word: u32 = 0
+    let out_bits: u32 = 0
+    let dst = dst0
+    let i: u32 = 0
+    while i < len {
+        let byte = read8(g, src0 + i)
+        let bit: u32 = 0
+        while bit < 8 {
+            let v = (byte >> bit) & src_mask
+            let mapped = if v != 0 || zero_flag { (v + data_off) & dst_mask } else { 0 }
+            out_word |= mapped << out_bits
+            out_bits += dst_bits
+            if out_bits >= 32 {
+                write32(g, dst, out_word)
+                dst += 4
+                out_word = 0
+                out_bits = 0
+            }
+            bit += src_bits
+        }
+        i += 1
+    }
+    if out_bits > 0 {
+        write32(g, dst, out_word)
+    }
+}
+
+// 12-semitone equal-temperament multipliers in Q16 (2^(n/12) * 65536).
+const SEMI_Q16: [u64; 12] = [65536, 69433, 73562, 77936, 82570, 87480, 92682, 98193, 104032, 110218, 116772, 123715]
+
+@overflow(wrap)
+fn swi_midi_key_to_freq(g: Gba, wave_data: u32, mk: u32, fp: u32) needs { std.Unsafe } {
+    let base = read32(g, wave_data + 4).to_u64()
+    // freq = base * 2^((mk + fp/256 - 180) / 12)
+    let total_256: i64 = (mk.to_i64() - 180) * 256 + (fp & 0xFF).to_i64()
+    let semi_floor: i64 = if total_256 >= 0 { total_256 / 256 } else { -((-total_256 + 255) / 256) }
+    let frac: i64 = total_256 - semi_floor * 256
+    let oct: i64 = if semi_floor >= 0 { semi_floor / 12 } else { -((-semi_floor + 11) / 12) }
+    let rem: u64 = (semi_floor - oct * 12).to_u64()
+    let s0 = SEMI_Q16[rem]
+    let s1 = if rem == 11 { 131072u64 } else { SEMI_Q16[rem + 1] }
+    let mult = s0 + ((s1 - s0) * frac.to_u64()) / 256
+    let scaled = (base * mult) >> 16
+    let freq: u64 = if oct >= 0 {
+        if oct < 32 { scaled << oct.to_u64() } else { 0 }
+    } else {
+        let sh = (-oct).to_u64()
+        if sh < 64 { scaled >> sh } else { 0 }
+    }
+    rset(g, 0, freq.to_u32())
 }

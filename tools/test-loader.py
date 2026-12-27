@@ -191,8 +191,9 @@ with tempfile.TemporaryDirectory() as tmp:
     check(folder, "tiny.gba", 192, 32768)
     check(folder, "padded.gba", mb + 17, 8192, [(mb + 9, b"EEPROM_V")])
     check(folder, "split.gba", 2 * mb, 65536, [(mb - 3, b"FLASH_V")])
+    check(folder, "split512.gba", 2 * mb, 65536, [(mb - 4, b"FLASH512_V")])
     check(folder, "unicode-λ.gba", 32 * mb, 131072, [
         (222, b"EEPROM_V"), (mb, b"FLASH_V"), (31 * mb - 1, b"FLASH1M_V")])
     check_eeprom_roundtrip(folder, "eeprom512", 6, 512, 3, bytes.fromhex("0123456789abcdef"), 4)
     check_eeprom_roundtrip(folder, "eeprom8k", 14, 8192, 677, bytes.fromhex("fedcba9876543210"), 678)
-    print("All nine loader and EEPROM integration cases passed.")
+    print("All ten loader and EEPROM integration cases passed.")

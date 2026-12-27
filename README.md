@@ -145,8 +145,8 @@ Preferences live in `%LOCALAPPDATA%\BloodyBoy-v1.settings`. Changes to speed, vo
 
 <p align="center">Bloody Boy identifies cartridges by their headers, including dual-mode <code>.gb</code> and raw <code>.bin</code> images.</p>
 
-<p align="center">Use uncompressed images. Classic cartridge types include ROM-only, MBC1, MBC2, MBC3 RAM, and MBC5.<br>
-GBA saves support SRAM, 64K/128K Flash, and 512B/8K EEPROM. Keep backups of your saves.</p>
+<p align="center">Use uncompressed images. Classic cartridge types include ROM-only, MBC1, MBC2, MBC3 (RAM + RTC), and MBC5.<br>
+GBA saves support SRAM, 64K/128K Flash, 512B/8K EEPROM, and GPIO RTC. Keep backups of your saves.</p>
 
 <h2 align="center">Under the hood</h2>
 
@@ -159,7 +159,7 @@ GBA saves support SRAM, 64K/128K Flash, and 512B/8K EEPROM. Keep backups of your
 
 </div>
 
-The [cartridge loader](core/loader.blood) maps each image read-only and scans for save types in 1 MiB chunks with an eight-byte overlap. The [file picker](gui/picker.blood) normally runs in a short-lived process so Windows can release its shell extensions when you close the dialog.
+The [cartridge loader](core/loader.blood) maps each image read-only and scans for save types in 1 MiB chunks with a ten-byte overlap. The [file picker](gui/picker.blood) normally runs in a short-lived process so Windows can release its shell extensions when you close the dialog.
 
 <details>
 <summary><strong>Run tests and capture a frame</strong></summary>

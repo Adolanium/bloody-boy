@@ -67,6 +67,8 @@ pub const SC_TIMER: u64 = 0x0200
 pub const SC_TIMER_RELOAD: u64 = 0x0300
 pub const SC_DMA: u64 = 0x0380
 pub const SC_PPU_NEXT: u64 = 0x0110
+pub const SC_GPIO: u64 = 0x0120
+pub const SC_MBC3_RTC: u64 = 0x0160
 
 // Audio state words.
 pub const SC_APU: u64 = 0x1000
@@ -149,6 +151,8 @@ pub extern service Mem {
     fn close(handle: u64) -> i32 = "CloseHandle"
     fn reserve(at: u64, bytes: u64, kind: u32, protect: u32) -> u64 = "VirtualAlloc"
     fn release(at: u64, bytes: u64, kind: u32) -> i32 = "VirtualFree"
+    fn local_time(dst: u64) = "GetLocalTime"
+    fn file_time(dst: u64) = "GetSystemTimeAsFileTime"
 }
 
 @overflow(wrap)

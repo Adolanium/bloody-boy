@@ -161,6 +161,7 @@ pub fn frame_count(g: Gba) -> u32 needs { std.Unsafe } { g.frame.read() }
 pub fn start(rom: [u8]) -> Gba needs { Mem, std.Unsafe } {
     let g0 = create(rom)
     if g0.arena == 0 { return g0 }
+    sync_host_time(g0)
     if gb_supported(rom) { return gb_setup(g0) }
     let g1 = cart_setup(g0)
     let _ = reset(g1)

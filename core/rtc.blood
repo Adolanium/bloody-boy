@@ -1,0 +1,548 @@
+namespace bba.core
+
+// Host wall-clock snapshot inside scratch (0x01A0..0x01BF):
+//   +0..15:  Win32 SYSTEMTIME (8 x u16: year, month, dow, day, hour, min, sec, ms)
+//   +16..23: Win32 FILETIME (u64, 100ns ticks since 1601-01-01)
+//   +24..31: UNIX epoch seconds (u64)
+pub const SC_HOST_TIME: u64 = 0x01A0
+
+// GBA GPIO + Seiko S-3511A RTC state inside SC_GPIO (0x0120..0x015F):
+const G_DATA: u64 = SC_GPIO + 0
+const G_DIR: u64 = SC_GPIO + 4
+const G_CNT: u64 = SC_GPIO + 8
+const R_STATE: u64 = SC_GPIO + 12
+const R_CTRL: u64 = SC_GPIO + 16
+const R_CMD: u64 = SC_GPIO + 20
+const R_BITS: u64 = SC_GPIO + 24
+const R_LEN: u64 = SC_GPIO + 28
+const R_SIO: u64 = SC_GPIO + 32
+const R_PREV: u64 = SC_GPIO + 36
+const R_BUF: u64 = SC_GPIO + 40        // 8 bytes (0..6 active)
+const R_CUST: u64 = SC_GPIO + 48       // 7 bytes [yr, mo, day, dow, hr, min, sec] + byte 7 = active flag
+const R_ANCHOR: u64 = SC_GPIO + 56     // u64 UNIX seconds anchor for custom time
+
+const RTC_IDLE: u32 = 0
+const RTC_CMD: u32 = 1
+const RTC_READ: u32 = 2
+const RTC_WRITE: u32 = 3
+
+/// Captures current host local time and UNIX timestamp into the scratch arena.
+@overflow(wrap)
+pub fn sync_host_time(g: Gba) needs { Mem, std.Unsafe } {
+    Mem.local_time(g.scratch.raw() + SC_HOST_TIME)
+    Mem.file_time(g.scratch.raw() + SC_HOST_TIME + 16)
+    let ft = sc_get64(g, SC_HOST_TIME + 16)
+    let epoch: u64 = 116_444_736_000_000_000
+    let unix: u64 = if ft >= epoch { (ft - epoch) / 10_000_000 } else { 0 }
+    sc_set64(g, SC_HOST_TIME + 24, unix)
+}
+
+/// Injects a deterministic host clock reading (used by unit tests).
+@overflow(wrap)
+pub fn set_host_time(g: Gba, year: u32, month: u32, dow: u32, day: u32, hour: u32, min: u32, sec: u32, unix: u64) needs { std.Unsafe } {
+    put16(g.scratch, SC_HOST_TIME + 0, year)
+    put16(g.scratch, SC_HOST_TIME + 2, month)
+    put16(g.scratch, SC_HOST_TIME + 4, dow)
+    put16(g.scratch, SC_HOST_TIME + 6, day)
+    put16(g.scratch, SC_HOST_TIME + 8, hour)
+    put16(g.scratch, SC_HOST_TIME + 10, min)
+    put16(g.scratch, SC_HOST_TIME + 12, sec)
+    put16(g.scratch, SC_HOST_TIME + 14, 0)
+    sc_set64(g, SC_HOST_TIME + 24, unix)
+}
+
+@inline(always)
+fn to_bcd(v: u32) -> u32 {
+    let x = v % 100
+    ((x / 10) << 4) | (x % 10)
+}
+
+@inline(always)
+fn from_bcd(v: u32) -> u32 {
+    ((v >> 4) & 0xF) * 10 + (v & 0xF)
+}
+
+@overflow(wrap)
+fn bitrev8(v: u32) -> u32 {
+    let out: u32 = 0
+    let i: u32 = 0
+    while i < 8 {
+        out = (out << 1) | ((v >> i) & 1)
+        i += 1
+    }
+    out
+}
+
+fn days_in_month(year_2000: u32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31
+        4 | 6 | 9 | 11 => 30
+        2 => if (year_2000 & 3) == 0 { 29 } else { 28 }
+        _ => 30
+    }
+}
+
+@overflow(wrap)
+pub fn gpio_init(g: Gba) needs { std.Unsafe } {
+    sc_set(g, G_DATA, 0)
+    sc_set(g, G_DIR, 0)
+    sc_set(g, G_CNT, 0)
+    sc_set(g, R_STATE, RTC_IDLE)
+    sc_set(g, R_CTRL, 0x40) // 24-hour mode, healthy battery (power-off bit 7 clear)
+    sc_set(g, R_CMD, 0)
+    sc_set(g, R_BITS, 0)
+    sc_set(g, R_LEN, 0)
+    sc_set(g, R_SIO, 0)
+    sc_set(g, R_PREV, 0)
+    let i: u64 = 0
+    while i < 8 {
+        g.scratch.write_at(R_BUF + i, 0)
+        g.scratch.write_at(R_CUST + i, 0)
+        i += 1
+    }
+    sc_set64(g, R_ANCHOR, 0)
+}
+
+@overflow(wrap)
+pub fn gpio_reset(g: Gba) needs { std.Unsafe } {
+    sc_set(g, G_DATA, 0)
+    sc_set(g, G_DIR, 0)
+    sc_set(g, G_CNT, 0)
+    sc_set(g, R_STATE, RTC_IDLE)
+    sc_set(g, R_BITS, 0)
+    sc_set(g, R_LEN, 0)
+    sc_set(g, R_SIO, 0)
+    sc_set(g, R_PREV, 0)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn gpio_readable(g: Gba) -> bool needs { std.Unsafe } {
+    (sc_get(g, G_CNT) & 1) != 0
+}
+
+@overflow(wrap)
+fn rtc_advance_custom(g: Gba) needs { std.Unsafe } {
+    let now = sc_get64(g, SC_HOST_TIME + 24)
+    let anchor = sc_get64(g, R_ANCHOR)
+    if now <= anchor { return }
+    let delta = now - anchor
+    sc_set64(g, R_ANCHOR, now)
+    let yr = g.scratch.read_at(R_CUST + 0).to_u32()
+    let mo = g.scratch.read_at(R_CUST + 1).to_u32()
+    let day = g.scratch.read_at(R_CUST + 2).to_u32()
+    let dow = g.scratch.read_at(R_CUST + 3).to_u32()
+    let hr = g.scratch.read_at(R_CUST + 4).to_u32()
+    let mn = g.scratch.read_at(R_CUST + 5).to_u32()
+    let sc = g.scratch.read_at(R_CUST + 6).to_u32()
+    if mo < 1 || mo > 12 { mo = 1 }
+    if day < 1 || day > 31 { day = 1 }
+    let total_sec = sc.to_u64() + delta
+    sc = (total_sec % 60).to_u32()
+    let total_min = mn.to_u64() + total_sec / 60
+    mn = (total_min % 60).to_u32()
+    let total_hr = hr.to_u64() + total_min / 60
+    hr = (total_hr % 24).to_u32()
+    let add_days = total_hr / 24
+    dow = ((dow.to_u64() + add_days) % 7).to_u32()
+    let rem = add_days
+    while rem > 0 {
+        let dim = days_in_month(yr, mo).to_u64()
+        let left = dim - day.to_u64() + 1
+        if rem < left {
+            day += rem.to_u32()
+            rem = 0
+        } else {
+            rem -= left
+            day = 1
+            mo += 1
+            if mo > 12 { mo = 1; yr = (yr + 1) % 100 }
+        }
+    }
+    g.scratch.write_at(R_CUST + 0, yr.to_u8())
+    g.scratch.write_at(R_CUST + 1, mo.to_u8())
+    g.scratch.write_at(R_CUST + 2, day.to_u8())
+    g.scratch.write_at(R_CUST + 3, dow.to_u8())
+    g.scratch.write_at(R_CUST + 4, hr.to_u8())
+    g.scratch.write_at(R_CUST + 5, mn.to_u8())
+    g.scratch.write_at(R_CUST + 6, sc.to_u8())
+}
+
+@overflow(wrap)
+fn rtc_fill_datetime(g: Gba, time_only: bool) needs { std.Unsafe } {
+    let yr: u32 = 0
+    let mo: u32 = 1
+    let day: u32 = 1
+    let dow: u32 = 0
+    let hr: u32 = 0
+    let mn: u32 = 0
+    let sc: u32 = 0
+    if g.scratch.read_at(R_CUST + 7) != 0 {
+        rtc_advance_custom(g)
+        yr = g.scratch.read_at(R_CUST + 0).to_u32()
+        mo = g.scratch.read_at(R_CUST + 1).to_u32()
+        day = g.scratch.read_at(R_CUST + 2).to_u32()
+        dow = g.scratch.read_at(R_CUST + 3).to_u32()
+        hr = g.scratch.read_at(R_CUST + 4).to_u32()
+        mn = g.scratch.read_at(R_CUST + 5).to_u32()
+        sc = g.scratch.read_at(R_CUST + 6).to_u32()
+    } else {
+        let full_yr = le16(g.scratch, SC_HOST_TIME + 0)
+        yr = if full_yr >= 2000 { (full_yr - 2000) % 100 } else { 0 }
+        mo = le16(g.scratch, SC_HOST_TIME + 2)
+        dow = le16(g.scratch, SC_HOST_TIME + 4)
+        day = le16(g.scratch, SC_HOST_TIME + 6)
+        hr = le16(g.scratch, SC_HOST_TIME + 8)
+        mn = le16(g.scratch, SC_HOST_TIME + 10)
+        sc = le16(g.scratch, SC_HOST_TIME + 12)
+        if mo == 0 { mo = 1 }
+        if day == 0 { day = 1 }
+    }
+    let ctrl = sc_get(g, R_CTRL)
+    let pm: u32 = if hr >= 12 { 0x80 } else { 0 }
+    let hr_bcd: u32 = if (ctrl & 0x40) != 0 { to_bcd(hr) | pm } else { to_bcd(hr % 12) | pm }
+    if time_only {
+        g.scratch.write_at(R_BUF + 0, hr_bcd.to_u8())
+        g.scratch.write_at(R_BUF + 1, to_bcd(mn).to_u8())
+        g.scratch.write_at(R_BUF + 2, to_bcd(sc).to_u8())
+    } else {
+        g.scratch.write_at(R_BUF + 0, to_bcd(yr).to_u8())
+        g.scratch.write_at(R_BUF + 1, to_bcd(mo).to_u8())
+        g.scratch.write_at(R_BUF + 2, to_bcd(day).to_u8())
+        g.scratch.write_at(R_BUF + 3, (dow % 7).to_u8())
+        g.scratch.write_at(R_BUF + 4, hr_bcd.to_u8())
+        g.scratch.write_at(R_BUF + 5, to_bcd(mn).to_u8())
+        g.scratch.write_at(R_BUF + 6, to_bcd(sc).to_u8())
+    }
+}
+
+@overflow(wrap)
+fn rtc_commit_write(g: Gba, reg: u32) needs { std.Unsafe } {
+    if reg == 1 {
+        let v = g.scratch.read_at(R_BUF).to_u32() & 0x6A
+        sc_set(g, R_CTRL, v)
+        return
+    }
+    let ctrl = sc_get(g, R_CTRL)
+    if reg == 2 {
+        let yr = from_bcd(g.scratch.read_at(R_BUF + 0).to_u32()) % 100
+        let mo = from_bcd(g.scratch.read_at(R_BUF + 1).to_u32() & 0x1F)
+        let day = from_bcd(g.scratch.read_at(R_BUF + 2).to_u32() & 0x3F)
+        let dow = g.scratch.read_at(R_BUF + 3).to_u32() & 7
+        let hraw = g.scratch.read_at(R_BUF + 4).to_u32()
+        let hr = from_bcd(hraw & 0x3F)
+        if (ctrl & 0x40) == 0 && (hraw & 0x80) != 0 && hr < 12 { hr += 12 }
+        let mn = from_bcd(g.scratch.read_at(R_BUF + 5).to_u32() & 0x7F) % 60
+        let sc = from_bcd(g.scratch.read_at(R_BUF + 6).to_u32() & 0x7F) % 60
+        if mo < 1 || mo > 12 { mo = 1 }
+        if day < 1 || day > 31 { day = 1 }
+        g.scratch.write_at(R_CUST + 0, yr.to_u8())
+        g.scratch.write_at(R_CUST + 1, mo.to_u8())
+        g.scratch.write_at(R_CUST + 2, day.to_u8())
+        g.scratch.write_at(R_CUST + 3, (dow % 7).to_u8())
+        g.scratch.write_at(R_CUST + 4, (hr % 24).to_u8())
+        g.scratch.write_at(R_CUST + 5, mn.to_u8())
+        g.scratch.write_at(R_CUST + 6, sc.to_u8())
+        g.scratch.write_at(R_CUST + 7, 1)
+        sc_set64(g, R_ANCHOR, sc_get64(g, SC_HOST_TIME + 24))
+    } else if reg == 3 {
+        if g.scratch.read_at(R_CUST + 7) == 0 {
+            let full_yr = le16(g.scratch, SC_HOST_TIME + 0)
+            let yr = if full_yr >= 2000 { (full_yr - 2000) % 100 } else { 0 }
+            let mo = le16(g.scratch, SC_HOST_TIME + 2)
+            let dow = le16(g.scratch, SC_HOST_TIME + 4)
+            let day = le16(g.scratch, SC_HOST_TIME + 6)
+            g.scratch.write_at(R_CUST + 0, yr.to_u8())
+            g.scratch.write_at(R_CUST + 1, (if mo == 0 { 1 } else { mo }).to_u8())
+            g.scratch.write_at(R_CUST + 2, (if day == 0 { 1 } else { day }).to_u8())
+            g.scratch.write_at(R_CUST + 3, (dow % 7).to_u8())
+            g.scratch.write_at(R_CUST + 7, 1)
+        } else {
+            rtc_advance_custom(g)
+        }
+        let hraw = g.scratch.read_at(R_BUF + 0).to_u32()
+        let hr = from_bcd(hraw & 0x3F)
+        if (ctrl & 0x40) == 0 && (hraw & 0x80) != 0 && hr < 12 { hr += 12 }
+        let mn = from_bcd(g.scratch.read_at(R_BUF + 1).to_u32() & 0x7F) % 60
+        let sc = from_bcd(g.scratch.read_at(R_BUF + 2).to_u32() & 0x7F) % 60
+        g.scratch.write_at(R_CUST + 4, (hr % 24).to_u8())
+        g.scratch.write_at(R_CUST + 5, mn.to_u8())
+        g.scratch.write_at(R_CUST + 6, sc.to_u8())
+        sc_set64(g, R_ANCHOR, sc_get64(g, SC_HOST_TIME + 24))
+    }
+}
+
+@overflow(wrap)
+fn rtc_step(g: Gba, pins: u32) needs { std.Unsafe } {
+    let sck = pins & 1
+    let sio = (pins >> 1) & 1
+    let cs = (pins >> 2) & 1
+    let prev = sc_get(g, R_PREV)
+    let prev_sck = prev & 1
+    let prev_cs = (prev >> 2) & 1
+    sc_set(g, R_PREV, pins)
+    if cs == 0 {
+        sc_set(g, R_STATE, RTC_IDLE)
+        return
+    }
+    if prev_cs == 0 {
+        sc_set(g, R_STATE, RTC_CMD)
+        sc_set(g, R_CMD, 0)
+        sc_set(g, R_BITS, 0)
+        return
+    }
+    let state = sc_get(g, R_STATE)
+    let rising = prev_sck == 0 && sck == 1
+    let falling = prev_sck == 1 && sck == 0
+    match state {
+        RTC_CMD => {
+            if !rising { return }
+            let cmd = ((sc_get(g, R_CMD) << 1) | sio) & 0xFF
+            let bits = sc_get(g, R_BITS) + 1
+            sc_set(g, R_CMD, cmd)
+            sc_set(g, R_BITS, bits)
+            if bits < 8 { return }
+            if (cmd & 0xF0) != 0x60 && (cmd & 0x0F) == 0x06 {
+                cmd = bitrev8(cmd)
+            }
+            if (cmd & 0xF0) != 0x60 {
+                sc_set(g, R_STATE, RTC_IDLE)
+                return
+            }
+            let reg = (cmd >> 1) & 7
+            let is_read = (cmd & 1) != 0
+            sc_set(g, R_CMD, reg)
+            sc_set(g, R_BITS, 0)
+            if reg == 0 {
+                // Reset: clears status register (and power-off flag).
+                sc_set(g, R_CTRL, 0)
+                sc_set(g, R_STATE, RTC_IDLE)
+                return
+            }
+            let len: u32 = match reg { 1 => 1, 2 => 7, 3 => 3, _ => 0 }
+            if len == 0 {
+                sc_set(g, R_STATE, RTC_IDLE)
+                return
+            }
+            sc_set(g, R_LEN, len)
+            if is_read {
+                if reg == 1 {
+                    g.scratch.write_at(R_BUF, (sc_get(g, R_CTRL) & 0x7F).to_u8())
+                } else {
+                    rtc_fill_datetime(g, reg == 3)
+                }
+                sc_set(g, R_SIO, g.scratch.read_at(R_BUF).to_u32() & 1)
+                sc_set(g, R_STATE, RTC_READ)
+            } else {
+                sc_set(g, R_STATE, RTC_WRITE)
+            }
+        }
+        RTC_READ => {
+            let bits = sc_get(g, R_BITS)
+            let len = sc_get(g, R_LEN)
+            if falling {
+                let bi = bits >> 3
+                let out_bit = if bi < len { (g.scratch.read_at(R_BUF + bi.to_u64()).to_u32() >> (bits & 7)) & 1 } else { 0 }
+                sc_set(g, R_SIO, out_bit)
+            } else if rising {
+                let nb = bits + 1
+                sc_set(g, R_BITS, nb)
+                if nb >= len * 8 {
+                    sc_set(g, R_STATE, RTC_IDLE)
+                }
+            }
+        }
+        RTC_WRITE => {
+            if !rising { return }
+            let bits = sc_get(g, R_BITS)
+            let len = sc_get(g, R_LEN)
+            let bi = (bits >> 3).to_u64()
+            let cur: u32 = if (bits & 7) == 0 { 0 } else { g.scratch.read_at(R_BUF + bi).to_u32() }
+            g.scratch.write_at(R_BUF + bi, (cur | (sio << (bits & 7))).to_u8())
+            let nb = bits + 1
+            sc_set(g, R_BITS, nb)
+            if nb >= len * 8 {
+                rtc_commit_write(g, sc_get(g, R_CMD))
+                sc_set(g, R_STATE, RTC_IDLE)
+            }
+        }
+        _ => ()
+    }
+}
+
+@overflow(wrap)
+fn gpio_read_reg(g: Gba, off: u32) -> u32 needs { std.Unsafe } {
+    match off {
+        0xC4 => {
+            let dir = sc_get(g, G_DIR) & 0xF
+            let out_pins = sc_get(g, G_DATA) & 0xF
+            let in_pins = (sc_get(g, R_SIO) & 1) << 1
+            (out_pins & dir) | (in_pins & ~dir)
+        }
+        0xC6 => sc_get(g, G_DIR) & 0xF
+        0xC8 => sc_get(g, G_CNT) & 1
+        _ => 0
+    }
+}
+
+@overflow(wrap)
+pub fn gpio_bus_read(g: Gba, a: u32, width: u32) -> u32 needs { std.Unsafe } {
+    let off = a & 0x00FFFFFF
+    if width == 1 {
+        if (off & 1) == 0 { gpio_read_reg(g, off) } else { 0 }
+    } else if width == 2 {
+        gpio_read_reg(g, off & 0xFFFFFE)
+    } else {
+        let base = off & 0xFFFFFC
+        gpio_read_reg(g, base) | (gpio_read_reg(g, base + 2) << 16)
+    }
+}
+
+@overflow(wrap)
+fn gpio_write_reg(g: Gba, off: u32, v: u32) needs { std.Unsafe } {
+    match off {
+        0xC4 => {
+            let pins = v & 0xF
+            sc_set(g, G_DATA, pins)
+            rtc_step(g, pins)
+        }
+        0xC6 => sc_set(g, G_DIR, v & 0xF)
+        0xC8 => sc_set(g, G_CNT, v & 1)
+        _ => ()
+    }
+}
+
+@overflow(wrap)
+pub fn gpio_bus_write(g: Gba, a: u32, width: u32, value: u32) needs { std.Unsafe } {
+    let off = a & 0x00FFFFFF
+    if width == 1 {
+        if (off & 1) == 0 { gpio_write_reg(g, off, value) }
+    } else if width == 2 {
+        gpio_write_reg(g, off & 0xFFFFFE, value)
+    } else {
+        let base = off & 0xFFFFFC
+        gpio_write_reg(g, base, value & 0xFFFF)
+        gpio_write_reg(g, base + 2, value >> 16)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GBC MBC3 Real-Time Clock (0x08..0x0C + 0x00->0x01 latch + 48-byte .sav footer)
+// Layout at SC_MBC3_RTC (0x0160..0x019F):
+//   +0..19:  live S, M, H, DL, DH (5 x u32)
+//   +20..39: latched S, M, H, DL, DH (5 x u32)
+//   +40..47: last_unix_sec (u64)
+//   +48:     latch_armed (u32, 1 after writing 0x00 to 0x6000..0x7FFF)
+//   +52:     initialized (u32)
+// ---------------------------------------------------------------------------
+
+@inline(always)
+@overflow(wrap)
+pub fn gb_has_rtc(g: Gba) -> bool needs { std.Unsafe } {
+    if g.system == 0 || g.mapper != 3 { return false }
+    let kind = g.rom.read_at(0x147)
+    kind == 15 || kind == 16
+}
+
+@overflow(wrap)
+pub fn mbc3_rtc_init(g: Gba) needs { std.Unsafe } {
+    let i: u64 = 0
+    while i < 10 {
+        sc_set(g, SC_MBC3_RTC + i * 4, 0)
+        i += 1
+    }
+    sc_set64(g, SC_MBC3_RTC + 40, sc_get64(g, SC_HOST_TIME + 24))
+    sc_set(g, SC_MBC3_RTC + 48, 0)
+    sc_set(g, SC_MBC3_RTC + 52, 1)
+}
+
+@overflow(wrap)
+pub fn mbc3_rtc_sync(g: Gba) needs { std.Unsafe } {
+    if sc_get(g, SC_MBC3_RTC + 52) == 0 {
+        mbc3_rtc_init(g)
+        return
+    }
+    let now = sc_get64(g, SC_HOST_TIME + 24)
+    let last = sc_get64(g, SC_MBC3_RTC + 40)
+    let dh = sc_get(g, SC_MBC3_RTC + 16)
+    if (dh & 0x40) == 0 && now > last {
+        let delta = now - last
+        let s = sc_get(g, SC_MBC3_RTC + 0).to_u64() + delta
+        let m = sc_get(g, SC_MBC3_RTC + 4).to_u64() + s / 60
+        let h = sc_get(g, SC_MBC3_RTC + 8).to_u64() + m / 60
+        let days = (sc_get(g, SC_MBC3_RTC + 12) | ((dh & 1) << 8)).to_u64() + h / 24
+        if days >= 512 {
+            dh |= 0x80
+            days = days & 511
+        }
+        sc_set(g, SC_MBC3_RTC + 0, (s % 60).to_u32())
+        sc_set(g, SC_MBC3_RTC + 4, (m % 60).to_u32())
+        sc_set(g, SC_MBC3_RTC + 8, (h % 24).to_u32())
+        sc_set(g, SC_MBC3_RTC + 12, (days & 0xFF).to_u32())
+        sc_set(g, SC_MBC3_RTC + 16, (dh & 0xFE) | ((days >> 8) & 1).to_u32())
+    }
+    sc_set64(g, SC_MBC3_RTC + 40, now)
+}
+
+@overflow(wrap)
+pub fn mbc3_rtc_latch_write(g: Gba, v: u32) needs { std.Unsafe } {
+    if !gb_has_rtc(g) { return }
+    let armed = sc_get(g, SC_MBC3_RTC + 48)
+    if armed != 0 && v == 1 {
+        mbc3_rtc_sync(g)
+        let i: u64 = 0
+        while i < 5 {
+            sc_set(g, SC_MBC3_RTC + 20 + i * 4, sc_get(g, SC_MBC3_RTC + i * 4))
+            i += 1
+        }
+    }
+    sc_set(g, SC_MBC3_RTC + 48, if v == 0 { 1 } else { 0 })
+}
+
+@overflow(wrap)
+pub fn mbc3_rtc_read(g: Gba, reg: u32) -> u32 needs { std.Unsafe } {
+    if !gb_has_rtc(g) || reg < 8 || reg > 12 { return 255 }
+    sc_get(g, SC_MBC3_RTC + 20 + ((reg - 8) * 4).to_u64()) & 0xFF
+}
+
+@overflow(wrap)
+pub fn mbc3_rtc_write(g: Gba, reg: u32, v: u32) needs { std.Unsafe } {
+    if !gb_has_rtc(g) || reg < 8 || reg > 12 { return }
+    mbc3_rtc_sync(g)
+    let masked: u32 = match reg {
+        8 | 9 => v & 0x3F
+        10 => v & 0x1F
+        11 => v & 0xFF
+        _ => v & 0xC1
+    }
+    sc_set(g, SC_MBC3_RTC + ((reg - 8) * 4).to_u64(), masked)
+    g.dirty.write(1)
+}
+
+@overflow(wrap)
+pub fn mbc3_rtc_load_footer(g: Gba, bytes: [u8]) needs { std.Unsafe } {
+    let base = g.save_len.to_u64()
+    if bytes.len() < base + 48 {
+        mbc3_rtc_init(g)
+        return
+    }
+    let i: u64 = 0
+    while i < 48 {
+        g.scratch.write_at(SC_MBC3_RTC + i, bytes[base + i])
+        i += 1
+    }
+    sc_set(g, SC_MBC3_RTC + 48, 0)
+    sc_set(g, SC_MBC3_RTC + 52, 1)
+    mbc3_rtc_sync(g)
+}
+
+@overflow(wrap)
+pub fn mbc3_rtc_store_footer(g: Gba) needs { std.Unsafe } {
+    mbc3_rtc_sync(g)
+    let base = g.save_len.to_u64()
+    let i: u64 = 0
+    while i < 48 {
+        g.save.write_at(base + i, g.scratch.read_at(SC_MBC3_RTC + i))
+        i += 1
+    }
+}

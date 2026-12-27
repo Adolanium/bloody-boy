@@ -877,6 +877,7 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
         }
 
         // Run emulated frames.
+        bba.core.sync_host_time(g)
         let now = std.sys.Clock.now()
         if !paused {
             if speed == 0 {

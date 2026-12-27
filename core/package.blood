@@ -1,8 +1,8 @@
 Package {
     name: "bba.core"
-    version: "0.1.0"
+    version: "0.2.0"
     ffi: Ffi {
-        symbols: ["VirtualAlloc", "VirtualFree", "CreateFileW", "GetFileSizeEx", "CreateFileMappingW", "MapViewOfFile", "UnmapViewOfFile", "CloseHandle"]
+        symbols: ["VirtualAlloc", "VirtualFree", "CreateFileW", "GetFileSizeEx", "CreateFileMappingW", "MapViewOfFile", "UnmapViewOfFile", "CloseHandle", "GetLocalTime", "GetSystemTimeAsFileTime"]
         windows: Link { libs: ["kernel32"] }
     }
 }

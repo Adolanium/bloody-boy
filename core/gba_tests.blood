@@ -808,3 +808,175 @@ test "eeprom load_save infers 512B width and aborted reads accept a fresh comman
         destroy(g)
     }
 }
+
+test "FLASH512_V signature selects 64K flash and identifies as SST" {
+    provide { Mem, std.Unsafe } {
+        let g = start(eeprom_rom("FLASH512_V131"))
+        assert g.save_kind == SAVE_FLASH64
+        assert save_view_len(g) == 65536
+        cart_write(g, 0x5555, 1, 0xAA)
+        cart_write(g, 0x2AAA, 1, 0x55)
+        cart_write(g, 0x5555, 1, 0x90)
+        assert cart_read(g, 0, 1) == 0xBF
+        assert cart_read(g, 1, 1) == 0xD4
+        destroy(g)
+    }
+}
+
+test "BIOS ArcTan, ArcTan2, BitUnPack and MidiKey2Freq match GBA specs" {
+    provide { Mem, std.Unsafe } {
+        let g = start(tiny_rom())
+        rset(g, 0, 0x4000)
+        hle_swi(g, 0x09, 0, false)
+        assert rget(g, 0) == 0x2000
+        rset(g, 0, 0x2000)
+        hle_swi(g, 0x09, 0, false)
+        assert rget(g, 0) == 0x12E4
+        rset(g, 0, (-0x4000i32).to_u32())
+        hle_swi(g, 0x09, 0, false)
+        assert rget(g, 0).to_i32() == -0x2000
+
+        // ArcTan2 across all 8 cardinal / diagonal directions.
+        let xs: [i32; 8] = [100, 100, 0, -100, -100, -100, 0, 100]
+        let ys: [i32; 8] = [0, 100, 100, 100, 0, -100, -100, -100]
+        let exp: [u32; 8] = [0x0000, 0x2000, 0x4000, 0x6000, 0x8000, 0xA000, 0xC000, 0xE000]
+        let i: u64 = 0
+        while i < 8 {
+            rset(g, 0, xs[i].to_u32())
+            rset(g, 1, ys[i].to_u32())
+            hle_swi(g, 0x0A, 0, false)
+            assert rget(g, 0) == exp[i]
+            i += 1
+        }
+
+        // BitUnPack: 1 byte 0xA5 (10100101) from 1bpp -> 4bpp with offset 1, zero_flag = 0.
+        write8(g, 0x02000000, 0xA5)
+        write16(g, 0x02000010, 1) // len = 1
+        write8(g, 0x02000012, 1)  // src_bits = 1
+        write8(g, 0x02000013, 4)  // dst_bits = 4
+        write32(g, 0x02000014, 1) // offset = 1, zero_flag = 0
+        rset(g, 0, 0x02000000)
+        rset(g, 1, 0x02000020)
+        rset(g, 2, 0x02000010)
+        hle_swi(g, 0x10, 0, false)
+        assert read32(g, 0x02000020) == 0x20200202
+
+        // MidiKey2Freq: base = 16777216 at mk=180; +12 semitones doubles, -12 halves.
+        write32(g, 0x02000104, 16777216)
+        rset(g, 0, 0x02000100); rset(g, 1, 180); rset(g, 2, 0)
+        hle_swi(g, 0x1F, 0, false)
+        assert rget(g, 0) == 16777216
+        rset(g, 0, 0x02000100); rset(g, 1, 192); rset(g, 2, 0)
+        hle_swi(g, 0x1F, 0, false)
+        assert rget(g, 0) == 33554432
+        rset(g, 0, 0x02000100); rset(g, 1, 168); rset(g, 2, 0)
+        hle_swi(g, 0x1F, 0, false)
+        assert rget(g, 0) == 8388608
+        destroy(g)
+    }
+}
+
+@overflow(wrap)
+fn rtc_send_cmd(g: Gba, cmd: u32) needs { std.Unsafe } {
+    write16(g, 0x080000C6, 7) // SCK, SIO, CS all output
+    write16(g, 0x080000C4, 1) // CS=0, SCK=1
+    write16(g, 0x080000C4, 5) // CS=1, SCK=1
+    let i: u32 = 8
+    while i > 0 {
+        i -= 1
+        let bit = ((cmd >> i) & 1) << 1
+        write16(g, 0x080000C4, 4 | bit)     // CS=1, SCK=0, SIO=bit
+        write16(g, 0x080000C4, 4 | bit | 1) // CS=1, SCK=1 (rising edge)
+    }
+}
+
+@overflow(wrap)
+fn rtc_read_byte(g: Gba) -> u32 needs { std.Unsafe } {
+    write16(g, 0x080000C6, 5) // SCK, CS output; SIO input
+    let out: u32 = 0
+    let i: u32 = 0
+    while i < 8 {
+        write16(g, 0x080000C4, 4) // CS=1, SCK=0
+        write16(g, 0x080000C4, 5) // CS=1, SCK=1
+        let bit = (read16(g, 0x080000C4) >> 1) & 1
+        out |= bit << i
+        i += 1
+    }
+    out
+}
+
+@overflow(wrap)
+fn rtc_write_byte(g: Gba, val: u32) needs { std.Unsafe } {
+    write16(g, 0x080000C6, 7)
+    let i: u32 = 0
+    while i < 8 {
+        let bit = ((val >> i) & 1) << 1
+        write16(g, 0x080000C4, 4 | bit)
+        write16(g, 0x080000C4, 4 | bit | 1)
+        i += 1
+    }
+}
+
+test "GBA GPIO S-3511A RTC reads host time, handles custom writes and toggles ROM visibility" {
+    provide { Mem, std.Unsafe } {
+        let rom = eeprom_rom("SIIRTC_V001")
+        rom[0xC4] = 0x34
+        rom[0xC5] = 0x12
+        let g = start(rom)
+        // Before enabling GPIO_CNT read bit, 0x080000C4 returns ROM data.
+        assert read16(g, 0x080000C4) == 0x1234
+        write16(g, 0x080000C8, 1)
+        assert read16(g, 0x080000C8) == 1
+
+        set_host_time(g, 2026, 12, 1, 28, 15, 42, 9, 1_798_472_529)
+        // Status read (0x63): healthy battery (bit 7 clear), 24-hour mode (0x40).
+        rtc_send_cmd(g, 0x63)
+        assert rtc_read_byte(g) == 0x40
+        write16(g, 0x080000C4, 1) // CS=0
+
+        // Full date+time read (0x65) in BCD.
+        rtc_send_cmd(g, 0x65)
+        assert rtc_read_byte(g) == 0x26
+        assert rtc_read_byte(g) == 0x12
+        assert rtc_read_byte(g) == 0x28
+        assert rtc_read_byte(g) == 0x01
+        assert rtc_read_byte(g) == 0x95 // 0x15 | 0x80 PM
+        assert rtc_read_byte(g) == 0x42
+        assert rtc_read_byte(g) == 0x09
+        write16(g, 0x080000C4, 1)
+
+        // Write custom leap-year date 2024-02-28 (Wed=3) 23:59:50, advance 20s -> 2024-02-29 00:00:10.
+        rtc_send_cmd(g, 0x64)
+        rtc_write_byte(g, 0x24)
+        rtc_write_byte(g, 0x02)
+        rtc_write_byte(g, 0x28)
+        rtc_write_byte(g, 0x03)
+        rtc_write_byte(g, 0xA3) // 23:00 | PM
+        rtc_write_byte(g, 0x59)
+        rtc_write_byte(g, 0x50)
+        write16(g, 0x080000C4, 1)
+
+        set_host_time(g, 2026, 12, 1, 28, 15, 42, 29, 1_798_472_549)
+        rtc_send_cmd(g, 0x65)
+        assert rtc_read_byte(g) == 0x24
+        assert rtc_read_byte(g) == 0x02
+        assert rtc_read_byte(g) == 0x29
+        assert rtc_read_byte(g) == 0x04
+        assert rtc_read_byte(g) == 0x00
+        assert rtc_read_byte(g) == 0x00
+        assert rtc_read_byte(g) == 0x10
+        write16(g, 0x080000C4, 1)
+
+        // Bit-reversed LSB-first time read (0xE6 = bitrev(0x67)).
+        rtc_send_cmd(g, 0xE6)
+        assert rtc_read_byte(g) == 0x00
+        assert rtc_read_byte(g) == 0x00
+        assert rtc_read_byte(g) == 0x10
+        write16(g, 0x080000C4, 1)
+
+        // Disabling GPIO_CNT restores ROM visibility at 0x080000C4.
+        write16(g, 0x080000C8, 0)
+        assert read16(g, 0x080000C4) == 0x1234
+        destroy(g)
+    }
+}

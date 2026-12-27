@@ -115,6 +115,7 @@ fn run_cli() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, bba.core.Mem, std.U
             if i.to_u64() >= kf[ki] && i.to_u64() < kf[ki] + kd[ki] { pressed |= km[ki].to_u32() }
             ki += 1
         }
+        bba.core.sync_host_time(g)
         bba.core.set_keys(g, pressed)
         total += bba.core.run_frame(g)
         if playback { bba.core.prepare_playback(g) }
