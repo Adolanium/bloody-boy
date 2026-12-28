@@ -39,6 +39,10 @@ pub extern service U32 {
     fn link_sym() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> u64>
     @c_symbol("bba_bios_proc")
     fn bios_sym() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> u64>
+    @c_symbol("bba_ram_proc")
+    fn ram_sym() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> u64>
+    @c_symbol("bba_dbg_proc")
+    fn dbg_sym() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> u64>
     fn GetWindowTextW(hwnd: u64, dst: u64, max_chars: i32) -> i32 = "GetWindowTextW"
     fn DwmSetWindowAttribute(hwnd: u64, attr: u32, value: u64, size: u32) -> i32 = "DwmSetWindowAttribute"
     fn SetWindowTheme(hwnd: u64, app: u64, ids: u64) -> i32 = "SetWindowTheme"
@@ -173,6 +177,8 @@ const ST_FRAME_CTR: u64 = 0xA4   // u32 monotonic display/emulation frame counte
 const ST_PREV_FB_VALID: u64 = 0xA8 // u32 interframe blend previous-frame valid flag
 const ST_PRINTER_ON: u64 = 0xAC    // u32 virtual Game Boy Printer attached (0/1)
 const ST_RFU_ON: u64 = 0xB0        // u32 GBA Wireless Adapter (RFU) enabled (0/1)
+const ST_REC_WAV: u64 = 0xB4       // u32 streaming WAV recording active (0/1)
+const ST_REC_AVI: u64 = 0xB8       // u32 streaming AVI recording active (0/1)
 const OFF_LABEL: u64 = 0x1200
 
 const OFF_WC: u64 = 0x0100       // WNDCLASSEXW (80 bytes)
@@ -395,6 +401,12 @@ fn build_menu(m: std.ffi.MutPtr<u8>, recents: Vec<str>) needs { U32, std.Unsafe 
     menu_item(m, mute, 111, "&Always mute")
     menu_item(m, mute, 112, "&Never mute")
     menu_item(m, settings, 8, "&Cycle mute mode")
+    let tools = submenu(m, bar, "&Tools")
+    menu_item(m, tools, 270, "RAM / Cheat &search...\tF4")
+    menu_item(m, tools, 271, "&Debugger && inspectors...")
+    menu_item(m, tools, 0, "")
+    menu_item(m, tools, 272, "Record &audio (.wav)")
+    menu_item(m, tools, 273, "Record &video + audio (.avi)")
     let help = submenu(m, bar, "&Help")
     menu_item(m, help, 93, "&Keyboard controls\tF1")
     if mr32(m, ST_FS) == 0 { let _ = U32.SetMenu(mr64(m, ST_HWND), bar) }
@@ -418,6 +430,8 @@ fn refresh_menu(m: std.ffi.MutPtr<u8>, paused: bool, speed: u32, mute: u32, chea
     check_item(bar, 251, m8(m, PROFILE + PREF_FRAME_BLEND) != 0)
     check_item(bar, 252, m8(m, PROFILE + PREF_LCD_GRID) != 0)
     check_item(bar, 253, m8(m, PROFILE + PREF_SGB_BORDER) != 0)
+    check_item(bar, 272, mr32(m, ST_REC_WAV) != 0)
+    check_item(bar, 273, mr32(m, ST_REC_AVI) != 0)
     let dmg_pal = m8(m, PROFILE + PREF_DMG_PAL)
     let slot = mr32(m, ST_SLOT)
     let solar = mr32(m, ST_SOLAR)
@@ -550,6 +564,7 @@ fn wnd_inner(hwnd: u64, msg: u32, wp: u64, lp: u64) -> u64 needs { U32, G32, W32
         if vk == 0x70 { choose_command(m, 93) }
         else if vk == 0x71 { choose_command(m, 94) }
         else if vk == 0x72 { choose_command(m, 195) } // F3 cheats dialog
+        else if vk == 0x73 { choose_command(m, 270) } // F4 RAM / cheat search dialog
         else if vk == 0x75 { choose_command(m, 130) } // F6 quick save state
         else if vk == 0x76 { choose_command(m, 131) } // F7 quick load state
         else if vk == 0x77 { choose_command(m, 132) } // F8 cycle state slot
@@ -850,6 +865,20 @@ fn screenshot_path_for(rom_path: str) -> str needs { std.sys.Fs } {
     replace_ext(rom_path, "-shot.png")
 }
 
+fn capture_path_for(rom_path: str, ext: str) -> str needs { std.sys.Fs } {
+    let i: u32 = 1
+    while i <= 999 {
+        let d2 = i / 100
+        let d1 = (i / 10) % 10
+        let d0 = i % 10
+        let cand = replace_ext(rom_path, "-rec-${d2}${d1}${d0}$ext")
+        let probe = std.sys.Fs.read(cand) ?? Vec.new()
+        if probe.len() == 0 { return cand }
+        i += 1
+    }
+    replace_ext(rom_path, "-rec$ext")
+}
+
 fn printer_path_for(rom_path: str) -> str needs { std.sys.Fs } {
     let i: u32 = 1
     while i <= 999 {
@@ -1105,6 +1134,9 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
     if cli_link_mode == 1 { let _ = bba.core.link_host(lc, g, cli_link_port) }
     else if cli_link_mode == 2 { let _ = bba.core.link_connect(lc, g, cli_link_ip, cli_link_port) }
     let rb = bba.core.rewind_create(bba.core.REWIND_MAX_SLOTS)
+    let rs = bba.core.ram_search_new()
+    let wav_rec = bba.core.wav_rec_empty()
+    let avi_rec = bba.core.avi_rec_empty()
     let rew_emulated: u32 = 0
     let rew_cooldown: u32 = 0
     let last_lan_ip: str = "127.0.0.1"
@@ -1157,7 +1189,7 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
             mw32(m, ST_CMD, 0)
             let choice = mr32(m, ST_CHOICE)
             mw32(m, ST_CHOICE, 0)
-            if choice == 93 || choice == 94 || choice == 193 || choice == 195 || choice == 225 || choice == 227 || (choice >= 230 && choice < 240) || (cmd & 0x120) != 0 { flush_audio(m) }
+            if choice == 93 || choice == 94 || choice == 193 || choice == 195 || choice == 225 || choice == 227 || choice == 270 || choice == 271 || (choice >= 230 && choice < 240) || (cmd & 0x120) != 0 { flush_audio(m) }
             preferences(m, prefs, cmd, choice, recents)
             ff_idx = m8(m, PROFILE + 1)
             mute_mode = m8(m, PROFILE + 4)
@@ -1230,6 +1262,57 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
                 mw32(m, ST_TOAST_CODE, if nxt != 0 { 18 } else { 19 })
                 mw64(m, ST_TOAST_NS, std.sys.Clock.now() + 2_000_000_000)
             }
+            if choice == 270 {
+                let added = open_ram_search(m, g, mut rs)
+                if added.len() > 0 {
+                    let ai2: u64 = 0
+                    while ai2 < added.len() {
+                        cheats_list.push(bba.core.CheatEntry { name: added[ai2].0.clone(), code: added[ai2].1.clone(), kind: bba.core.CHEAT_RAW, enabled: true })
+                        ai2 += 1
+                    }
+                    cheats_master = true
+                    bba.core.cheats_set_enabled(g, true)
+                    active_cheats = bba.core.cheats_compile(g, cheats_list)
+                    let cbytes = bba.core.cheats_serialize(cheats_list, cheats_master)
+                    try { std.sys.Fs.write(chtp, cbytes)? } catch { std.sys.IoError { .. } => () }
+                }
+                next_tick = std.sys.Clock.now()
+                fps_t0 = next_tick
+                fps_frames = 0
+                if mr32(m, ST_RUN) == 0 { continue }
+            }
+            if choice == 271 {
+                open_debugger(m, g)
+                next_tick = std.sys.Clock.now()
+                fps_t0 = next_tick
+                fps_frames = 0
+                if mr32(m, ST_RUN) == 0 { continue }
+            }
+            if choice == 272 {
+                if wav_rec.active {
+                    bba.core.wav_rec_stop(mut wav_rec)
+                    mw32(m, ST_REC_WAV, 0)
+                    mw32(m, ST_TOAST_CODE, 21)
+                } else {
+                    wav_rec = bba.core.wav_rec_start(capture_path_for(rom_path, ".wav"))
+                    mw32(m, ST_REC_WAV, if wav_rec.active { 1 } else { 0 })
+                    mw32(m, ST_TOAST_CODE, if wav_rec.active { 20 } else { 24 })
+                }
+                mw64(m, ST_TOAST_NS, std.sys.Clock.now() + 2_500_000_000)
+            }
+            if choice == 273 {
+                if avi_rec.active {
+                    bba.core.avi_rec_stop(mut avi_rec)
+                    mw32(m, ST_REC_AVI, 0)
+                    mw32(m, ST_TOAST_CODE, 23)
+                } else {
+                    let adims = bba.core.display_dims(g)
+                    avi_rec = bba.core.avi_rec_start(capture_path_for(rom_path, ".avi"), adims.0, adims.1)
+                    mw32(m, ST_REC_AVI, if avi_rec.active { 1 } else { 0 })
+                    mw32(m, ST_TOAST_CODE, if avi_rec.active { 22 } else { 24 })
+                }
+                mw64(m, ST_TOAST_NS, std.sys.Clock.now() + 2_500_000_000)
+            }
             if choice == 221 {
                 // Single-frame advance (enters pause mode and runs exactly 1 frame).
                 paused = true
@@ -1246,7 +1329,10 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
                 if pp.len() > 0 {
                     if g.dirty.read() != 0 { let _ = save_write(g, savp) }
                     if bba.core.open_cartridge_patched(rom_path, pp) is .Some(patched_g) {
-                        bba.core.destroy(g)
+                        if wav_rec.active { bba.core.wav_rec_stop(mut wav_rec); mw32(m, ST_REC_WAV, 0) }
+                    if avi_rec.active { bba.core.avi_rec_stop(mut avi_rec); mw32(m, ST_REC_AVI, 0) }
+                    rs.active = false
+                    bba.core.destroy(g)
                         g = patched_g
                         let ns = std.sys.Fs.read(savp) ?? Vec.new()
                         if ns.len() > 0 { bba.core.load_save(g, ns) }
@@ -1360,6 +1446,9 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
                     continue
                 }
                 if bba.core.open_cartridge(want_rom) is .Some(replacement) {
+                    if wav_rec.active { bba.core.wav_rec_stop(mut wav_rec); mw32(m, ST_REC_WAV, 0) }
+                    if avi_rec.active { bba.core.avi_rec_stop(mut avi_rec); mw32(m, ST_REC_AVI, 0) }
+                    rs.active = false
                     bba.core.destroy(g)
                     g = replacement
                     save_failed = false
@@ -1452,8 +1541,14 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
                 let t_end = now + 8_000_000
                 let guard: u32 = 0
                 while guard < 400 && std.sys.Clock.now() < t_end && mr32(m, ST_RUN) != 0 {
-                    let _ = bba.core.run_frame(g)
+                    let rdbg = bba.core.run_frame_debug(g)
                     bba.core.link_poll(lc, g)
+                    if wav_rec.active { bba.core.wav_rec_push(mut wav_rec, bba.core.audio_take(g).raw(), bba.core.audio_frames(g)) }
+                    if avi_rec.active {
+                        let ad = bba.core.display_dims(g)
+                        let afb = prepare_display_fb(g, m, st, ad.0, ad.1)
+                        bba.core.avi_rec_push_frame(mut avi_rec, std.ffi.MutPtr.from_raw<u32>(afb), bba.core.audio_take(g).raw(), bba.core.audio_frames(g))
+                    }
                     audio_after_frame(g, m, st, muted)
                     if rewind_enabled {
                         rew_emulated += 1
@@ -1461,13 +1556,25 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
                     }
                     guard += 1
                     fps_frames += 1
+                    if rdbg.1 {
+                        paused = true
+                        mw32(m, ST_TOAST_CODE, 25)
+                        mw64(m, ST_TOAST_NS, std.sys.Clock.now() + 3_000_000_000)
+                        break
+                    }
                 }
             } else {
                 if now < next_tick { std.time.sleep(std.time.nanos(next_tick - now)) }
                 let k: u32 = 0
                 while k < speed {
-                    let _ = bba.core.run_frame(g)
+                    let rdbg = bba.core.run_frame_debug(g)
                     bba.core.link_poll(lc, g)
+                    if wav_rec.active { bba.core.wav_rec_push(mut wav_rec, bba.core.audio_take(g).raw(), bba.core.audio_frames(g)) }
+                    if avi_rec.active {
+                        let ad = bba.core.display_dims(g)
+                        let afb = prepare_display_fb(g, m, st, ad.0, ad.1)
+                        bba.core.avi_rec_push_frame(mut avi_rec, std.ffi.MutPtr.from_raw<u32>(afb), bba.core.audio_take(g).raw(), bba.core.audio_frames(g))
+                    }
                     audio_after_frame(g, m, st, muted)
                     if rewind_enabled {
                         rew_emulated += 1
@@ -1475,6 +1582,12 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
                     }
                     k += 1
                     fps_frames += 1
+                    if rdbg.1 {
+                        paused = true
+                        mw32(m, ST_TOAST_CODE, 25)
+                        mw64(m, ST_TOAST_NS, std.sys.Clock.now() + 3_000_000_000)
+                        break
+                    }
                 }
                 next_tick += frame_ns
                 let n2 = std.sys.Clock.now()
@@ -1542,9 +1655,16 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
                     17 => "  |  BIOS settings updated"
                     18 => "  |  RFU Wireless enabled"
                     19 => "  |  RFU Wireless disabled"
+                    20 => "  |  Recording WAV..."
+                    21 => "  |  Saved WAV audio"
+                    22 => "  |  Recording AVI..."
+                    23 => "  |  Saved AVI video"
+                    24 => "  |  Recording failed"
+                    25 => "  |  Breakpoint hit"
                     _ => ""
                 }
             } else { "" }
+            let rec_tag = if avi_rec.active { "  |  REC AVI" } else if wav_rec.active { "  |  REC WAV" } else { "" }
             let ls = bba.core.link_status(lc)
             let link_tag = if ls.0 == 1 {
                 if ls.2 >= 2 { "  |  Link P1 (${ls.2}p)" } else { "  |  Link Hosting..." }
@@ -1556,7 +1676,7 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
             } else { "" }
             let patch_tag = if bba.core.is_patched(g) { "  |  Patched" } else { "" }
             let console = if g.system == 2 { "GBC" } else if g.system == 1 { "GB" } else { "GBA" }
-            let title = "Bloody Boy  |  ${console}  |  ${status}${rate}  |  ${sound}${patch_tag}${link_tag}${cheat_tag}${toast}"
+            let title = "Bloody Boy  |  ${console}  |  ${status}${rate}  |  ${sound}${rec_tag}${patch_tag}${link_tag}${cheat_tag}${toast}"
             wstr(m, OFF_TXT, title)
             let _ = U32.SetWindowTextW(hwnd, st + OFF_TXT)
         }
@@ -1575,6 +1695,8 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
         let _ = W32.waveOutClose(mr64(m, ST_HWO))
     }
     let _ = W32.timeEndPeriod(1)
+    if wav_rec.active { bba.core.wav_rec_stop(mut wav_rec) }
+    if avi_rec.active { bba.core.avi_rec_stop(mut avi_rec) }
     set_gamepad_rumble(m, st, false)
     bba.core.link_destroy(lc)
     bba.core.destroy(g)

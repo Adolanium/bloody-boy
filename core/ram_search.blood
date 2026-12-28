@@ -1,0 +1,243 @@
+namespace bba.core
+
+// In-app live RAM / Cheat Search engine for GB, GBC, and GBA.
+// Supports 8/16/32-bit unsigned & signed filtering across WRAM/EWRAM/IWRAM/HRAM,
+// live poking, and one-click Raw ADDR:VAL cheat code generation.
+
+pub const CMP_EXACT: u32 = 0
+pub const CMP_EQ_PREV: u32 = 1
+pub const CMP_NE_PREV: u32 = 2
+pub const CMP_GT_PREV: u32 = 3
+pub const CMP_LT_PREV: u32 = 4
+pub const CMP_GT_VAL: u32 = 5
+pub const CMP_LT_VAL: u32 = 6
+
+pub struct RamSearch {
+    pub addrs: Vec<u32>
+    pub prevs: Vec<u32>
+    pub width: u32       // 1, 2, or 4 bytes
+    pub signed_cmp: bool
+    pub active: bool
+}
+
+pub fn ram_search_new() -> RamSearch {
+    RamSearch { addrs: Vec.new(), prevs: Vec.new(), width: 1, signed_cmp: false, active: false }
+}
+
+@overflow(wrap)
+pub fn ram_search_read(g: Gba, addr: u32, width: u32) -> u32 needs { std.Unsafe } {
+    if g.system == 0 {
+        if width == 4 { return read32(g, addr) }
+        if width == 2 { return read16(g, addr) }
+        return read8(g, addr)
+    }
+    // GB / GBC: address encoding:
+    //   0xC000..0xCFFF: WRAM bank 0
+    //   0xD000..0xDFFF: WRAM bank 1 (or bank encoded in bits 16..18 for CGB banks 1..7)
+    //   0xFF80..0xFFFE: HRAM
+    let read_gb_b = fn_read_gb_ram_byte(g, addr)
+    if width == 1 { return read_gb_b }
+    let b1 = fn_read_gb_ram_byte(g, addr + 1)
+    if width == 2 { return read_gb_b | (b1 << 8) }
+    let b2 = fn_read_gb_ram_byte(g, addr + 2)
+    let b3 = fn_read_gb_ram_byte(g, addr + 3)
+    read_gb_b | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+@overflow(wrap)
+fn fn_read_gb_ram_byte(g: Gba, addr: u32) -> u32 needs { std.Unsafe } {
+    let bank = (addr >> 16) & 7
+    let lo = addr & 0xFFFF
+    if lo >= 0xC000 && lo < 0xD000 {
+        return g.ewram.read_at((lo & 0xFFF).to_u64()).to_u32()
+    }
+    if lo >= 0xD000 && lo < 0xE000 {
+        let b: u32 = if bank == 0 { 1 } else { bank }
+        return g.ewram.read_at((b * 4096 + (lo & 0xFFF)).to_u64()).to_u32()
+    }
+    if lo >= 0xFF80 && lo < 0xFFFF {
+        return gb_io(g, lo & 0xFF)
+    }
+    gb_read(g, lo)
+}
+
+@overflow(wrap)
+fn fn_write_gb_ram_byte(g: Gba, addr: u32, v: u32) needs { std.Unsafe } {
+    let bank = (addr >> 16) & 7
+    let lo = addr & 0xFFFF
+    if lo >= 0xC000 && lo < 0xD000 {
+        g.ewram.write_at((lo & 0xFFF).to_u64(), (v & 0xFF).to_u8())
+        return
+    }
+    if lo >= 0xD000 && lo < 0xE000 {
+        let b: u32 = if bank == 0 { 1 } else { bank }
+        g.ewram.write_at((b * 4096 + (lo & 0xFFF)).to_u64(), (v & 0xFF).to_u8())
+        return
+    }
+    if lo >= 0xFF80 && lo < 0xFFFF {
+        gb_set_io(g, lo & 0xFF, v & 0xFF)
+        return
+    }
+    gb_write(g, lo, v & 0xFF)
+}
+
+@overflow(wrap)
+pub fn ram_search_poke(g: Gba, addr: u32, width: u32, val: u32) needs { std.Unsafe } {
+    if g.system == 0 {
+        if width == 4 { write32(g, addr, val); return }
+        if width == 2 { write16(g, addr, val); return }
+        write8(g, addr, val)
+        return
+    }
+    fn_write_gb_ram_byte(g, addr, val & 0xFF)
+    if width >= 2 { fn_write_gb_ram_byte(g, addr + 1, (val >> 8) & 0xFF) }
+    if width >= 4 {
+        fn_write_gb_ram_byte(g, addr + 2, (val >> 16) & 0xFF)
+        fn_write_gb_ram_byte(g, addr + 3, (val >> 24) & 0xFF)
+    }
+}
+
+@overflow(wrap)
+fn sign_ext(v: u32, width: u32) -> i64 {
+    if width == 1 {
+        let x = v & 0xFF
+        if (x & 0x80) != 0 { x.to_i64() - 256 } else { x.to_i64() }
+    } else if width == 2 {
+        let x = v & 0xFFFF
+        if (x & 0x8000) != 0 { x.to_i64() - 65536 } else { x.to_i64() }
+    } else {
+        v.to_i32().to_i64()
+    }
+}
+
+@overflow(wrap)
+fn matches_cmp(cur: u32, prev: u32, target: u32, op: u32, width: u32, signed_cmp: bool) -> bool {
+    let mask: u32 = if width == 1 { 0xFF } else if width == 2 { 0xFFFF } else { 0xFFFF_FFFF }
+    let c = cur & mask
+    let p = prev & mask
+    let t = target & mask
+    if op == CMP_EXACT { return c == t }
+    if op == CMP_EQ_PREV { return c == p }
+    if op == CMP_NE_PREV { return c != p }
+    if signed_cmp {
+        let sc = sign_ext(c, width)
+        let sp = sign_ext(p, width)
+        let st = sign_ext(t, width)
+        return match op {
+            CMP_GT_PREV => sc > sp
+            CMP_LT_PREV => sc < sp
+            CMP_GT_VAL => sc > st
+            CMP_LT_VAL => sc < st
+            _ => false
+        }
+    }
+    match op {
+        CMP_GT_PREV => c > p
+        CMP_LT_PREV => c < p
+        CMP_GT_VAL => c > t
+        CMP_LT_VAL => c < t
+        _ => false
+    }
+}
+
+/// Starts a fresh scan capturing all writable RAM addresses for the active system.
+@overflow(wrap)
+pub fn ram_search_reset(mut rs: RamSearch, g: Gba, width0: u32, signed_cmp: bool) needs { std.Unsafe } {
+    let w: u32 = if width0 == 4 { 4 } else if width0 == 2 { 2 } else { 1 }
+    rs.width = w
+    rs.signed_cmp = signed_cmp
+    rs.active = true
+    rs.addrs = Vec.new()
+    rs.prevs = Vec.new()
+    if g.system == 0 {
+        // EWRAM 0x02000000..0x0203FFFF (256 KiB) + IWRAM 0x03000000..0x03007FFF (32 KiB)
+        let a: u32 = 0x0200_0000
+        while a + w <= 0x0204_0000 {
+            rs.addrs.push(a)
+            rs.prevs.push(ram_search_read(g, a, w))
+            a += w
+        }
+        a = 0x0300_0000
+        while a + w <= 0x0300_8000 {
+            rs.addrs.push(a)
+            rs.prevs.push(ram_search_read(g, a, w))
+            a += w
+        }
+    } else {
+        // WRAM bank 0 (0xC000..0xCFFF), bank 1..N (0xD000..0xDFFF), HRAM (0xFF80..0xFFFE)
+        let a: u32 = 0xC000
+        while a + w <= 0xD000 {
+            rs.addrs.push(a)
+            rs.prevs.push(ram_search_read(g, a, w))
+            a += w
+        }
+        let max_bank: u32 = if g.system == 2 { 7 } else { 1 }
+        let b: u32 = 1
+        while b <= max_bank {
+            let base = (if g.system == 2 { b << 16 } else { 0 }) | 0xD000
+            let off: u32 = 0
+            while off + w <= 0x1000 {
+                let addr = base | off
+                rs.addrs.push(addr)
+                rs.prevs.push(ram_search_read(g, addr, w))
+                off += w
+            }
+            b += 1
+        }
+        a = 0xFF80
+        while a + w <= 0xFFFF {
+            rs.addrs.push(a)
+            rs.prevs.push(ram_search_read(g, a, w))
+            a += w
+        }
+    }
+}
+
+/// Narrows the active candidate list by comparing current live memory against `prevs` or `target`.
+@overflow(wrap)
+pub fn ram_search_filter(mut rs: RamSearch, g: Gba, op: u32, target: u32) -> u64 needs { std.Unsafe } {
+    if !rs.active { return 0 }
+    let next_a: Vec<u32> = Vec.new()
+    let next_p: Vec<u32> = Vec.new()
+    let i: u64 = 0
+    while i < rs.addrs.len() {
+        let a = rs.addrs[i]
+        let p = rs.prevs[i]
+        let c = ram_search_read(g, a, rs.width)
+        if matches_cmp(c, p, target, op, rs.width, rs.signed_cmp) {
+            next_a.push(a)
+            next_p.push(c)
+        }
+        i += 1
+    }
+    rs.addrs = next_a
+    rs.prevs = next_p
+    rs.addrs.len()
+}
+
+fn hex_n(v: u32, digits: u32) -> str {
+    let out: Vec<u8> = Vec.with_capacity(digits.to_u64())
+    let i: u32 = 0
+    while i < digits {
+        let nib = (v >> ((digits - 1 - i) * 4)) & 0xF
+        let ch: u8 = if nib < 10 { (0x30 + nib).to_u8() } else { (0x41 + nib - 10).to_u8() }
+        out.push_byte(ch)
+        i += 1
+    }
+    std.bytes.to_str(out) ?? ""
+}
+
+/// Formats a discovered RAM address + value as a Bloody Boy Raw cheat string (`ADDR:VAL`).
+pub fn ram_search_make_cheat(system: u32, addr: u32, width: u32, val: u32) -> str {
+    if system == 0 {
+        let d: u32 = if width == 4 { 8 } else if width == 2 { 4 } else { 2 }
+        return "${hex_n(addr, 8)}:${hex_n(val, d)}"
+    }
+    let bank = (addr >> 16) & 7
+    let lo = addr & 0xFFFF
+    let b0 = hex_n(val & 0xFF, 2)
+    if bank >= 2 {
+        return "${hex_n(bank, 2)}:${hex_n(lo, 4)}:$b0"
+    }
+    "${hex_n(lo, 4)}:$b0"
+}

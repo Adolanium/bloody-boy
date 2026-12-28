@@ -1,6 +1,6 @@
 Package {
     name: "bba.gui"
-    version: "0.8.0"
+    version: "0.9.0"
     entry: "bba.gui.main"
     deps: [Dep { name: "bba.core", source: .Path { path: "../core" }, allow_ffi: true }]
     ffi: Ffi {
@@ -13,6 +13,8 @@ Package {
             "bba_cheats_proc",
             "bba_link_proc",
             "bba_bios_proc",
+            "bba_ram_proc",
+            "bba_dbg_proc",
             "GetWindowTextW",
             "CreateDialogIndirectParamW",
             "IsDialogMessageW",

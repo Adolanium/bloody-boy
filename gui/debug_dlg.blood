@@ -1,0 +1,278 @@
+namespace bba.gui
+
+// Native Light/Dark Win32 Developer Debugger & Inspectors dialog (Tools -> Debugger & inspectors...).
+// 3-view tabbed inspector:
+//   View 0: CPU Registers, ARM/Thumb/SM83 Disassembler, Breakpoints, Step Instruction / Step Frame
+//   View 1: Memory Hex Viewer (region jump + custom address + byte write)
+//   View 2: PPU / Palette / OAM Sprite Inspector
+// Scratch region: 0x1D800..0x1EFFF (modal; never runs alongside Settings, Cheats, RAM Search, Link, or BIOS).
+
+const DBG_DLG_ACT: u64 = 0x1D800
+const DBG_DLG_TXT: u64 = 0x1D900   // 256 bytes UTF-16 input scratch
+const DBG_DLG_VAL: u64 = 0x1DA00   // 128 bytes UTF-16 byte value scratch
+const DBG_MONO_FONT: u64 = 0x1DB00 // u64 HFONT Consolas
+const DBG_LONG_TXT: u64 = 0x1DC00  // 4800 bytes UTF-16 text buffer for multiline inspectors
+
+const DDW: i32 = 380
+const DDH: i32 = 290
+
+fn dctrl(m: std.ffi.MutPtr<u8>, dlg: u64, id: i32, cls: str, text: str, style: u32, x: i32, y: i32, w: i32, h: i32, mono: bool) -> u64 needs { U32, std.Unsafe } {
+    let cw = mr32(m, DIALOG_W).to_i32()
+    let ch = mr32(m, DIALOG_H).to_i32()
+    wstr(m, CTRL_CLASS, cls)
+    wstr(m, OFF_LABEL, text)
+    let child = U32.CreateWindowExW(0, m.raw() + CTRL_CLASS, m.raw() + OFF_LABEL, 0x50000000 | style,
+        x * cw / DDW, y * ch / DDH, w * cw / DDW, h * ch / DDH, dlg, id.to_u64(), mr64(m, OFF_WC + 24), 0)
+    let fnt = if mono && mr64(m, DBG_MONO_FONT) != 0 { mr64(m, DBG_MONO_FONT) } else { U32.SendMessageW(dlg, 0x31, 0, 0) }
+    let _ = U32.SendMessageW(child, 0x30, fnt, 0)
+    if dark(m) {
+        wstr(m, CTRL_CLASS, if cls == "COMBOBOX" { "DarkMode_CFD" } else { "DarkMode_Explorer" })
+        let _ = U32.SetWindowTheme(child, m.raw() + CTRL_CLASS, 0)
+    }
+    child
+}
+
+fn set_long_text(m: std.ffi.MutPtr<u8>, dlg: u64, id: i32, text: str) needs { U32, std.Unsafe } {
+    let bs = std.utf16.utf8_to_utf16(text)
+    let i: u64 = 0
+    while i < bs.len() && i < 2350 {
+        mw16(m, DBG_LONG_TXT + i * 2, bs[i].to_u32())
+        i += 1
+    }
+    mw16(m, DBG_LONG_TXT + i * 2, 0)
+    let _ = U32.SetWindowTextW(U32.GetDlgItem(dlg, id), m.raw() + DBG_LONG_TXT)
+}
+
+fn parse_hex_addr(s0: str) -> Option<u32> {
+    let s = std.text.ascii_lower_str(s0.trim())
+    if s.len() == 0 { return .None }
+    let start: u64 = if s.starts_with("0x") { 2 } else { 0 }
+    let bs: [u8] = s
+    if start >= bs.len() { return .None }
+    let v: u32 = 0
+    let i = start
+    while i < bs.len() {
+        let c = bs[i]
+        let d: u32 = if c >= 0x30 && c <= 0x39 { (c - 0x30).to_u32() }
+            else if c >= 0x61 && c <= 0x66 { (c - 0x61 + 10).to_u32() }
+            else { return .None }
+        v = (v << 4) | d
+        i += 1
+    }
+    .Some(v)
+}
+
+fn dbg_region_base(system: u32, idx: u32) -> u32 {
+    if system == 0 {
+        match idx {
+            0 => 0x0200_0000 // EWRAM
+            1 => 0x0300_0000 // IWRAM
+            2 => 0x0400_0000 // I/O
+            3 => 0x0500_0000 // Palette
+            4 => 0x0600_0000 // VRAM
+            5 => 0x0700_0000 // OAM
+            6 => 0x0800_0000 // ROM
+            _ => 0x0E00_0000 // SRAM
+        }
+    } else {
+        match idx {
+            0 => 0x0000 // ROM0
+            1 => 0x4000 // ROMX
+            2 => 0x8000 // VRAM
+            3 => 0xA000 // ExtRAM
+            4 => 0xC000 // WRAM
+            5 => 0xFE00 // OAM
+            _ => 0xFF00 // IO / HRAM
+        }
+    }
+}
+
+fn refresh_dbg_view(m: std.ffi.MutPtr<u8>, dlg: u64, g: bba.core.Gba, tab: u32, hex_base: u32) needs { U32, std.Unsafe } {
+    if tab == 0 {
+        let bps = bba.core.dbg_bp_list(g)
+        let bp_txt: Vec<u8> = []
+        bp_txt.push_str("Breakpoints (${bps.len()}): ")
+        let i: u64 = 0
+        while i < bps.len() {
+            if i > 0 { bp_txt.push_str(", ") }
+            bp_txt.push_str("0x${ram_hex(bps[i], if g.system == 0 { 8 } else { 4 })}")
+            i += 1
+        }
+        let bstr = std.bytes.to_str(bp_txt) ?? ""
+        let body = "${bba.core.dbg_cpu_summary(g)}\r\n${bstr}\r\n\r\n${bba.core.dbg_disasm_window(g, 14)}"
+        set_long_text(m, dlg, 610, body)
+    } else if tab == 1 {
+        set_long_text(m, dlg, 610, bba.core.dbg_hexdump(g, hex_base, 16))
+    } else {
+        set_long_text(m, dlg, 610, bba.core.dbg_ppu_inspector(g))
+    }
+}
+
+fn dbg_dlg_event(dlg: u64, msg: u32, wp: u64, lp: u64) -> u64 needs { U32, G32, std.Unsafe } {
+    if msg == 0x110 {
+        let _ = U32.SetWindowLongPtrW(dlg, 0xFFFF_FFFF_FFFF_FFEB, lp)
+        return 1
+    }
+    let st = U32.GetWindowLongPtrW(dlg, 0xFFFF_FFFF_FFFF_FFEB)
+    if st == 0 { return 0 }
+    let m = std.ffi.MutPtr.from_raw<u8>(st)
+    if dark(m) && msg >= 0x132 && msg <= 0x138 {
+        let _ = U32.SetBkColor(wp, BACK)
+        let _ = G32.SetTextColor(wp, INK)
+        return mr64(m, THEME_BRUSH)
+    }
+    if msg == 16 { mw32(m, DBG_DLG_ACT, 2); return 1 }
+    if msg != 0x111 { return 0 }
+    let id = (wp & 65535).to_u32()
+    let notify = (wp >> 16).to_u32()
+    if notify == 0 && (id == 1 || id == 2 || (id >= 600 && id <= 625)) {
+        mw32(m, DBG_DLG_ACT, id)
+        return 1
+    }
+    if id == 614 && notify == 1 { mw32(m, DBG_DLG_ACT, 614); return 1 }
+    0
+}
+
+@c_fn("bba_dbg_proc")
+pub fn dbg_proc(dlg: u64, msg: u32, wp: u64, lp: u64) -> u64 {
+    provide { U32, G32, std.Unsafe } { dbg_dlg_event(dlg, msg, wp, lp) }
+}
+
+/// Opens the modal Developer Debugger & Inspectors dialog (CPU/Disasm/Breakpoints, Memory Hex, PPU/OAM).
+fn open_debugger(m: std.ffi.MutPtr<u8>, g: bba.core.Gba) needs { U32, G32, std.Unsafe } {
+    let hwnd = mr64(m, ST_HWND)
+    mw32(m, ST_KEYS, 0)
+    mw32(m, ST_HOT, 0)
+    mw32(m, DBG_DLG_ACT, 0)
+    mw32(m, PANEL, 8)
+    wstr(m, OFF_FACE, "Consolas")
+    let dpi = U32.GetDpiForWindow(hwnd).to_i32()
+    let mfont = G32.CreateFontW(-(dpi * 13 / 96), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 1, m.raw() + OFF_FACE)
+    mw64(m, DBG_MONO_FONT, mfont)
+    defer { if mfont != 0 { let _ = G32.DeleteObject(mfont) }; mw64(m, DBG_MONO_FONT, 0) }
+
+    mw32(m, TEMPLATE, 0x80C808C0)
+    mw16(m, TEMPLATE + 14, DDW.to_u32())
+    mw16(m, TEMPLATE + 16, DDH.to_u32())
+    mw16(m, TEMPLATE + 24, 9)
+    wstr(m, TEMPLATE + 26, "Segoe UI")
+    let dlg = U32.CreateDialogIndirectParamW(mr64(m, OFF_WC + 24), m.raw() + TEMPLATE, hwnd, std.ffi.CFn.raw(U32.dbg_sym()), m.raw())
+    if dlg == 0 {
+        mw32(m, PANEL, 0)
+        return
+    }
+    wstr(m, OFF_LABEL, "Bloody Boy Debugger & Inspectors")
+    let _ = U32.SetWindowTextW(dlg, m.raw() + OFF_LABEL)
+    let _ = U32.GetClientRect(dlg, m.raw() + OFF_RECT)
+    mw32(m, DIALOG_W, mr32(m, OFF_RECT + 8))
+    mw32(m, DIALOG_H, mr32(m, OFF_RECT + 12))
+    title_theme(m, dlg)
+    if !dark(m) { let _ = U32.EnableThemeDialogTexture(dlg, 6) }
+    let _ = U32.SendMessageW(dlg, 0x80, 0, mr64(m, OFF_WC + 72))
+
+    // Top view switcher buttons + step controls
+    let _ = dctrl(m, dlg, 600, "BUTTON", "&CPU / Disasm", 0x10000, 10, 8, 66, 17, false)
+    let _ = dctrl(m, dlg, 601, "BUTTON", "&Memory Hex", 0x10000, 80, 8, 66, 17, false)
+    let _ = dctrl(m, dlg, 602, "BUTTON", "&PPU / OAM", 0x10000, 150, 8, 62, 17, false)
+    let _ = dctrl(m, dlg, 603, "BUTTON", "Step &Instr", 0x10000, 232, 8, 66, 17, false)
+    let _ = dctrl(m, dlg, 604, "BUTTON", "Step &Frame", 0x10000, 304, 8, 66, 17, false)
+
+    // Main monospace read-only inspector box
+    let _ = dctrl(m, dlg, 610, "EDIT", "", 0x00A0_0844, 10, 32, 360, 188, true)
+
+    // Bottom bar: Region selector + Hex address + Breakpoint / Jump / Write Byte controls
+    let reg_cb = dctrl(m, dlg, 614, "COMBOBOX", "", 0x210003, 10, 228, 72, 110, false)
+    let regs: Vec<str> = if g.system == 0 {
+        ["EWRAM", "IWRAM", "I/O", "Palette", "VRAM", "OAM", "ROM", "SRAM"]
+    } else {
+        ["ROM0", "ROMX", "VRAM", "ExtRAM", "WRAM", "OAM", "IO/HRAM"]
+    }
+    for ri in 0..regs.len() { wstr(m, OFF_LABEL, regs[ri]); let _ = U32.SendMessageW(reg_cb, 0x143, 0, m.raw() + OFF_LABEL) }
+    let _ = U32.SendMessageW(reg_cb, 0x14E, 0, 0)
+
+    let def_addr = if g.system == 0 { "02000000" } else { "C000" }
+    let _ = dctrl(m, dlg, 615, "EDIT", def_addr, 0x0081_0080, 86, 228, 60, 15, true)
+    let _ = dctrl(m, dlg, 616, "BUTTON", "&Go", 0x10000, 150, 227, 32, 17, false)
+    let _ = dctrl(m, dlg, 617, "BUTTON", "+&BP", 0x10000, 186, 227, 36, 17, false)
+    let _ = dctrl(m, dlg, 618, "BUTTON", "Clear BPs", 0x10000, 226, 227, 50, 17, false)
+    let _ = dctrl(m, dlg, 619, "EDIT", "00", 0x0081_0080, 282, 228, 28, 15, true)
+    let _ = dctrl(m, dlg, 620, "BUTTON", "Write 8b", 0x10000, 314, 227, 56, 17, false)
+
+    let _ = dctrl(m, dlg, 625, "STATIC", "PC Breakpoints pause emulation automatically when hit.", 0x200, 10, 256, 290, 14, false)
+    let _ = dctrl(m, dlg, 2, "BUTTON", "Close", 0x10001, 316, 260, 54, 17, false)
+
+    let tab: u32 = 0
+    let hex_base: u32 = dbg_region_base(g.system, 0)
+    refresh_dbg_view(m, dlg, g, tab, hex_base)
+    let _ = U32.EnableWindow(hwnd, 0)
+    let _ = U32.ShowWindow(dlg, 5)
+
+    let msg = m.raw() + OFF_MSG
+    while mr32(m, ST_RUN) != 0 {
+        let act = mr32(m, DBG_DLG_ACT)
+        if act != 0 {
+            mw32(m, DBG_DLG_ACT, 0)
+            if act == 1 || act == 2 { break }
+            if act == 600 || act == 601 || act == 602 {
+                tab = act - 600
+                refresh_dbg_view(m, dlg, g, tab, hex_base)
+            } else if act == 603 {
+                bba.core.dbg_step_one(g)
+                refresh_dbg_view(m, dlg, g, tab, hex_base)
+            } else if act == 604 {
+                let _ = bba.core.run_frame_debug(g)
+                bba.core.audio_mark_clear(g)
+                refresh_dbg_view(m, dlg, g, tab, hex_base)
+            } else if act == 614 {
+                let rsel = U32.SendMessageW(reg_cb, 0x147, 0, 0).to_u32()
+                hex_base = dbg_region_base(g.system, rsel)
+                set_label(m, dlg, 615, ram_hex(hex_base, if g.system == 0 { 8 } else { 4 }))
+                tab = 1
+                refresh_dbg_view(m, dlg, g, tab, hex_base)
+            } else if act == 616 {
+                let astr = read_dlg_text(m, dlg, 615, DBG_DLG_TXT, 60)
+                if parse_hex_addr(astr) is .Some(a) {
+                    hex_base = a & ~15u32
+                    tab = 1
+                    refresh_dbg_view(m, dlg, g, tab, hex_base)
+                } else {
+                    set_label(m, dlg, 625, "Enter a valid hex address (e.g. 02000000 or C000).")
+                }
+            } else if act == 617 {
+                let astr = read_dlg_text(m, dlg, 615, DBG_DLG_TXT, 60)
+                if parse_hex_addr(astr) is .Some(a) {
+                    let ok = bba.core.dbg_bp_add(g, a)
+                    set_label(m, dlg, 625, if ok { "Added breakpoint at 0x${ram_hex(a, if g.system == 0 { 8 } else { 4 })}." } else { "Breakpoint table full (max 16)." })
+                    refresh_dbg_view(m, dlg, g, tab, hex_base)
+                } else {
+                    set_label(m, dlg, 625, "Enter a hex address to set a PC breakpoint.")
+                }
+            } else if act == 618 {
+                bba.core.dbg_bp_clear(g)
+                set_label(m, dlg, 625, "Cleared all breakpoints.")
+                refresh_dbg_view(m, dlg, g, tab, hex_base)
+            } else if act == 620 {
+                let astr = read_dlg_text(m, dlg, 615, DBG_DLG_TXT, 60)
+                let vstr = read_dlg_text(m, dlg, 619, DBG_DLG_VAL, 32)
+                if parse_hex_addr(astr) is .Some(a) {
+                    if parse_hex_addr(vstr) is .Some(bv) {
+                        bba.core.ram_search_poke(g, a, 1, bv & 0xFF)
+                        set_label(m, dlg, 625, "Wrote 0x${ram_hex(bv & 0xFF, 2)} to 0x${ram_hex(a, if g.system == 0 { 8 } else { 4 })}.")
+                        refresh_dbg_view(m, dlg, g, tab, hex_base)
+                    } else {
+                        set_label(m, dlg, 625, "Enter a hex byte value (00..FF).")
+                    }
+                }
+            }
+        }
+        if U32.GetMessageW(msg, 0, 0, 0) <= 0 { mw32(m, ST_RUN, 0); break }
+        if U32.IsDialogMessageW(dlg, msg) == 0 {
+            let _ = U32.TranslateMessage(msg)
+            let _ = U32.DispatchMessageW(msg)
+        }
+    }
+    let _ = U32.EnableWindow(hwnd, 1)
+    let _ = U32.DestroyWindow(dlg)
+    let _ = U32.SetActiveWindow(hwnd)
+    mw32(m, PANEL, 0)
+}

@@ -73,6 +73,7 @@ See the [README](../README.md) for setup and controls.
 - [x] Cheat engine and native Cheats dialog (F3) with `.cht` persistence: Game Genie & GameShark (GB/GBC), GameShark v1/v2, Action Replay v3/v4, CodeBreaker, and raw `ADDR:VAL` patches (GBA).
 - [x] Instant rewind (XOR+RLE delta ring buffer, 60 s history), automatic/manual IPS/IPS32/BPS/UPS soft patching, pure-Blood PNG screenshots (F12), single-frame advance (`.`), Recent ROMs menu & welcome screen list, LCD color correction, interframe blending, 3x LCD pixel grid, selectable DMG palettes (including CGB auto-color), remappable Gamepad tab with deadzone & autofire, and native LAN Link Cable dialog.
 - [x] Optional real BIOS / Boot ROM loading (GBA 16 KiB, DMG 256 B, CGB 2304 B), Super Game Boy palettes/attributes/256x224 borders, niche GB mappers & peripherals (MBC1M, MMM01, HuC3 RTC, TAMA5, Pocket Camera, virtual Game Boy Printer), GBA Wireless Adapter (RFU), and pure-Blood `.7z` (Copy/LZMA1/LZMA2/BCJ) extraction.
+- [x] Power-user & developer tools (`Tools` menu): live in-app RAM / Cheat Search (F4) with Poke & one-click Cheat export, streaming `.wav` audio & `.avi` (BGR24 + PCM) video capture, and native Debugger & Inspectors (ARM/Thumb/SM83 disassembler, PC breakpoints, Memory Hex editor, PPU/OAM inspector).
 
 ## Game Boy and Game Boy Color
 

@@ -1,0 +1,254 @@
+namespace bba.gui
+
+// Native Light/Dark Win32 RAM / Cheat Search dialog (F4 / Tools -> RAM / Cheat search...).
+// Persists its RamSearch session across opens so players can filter across gameplay,
+// poke values live, and add any discovered address directly into the Cheats list.
+// Scratch region: 0x1D800..0x1DEFF (modal; never runs alongside Settings, Cheats, Link, or BIOS).
+
+const RAM_DLG_ACT: u64 = 0x1D800
+const RAM_DLG_VAL: u64 = 0x1D900
+const RAM_DLG_POKE: u64 = 0x1DA00
+const RDW: i32 = 340
+const RDH: i32 = 264
+
+fn rctrl(m: std.ffi.MutPtr<u8>, dlg: u64, id: i32, cls: str, text: str, style: u32, x: i32, y: i32, w: i32, h: i32) -> u64 needs { U32, std.Unsafe } {
+    let cw = mr32(m, DIALOG_W).to_i32()
+    let ch = mr32(m, DIALOG_H).to_i32()
+    wstr(m, CTRL_CLASS, cls)
+    wstr(m, OFF_LABEL, text)
+    let child = U32.CreateWindowExW(0, m.raw() + CTRL_CLASS, m.raw() + OFF_LABEL, 0x50000000 | style,
+        x * cw / RDW, y * ch / RDH, w * cw / RDW, h * ch / RDH, dlg, id.to_u64(), mr64(m, OFF_WC + 24), 0)
+    let _ = U32.SendMessageW(child, 0x30, U32.SendMessageW(dlg, 0x31, 0, 0), 0)
+    if dark(m) {
+        wstr(m, CTRL_CLASS, if cls == "COMBOBOX" { "DarkMode_CFD" } else { "DarkMode_Explorer" })
+        let _ = U32.SetWindowTheme(child, m.raw() + CTRL_CLASS, 0)
+    }
+    child
+}
+
+fn parse_dec_or_hex(s0: str) -> Option<u32> {
+    let s = s0.trim()
+    if s.len() == 0 { return .None }
+    let low = std.text.ascii_lower_str(s)
+    if low.starts_with("0x") {
+        let bs: [u8] = low
+        let v: u32 = 0
+        let i: u64 = 2
+        if bs.len() <= 2 { return .None }
+        while i < bs.len() {
+            let c = bs[i]
+            let d: u32 = if c >= 0x30 && c <= 0x39 { (c - 0x30).to_u32() }
+                else if c >= 0x61 && c <= 0x66 { (c - 0x61 + 10).to_u32() }
+                else { return .None }
+            v = (v << 4) | d
+            i += 1
+        }
+        return .Some(v)
+    }
+    let bs: [u8] = low
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < bs.len() {
+        let c = bs[i]
+        if c < 0x30 || c > 0x39 { return .None }
+        v = v * 10 + (c - 0x30).to_u64()
+        i += 1
+    }
+    .Some(v.to_u32())
+}
+
+fn ram_hex(v: u32, digits: u32) -> str {
+    let out: Vec<u8> = Vec.with_capacity(digits.to_u64())
+    let i: u32 = 0
+    while i < digits {
+        let nib = (v >> ((digits - 1 - i) * 4)) & 0xF
+        out.push_byte(if nib < 10 { (0x30 + nib).to_u8() } else { (0x41 + nib - 10).to_u8() })
+        i += 1
+    }
+    std.bytes.to_str(out) ?? ""
+}
+
+fn refresh_ram_list(m: std.ffi.MutPtr<u8>, dlg: u64, g: bba.core.Gba, rs: bba.core.RamSearch) needs { U32, std.Unsafe } {
+    let lb = U32.GetDlgItem(dlg, 500)
+    let _ = U32.SendMessageW(lb, 0x0184, 0, 0)
+    if !rs.active {
+        set_label(m, dlg, 515, "Click New Scan to snapshot RAM, play the game, then Filter.")
+        return
+    }
+    let total = rs.addrs.len()
+    let shown = if total > 200 { 200 } else { total }
+    let adig: u32 = if g.system == 0 { 8 } else { 6 }
+    let vdig: u32 = rs.width * 2
+    let i: u64 = 0
+    while i < shown {
+        let a = rs.addrs[i]
+        let cur = bba.core.ram_search_read(g, a, rs.width)
+        let prev = rs.prevs[i]
+        let row = "0x${ram_hex(a, adig)}   Now: ${cur} (0x${ram_hex(cur, vdig)})   Prev: ${prev}"
+        wstr(m, OFF_LABEL, row)
+        let _ = U32.SendMessageW(lb, 0x0180, 0, m.raw() + OFF_LABEL)
+        i += 1
+    }
+    if shown > 0 { let _ = U32.SendMessageW(lb, 0x0186, 0, 0) }
+    set_label(m, dlg, 515, "${total} match(es)  (showing first ${shown}). Select a row to Poke or Add as Cheat.")
+}
+
+fn ram_dlg_event(dlg: u64, msg: u32, wp: u64, lp: u64) -> u64 needs { U32, G32, std.Unsafe } {
+    if msg == 0x110 {
+        let _ = U32.SetWindowLongPtrW(dlg, 0xFFFF_FFFF_FFFF_FFEB, lp)
+        return 1
+    }
+    let st = U32.GetWindowLongPtrW(dlg, 0xFFFF_FFFF_FFFF_FFEB)
+    if st == 0 { return 0 }
+    let m = std.ffi.MutPtr.from_raw<u8>(st)
+    if dark(m) && msg >= 0x132 && msg <= 0x138 {
+        let _ = U32.SetBkColor(wp, BACK)
+        let _ = G32.SetTextColor(wp, INK)
+        return mr64(m, THEME_BRUSH)
+    }
+    if msg == 16 { mw32(m, RAM_DLG_ACT, 2); return 1 }
+    if msg != 0x111 { return 0 }
+    let id = (wp & 65535).to_u32()
+    let notify = (wp >> 16).to_u32()
+    if notify == 0 && (id == 1 || id == 2 || (id >= 505 && id <= 510)) {
+        mw32(m, RAM_DLG_ACT, id)
+        return 1
+    }
+    0
+}
+
+@c_fn("bba_ram_proc")
+pub fn ram_proc(dlg: u64, msg: u32, wp: u64, lp: u64) -> u64 {
+    provide { U32, G32, std.Unsafe } { ram_dlg_event(dlg, msg, wp, lp) }
+}
+
+/// Opens the live RAM / Cheat Search modal dialog.
+/// Returns any newly exported `(name, raw_code)` cheats to append to the active cheat list.
+fn open_ram_search(m: std.ffi.MutPtr<u8>, g: bba.core.Gba, mut rs: bba.core.RamSearch) -> Vec<(str, str)> needs { U32, std.Unsafe } {
+    let hwnd = mr64(m, ST_HWND)
+    let added_cheats: Vec<(str, str)> = []
+    mw32(m, ST_KEYS, 0)
+    mw32(m, ST_HOT, 0)
+    mw32(m, RAM_DLG_ACT, 0)
+    mw32(m, PANEL, 7)
+    mw32(m, TEMPLATE, 0x80C808C0)
+    mw16(m, TEMPLATE + 14, RDW.to_u32())
+    mw16(m, TEMPLATE + 16, RDH.to_u32())
+    mw16(m, TEMPLATE + 24, 9)
+    wstr(m, TEMPLATE + 26, "Segoe UI")
+    let dlg = U32.CreateDialogIndirectParamW(mr64(m, OFF_WC + 24), m.raw() + TEMPLATE, hwnd, std.ffi.CFn.raw(U32.ram_sym()), m.raw())
+    if dlg == 0 {
+        mw32(m, PANEL, 0)
+        return added_cheats
+    }
+    wstr(m, OFF_LABEL, "RAM / Cheat Search")
+    let _ = U32.SetWindowTextW(dlg, m.raw() + OFF_LABEL)
+    let _ = U32.GetClientRect(dlg, m.raw() + OFF_RECT)
+    mw32(m, DIALOG_W, mr32(m, OFF_RECT + 8))
+    mw32(m, DIALOG_H, mr32(m, OFF_RECT + 12))
+    title_theme(m, dlg)
+    if !dark(m) { let _ = U32.EnableThemeDialogTexture(dlg, 6) }
+    let _ = U32.SendMessageW(dlg, 0x80, 0, mr64(m, OFF_WC + 72))
+
+    let _ = rctrl(m, dlg, 511, "STATIC", "Size", 0x200, 10, 10, 24, 14)
+    let sz_cb = rctrl(m, dlg, 501, "COMBOBOX", "", 0x210003, 36, 8, 54, 70)
+    let sz_items: Vec<str> = ["8-bit", "16-bit", "32-bit"]
+    for si in 0..sz_items.len() { wstr(m, OFF_LABEL, sz_items[si]); let _ = U32.SendMessageW(sz_cb, 0x143, 0, m.raw() + OFF_LABEL) }
+    let cur_sz: u64 = if rs.width == 4 { 2 } else if rs.width == 2 { 1 } else { 0 }
+    let _ = U32.SendMessageW(sz_cb, 0x14E, cur_sz, 0)
+
+    let _ = rctrl(m, dlg, 512, "STATIC", "Compare", 0x200, 96, 10, 34, 14)
+    let cmp_cb = rctrl(m, dlg, 502, "COMBOBOX", "", 0x210003, 132, 8, 86, 110)
+    let cmp_items: Vec<str> = ["Exact value", "Unchanged", "Changed", "Increased", "Decreased", "Greater than", "Less than"]
+    for ci in 0..cmp_items.len() { wstr(m, OFF_LABEL, cmp_items[ci]); let _ = U32.SendMessageW(cmp_cb, 0x143, 0, m.raw() + OFF_LABEL) }
+    let _ = U32.SendMessageW(cmp_cb, 0x14E, 0, 0)
+
+    let _ = rctrl(m, dlg, 513, "STATIC", "Value", 0x200, 224, 10, 24, 14)
+    let _ = rctrl(m, dlg, 503, "EDIT", "0", 0x0081_0080, 250, 8, 80, 15)
+
+    let _ = rctrl(m, dlg, 505, "BUTTON", "&New Scan", 0x10000, 10, 30, 68, 17)
+    let _ = rctrl(m, dlg, 506, "BUTTON", "&Filter", 0x10001, 84, 30, 68, 17)
+    let _ = rctrl(m, dlg, 507, "BUTTON", "&Reset", 0x10000, 158, 30, 56, 17)
+
+    let _ = rctrl(m, dlg, 500, "LISTBOX", "", 0x00A1_0103, 10, 54, 320, 140)
+    let _ = rctrl(m, dlg, 515, "STATIC", "", 0x200, 10, 198, 320, 14)
+
+    let _ = rctrl(m, dlg, 514, "STATIC", "Poke value (dec or 0x hex)", 0x200, 10, 218, 92, 14)
+    let _ = rctrl(m, dlg, 504, "EDIT", "99", 0x0081_0080, 104, 216, 66, 15)
+    let _ = rctrl(m, dlg, 508, "BUTTON", "&Poke", 0x10000, 176, 215, 48, 17)
+    let _ = rctrl(m, dlg, 509, "BUTTON", "&Add as Cheat", 0x10000, 230, 215, 100, 17)
+    let _ = rctrl(m, dlg, 2, "BUTTON", "Close", 0x10000, 276, 240, 54, 17)
+
+    refresh_ram_list(m, dlg, g, rs)
+    let _ = U32.EnableWindow(hwnd, 0)
+    let _ = U32.ShowWindow(dlg, 5)
+
+    let msg = m.raw() + OFF_MSG
+    while mr32(m, ST_RUN) != 0 {
+        let act = mr32(m, RAM_DLG_ACT)
+        if act != 0 {
+            mw32(m, RAM_DLG_ACT, 0)
+            if act == 1 || act == 2 { break }
+            if act == 505 {
+                let sidx = U32.SendMessageW(sz_cb, 0x147, 0, 0)
+                let w: u32 = if sidx == 2 { 4 } else if sidx == 1 { 2 } else { 1 }
+                bba.core.ram_search_reset(mut rs, g, w, false)
+                let op = U32.SendMessageW(cmp_cb, 0x147, 0, 0).to_u32()
+                let vstr = read_dlg_text(m, dlg, 503, RAM_DLG_VAL, 60)
+                if op == bba.core.CMP_EXACT || op == bba.core.CMP_GT_VAL || op == bba.core.CMP_LT_VAL {
+                    if parse_dec_or_hex(vstr) is .Some(v) {
+                        let _ = bba.core.ram_search_filter(mut rs, g, op, v)
+                    }
+                }
+                refresh_ram_list(m, dlg, g, rs)
+            } else if act == 506 {
+                if !rs.active {
+                    set_label(m, dlg, 515, "Run New Scan first.")
+                } else {
+                    let op = U32.SendMessageW(cmp_cb, 0x147, 0, 0).to_u32()
+                    let vstr = read_dlg_text(m, dlg, 503, RAM_DLG_VAL, 60)
+                    let val = parse_dec_or_hex(vstr) ?? 0
+                    let _ = bba.core.ram_search_filter(mut rs, g, op, val)
+                    refresh_ram_list(m, dlg, g, rs)
+                }
+            } else if act == 507 {
+                rs.active = false
+                rs.addrs = Vec.new()
+                rs.prevs = Vec.new()
+                refresh_ram_list(m, dlg, g, rs)
+            } else if act == 508 || act == 509 {
+                let sel = U32.SendMessageW(U32.GetDlgItem(dlg, 500), 0x0188, 0, 0).to_i32()
+                let pstr = read_dlg_text(m, dlg, 504, RAM_DLG_POKE, 60)
+                if sel >= 0 && sel.to_u64() < rs.addrs.len() {
+                    if parse_dec_or_hex(pstr) is .Some(pval) {
+                        let addr = rs.addrs[sel.to_u64()]
+                        if act == 508 {
+                            bba.core.ram_search_poke(g, addr, rs.width, pval)
+                            refresh_ram_list(m, dlg, g, rs)
+                            set_label(m, dlg, 515, "Poked 0x${ram_hex(addr, 8)} = ${pval}.")
+                        } else {
+                            let code = bba.core.ram_search_make_cheat(g.system, addr, rs.width, pval)
+                            let cname = "RAM 0x${ram_hex(addr, if g.system == 0 { 8 } else { 4 })}"
+                            set_label(m, dlg, 515, "Added cheat ${code} to active cheats!")
+                            added_cheats.push((cname, code))
+                        }
+                    } else {
+                        set_label(m, dlg, 515, "Enter a valid decimal or 0x hex Poke value.")
+                    }
+                } else {
+                    set_label(m, dlg, 515, "Select a match from the list first.")
+                }
+            }
+        }
+        if U32.GetMessageW(msg, 0, 0, 0) <= 0 { mw32(m, ST_RUN, 0); break }
+        if U32.IsDialogMessageW(dlg, msg) == 0 {
+            let _ = U32.TranslateMessage(msg)
+            let _ = U32.DispatchMessageW(msg)
+        }
+    }
+    let _ = U32.EnableWindow(hwnd, 1)
+    let _ = U32.DestroyWindow(dlg)
+    let _ = U32.SetActiveWindow(hwnd)
+    mw32(m, PANEL, 0)
+    added_cheats
+}

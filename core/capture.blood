@@ -1,0 +1,323 @@
+namespace bba.core
+
+// Pure-Blood streaming WAV audio recorder and uncompressed RGB24 + PCM AVI video recorder.
+// Uses direct Win32 file I/O (CreateFileW / WriteFile / SetFilePointerEx / CloseHandle) so
+// multi-minute captures stream cleanly to disk without buffering frames in RAM and with zero DLLs.
+
+const INVALID_HANDLE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+@overflow(wrap)
+fn cap_write_all(handle: u64, ptr: u64, len: u32) -> bool needs { Mem, std.Unsafe } {
+    if handle == INVALID_HANDLE || len == 0 { return handle != INVALID_HANDLE }
+    let written: Vec<u32> = [0]
+    Mem.write_file(handle, ptr, len, mut written, 0) != 0 && written[0] == len
+}
+
+@overflow(wrap)
+fn cap_write_vec(handle: u64, buf: [u8]) -> bool needs { Mem, std.Unsafe } {
+    if buf.len() == 0 { return true }
+    let at = Mem.reserve(0, buf.len(), 0x3000, 0x04)
+    if at == 0 { return false }
+    let p = std.ffi.MutPtr.from_raw<u8>(at)
+    let i: u64 = 0
+    while i < buf.len() { p.write_at(i, buf[i]); i += 1 }
+    let ok = cap_write_all(handle, at, buf.len().to_u32())
+    let _ = Mem.release(at, 0, 0x8000)
+    ok
+}
+
+@overflow(wrap)
+fn cap_seek(handle: u64, offset: u64) -> bool needs { Mem, std.Unsafe } {
+    let pos: Vec<u64> = [0]
+    Mem.seek_file(handle, offset.to_i64(), mut pos, 0) != 0
+}
+
+@overflow(wrap)
+fn cap_create_file(path: str) -> u64 needs { Mem, std.Unsafe } {
+    let wide = std.utf16.utf8_to_utf16(path)
+    wide.push(0)
+    // GENERIC_WRITE (0x40000000), FILE_SHARE_READ (1), CREATE_ALWAYS (2), FILE_ATTRIBUTE_NORMAL (0x80)
+    Mem.open_read(wide, 0x4000_0000, 1, 0, 2, 0x80, 0)
+}
+
+// ---------------------------------------------------------------------------
+// Streaming WAV Recorder (32768 Hz, 16-bit signed stereo PCM)
+// ---------------------------------------------------------------------------
+
+pub struct WavRecorder {
+    pub handle: u64
+    pub data_bytes: u64
+    pub active: bool
+}
+
+pub fn wav_rec_empty() -> WavRecorder {
+    WavRecorder { handle: INVALID_HANDLE, data_bytes: 0, active: false }
+}
+
+pub fn wav_rec_start(path: str) -> WavRecorder needs { Mem, std.Unsafe } {
+    let h = cap_create_file(path)
+    if h == INVALID_HANDLE { return wav_rec_empty() }
+    let hdr: Vec<u8> = Vec.with_capacity(44)
+    hdr.push_str("RIFF")
+    hdr.push_u32_le(36)
+    hdr.push_str("WAVEfmt ")
+    hdr.push_u32_le(16)
+    hdr.push_u16_le(1)       // PCM
+    hdr.push_u16_le(2)       // stereo
+    hdr.push_u32_le(32768)   // sample rate
+    hdr.push_u32_le(131072)  // byte rate
+    hdr.push_u16_le(4)       // block align
+    hdr.push_u16_le(16)      // bits per sample
+    hdr.push_str("data")
+    hdr.push_u32_le(0)
+    if !cap_write_vec(h, hdr) {
+        let _ = Mem.close(h)
+        return wav_rec_empty()
+    }
+    WavRecorder { handle: h, data_bytes: 0, active: true }
+}
+
+@overflow(wrap)
+pub fn wav_rec_push(mut rec: WavRecorder, samples_ptr: u64, frames: u32) needs { Mem, std.Unsafe } {
+    if !rec.active || frames == 0 { return }
+    let bytes = frames * 4
+    if cap_write_all(rec.handle, samples_ptr, bytes) {
+        rec.data_bytes += bytes.to_u64()
+    }
+}
+
+@overflow(wrap)
+pub fn wav_rec_stop(mut rec: WavRecorder) needs { Mem, std.Unsafe } {
+    if !rec.active { return }
+    let dlen = if rec.data_bytes > 0xFFFF_FFD0 { 0xFFFF_FFD0u32 } else { rec.data_bytes.to_u32() }
+    let rlen = dlen + 36
+    let b4: Vec<u8> = []
+    b4.push_u32_le(rlen)
+    let _ = cap_seek(rec.handle, 4)
+    let _ = cap_write_vec(rec.handle, b4)
+    let b40: Vec<u8> = []
+    b40.push_u32_le(dlen)
+    let _ = cap_seek(rec.handle, 40)
+    let _ = cap_write_vec(rec.handle, b40)
+    let _ = Mem.close(rec.handle)
+    rec.handle = INVALID_HANDLE
+    rec.active = false
+}
+
+// ---------------------------------------------------------------------------
+// Streaming Uncompressed RGB24 + PCM AVI Recorder (RIFF AVI 1.0)
+// ---------------------------------------------------------------------------
+
+pub struct AviRecorder {
+    pub handle: u64
+    pub width: u32
+    pub height: u32
+    pub frames: u32
+    pub audio_bytes: u64
+    pub movi_start: u64
+    pub movi_bytes: u64
+    pub active: bool
+    pub row_buf: u64        // reusable VirtualAlloc BGR24 frame buffer
+    pub frame_bytes: u32
+    pub idx_tags: Vec<u32>  // 0 = 00dc (video), 1 = 01wb (audio)
+    pub idx_offs: Vec<u32>  // offset relative to 'movi'
+    pub idx_lens: Vec<u32>
+}
+
+pub fn avi_rec_empty() -> AviRecorder {
+    AviRecorder {
+        handle: INVALID_HANDLE, width: 0, height: 0, frames: 0, audio_bytes: 0,
+        movi_start: 0, movi_bytes: 0, active: false, row_buf: 0, frame_bytes: 0,
+        idx_tags: Vec.new(), idx_offs: Vec.new(), idx_lens: Vec.new(),
+    }
+}
+
+@overflow(wrap)
+fn avi_build_header(w: u32, h: u32, frames: u32, audio_frames: u32, riff_sz: u32, movi_sz: u32) -> Vec<u8> {
+    let fbytes = w * h * 3
+    let out: Vec<u8> = Vec.with_capacity(240)
+    // RIFF header (12 bytes)
+    out.push_str("RIFF")
+    out.push_u32_le(riff_sz)
+    out.push_str("AVI ")
+    // LIST hdrl (212 bytes total: 4 'hdrl' + 64 avih + 116 video strl + 92 audio strl -> compute cleanly!)
+    let hdrl: Vec<u8> = Vec.with_capacity(300)
+    hdrl.push_str("hdrl")
+    // avih (56 bytes payload)
+    hdrl.push_str("avih")
+    hdrl.push_u32_le(56)
+    hdrl.push_u32_le(16742)          // dwMicroSecPerFrame (59.7275 fps)
+    hdrl.push_u32_le(fbytes * 60 + 131072) // dwMaxBytesPerSec
+    hdrl.push_u32_le(0)
+    hdrl.push_u32_le(0x10)           // AVIF_HASINDEX
+    hdrl.push_u32_le(frames)         // dwTotalFrames
+    hdrl.push_u32_le(0)
+    hdrl.push_u32_le(2)              // dwStreams (video + audio)
+    hdrl.push_u32_le(fbytes)
+    hdrl.push_u32_le(w)
+    hdrl.push_u32_le(h)
+    hdrl.push_u32_le(0); hdrl.push_u32_le(0); hdrl.push_u32_le(0); hdrl.push_u32_le(0)
+
+    // Video stream LIST strl
+    let vstrl: Vec<u8> = Vec.with_capacity(120)
+    vstrl.push_str("strl")
+    vstrl.push_str("strh")
+    vstrl.push_u32_le(56)
+    vstrl.push_str("vids")
+    vstrl.push_str("DIB ")
+    vstrl.push_u32_le(0); vstrl.push_u32_le(0); vstrl.push_u32_le(0)
+    vstrl.push_u32_le(280896)        // dwScale
+    vstrl.push_u32_le(16777216)      // dwRate (exact 59.72750057 Hz!)
+    vstrl.push_u32_le(0)
+    vstrl.push_u32_le(frames)        // dwLength
+    vstrl.push_u32_le(fbytes)
+    vstrl.push_u32_le(0xFFFF_FFFF)
+    vstrl.push_u32_le(0)
+    vstrl.push_u16_le(0); vstrl.push_u16_le(0); vstrl.push_u16_le(w.to_u16()); vstrl.push_u16_le(h.to_u16())
+    vstrl.push_str("strf")
+    vstrl.push_u32_le(40)            // BITMAPINFOHEADER
+    vstrl.push_u32_le(40)
+    vstrl.push_u32_le(w)
+    vstrl.push_u32_le(h)             // positive height = bottom-up BGR24
+    vstrl.push_u16_le(1)             // biPlanes
+    vstrl.push_u16_le(24)            // biBitCount
+    vstrl.push_u32_le(0)             // BI_RGB
+    vstrl.push_u32_le(fbytes)
+    vstrl.push_u32_le(0); vstrl.push_u32_le(0); vstrl.push_u32_le(0); vstrl.push_u32_le(0)
+    hdrl.push_str("LIST")
+    hdrl.push_u32_le(vstrl.len().to_u32())
+    hdrl.push_bytes(vstrl)
+
+    // Audio stream LIST strl
+    let astrl: Vec<u8> = Vec.with_capacity(100)
+    astrl.push_str("strl")
+    astrl.push_str("strh")
+    astrl.push_u32_le(56)
+    astrl.push_str("auds")
+    astrl.push_u32_le(0)
+    astrl.push_u32_le(0); astrl.push_u32_le(0); astrl.push_u32_le(0)
+    astrl.push_u32_le(1)             // dwScale
+    astrl.push_u32_le(32768)         // dwRate
+    astrl.push_u32_le(0)
+    astrl.push_u32_le(audio_frames)  // dwLength
+    astrl.push_u32_le(4096)
+    astrl.push_u32_le(0xFFFF_FFFF)
+    astrl.push_u32_le(4)             // dwSampleSize
+    astrl.push_u32_le(0); astrl.push_u32_le(0)
+    astrl.push_str("strf")
+    astrl.push_u32_le(16)            // WAVEFORMATEX
+    astrl.push_u16_le(1); astrl.push_u16_le(2)
+    astrl.push_u32_le(32768); astrl.push_u32_le(131072)
+    astrl.push_u16_le(4); astrl.push_u16_le(16)
+    hdrl.push_str("LIST")
+    hdrl.push_u32_le(astrl.len().to_u32())
+    hdrl.push_bytes(astrl)
+
+    out.push_str("LIST")
+    out.push_u32_le(hdrl.len().to_u32())
+    out.push_bytes(hdrl)
+    // LIST movi header (12 bytes)
+    out.push_str("LIST")
+    out.push_u32_le(movi_sz)
+    out.push_str("movi")
+    out
+}
+
+pub fn avi_rec_start(path: str, w: u32, h: u32) -> AviRecorder needs { Mem, std.Unsafe } {
+    let hfile = cap_create_file(path)
+    if hfile == INVALID_HANDLE { return avi_rec_empty() }
+    let fbytes = w * h * 3
+    let rbuf = Mem.reserve(0, (fbytes + 8).to_u64(), 0x3000, 0x04)
+    if rbuf == 0 { let _ = Mem.close(hfile); return avi_rec_empty() }
+    let hdr = avi_build_header(w, h, 0, 0, 0, 4)
+    if !cap_write_vec(hfile, hdr) {
+        let _ = Mem.release(rbuf, 0, 0x8000)
+        let _ = Mem.close(hfile)
+        return avi_rec_empty()
+    }
+    AviRecorder {
+        handle: hfile, width: w, height: h, frames: 0, audio_bytes: 0,
+        movi_start: hdr.len() - 4, movi_bytes: 4, active: true,
+        row_buf: rbuf, frame_bytes: fbytes,
+        idx_tags: Vec.new(), idx_offs: Vec.new(), idx_lens: Vec.new(),
+    }
+}
+
+/// Appends one BGRA32 video frame (converted to bottom-up BGR24) and optional stereo PCM audio chunk.
+@overflow(wrap)
+pub fn avi_rec_push_frame(mut rec: AviRecorder, fb: std.ffi.MutPtr<u32>, audio_ptr: u64, audio_frames: u32) needs { Mem, std.Unsafe } {
+    if !rec.active { return }
+    let dst = std.ffi.MutPtr.from_raw<u8>(rec.row_buf)
+    // Chunk header: "00dc" + frame_bytes
+    dst.write_at(0, 0x30); dst.write_at(1, 0x30); dst.write_at(2, 0x64); dst.write_at(3, 0x63)
+    put32(dst, 4, rec.frame_bytes)
+    let w = rec.width
+    let h = rec.height
+    let out_i: u64 = 8
+    let y = h
+    while y > 0 {
+        y -= 1
+        let row = (y * w).to_u64()
+        let x: u32 = 0
+        while x < w {
+            let px = fb.read_at(row + x.to_u64())
+            dst.write_at(out_i, (px & 0xFF).to_u8())             // B
+            dst.write_at(out_i + 1, ((px >> 8) & 0xFF).to_u8())  // G
+            dst.write_at(out_i + 2, ((px >> 16) & 0xFF).to_u8()) // R
+            out_i += 3
+            x += 1
+        }
+    }
+    let v_off = rec.movi_bytes.to_u32()
+    if cap_write_all(rec.handle, rec.row_buf, rec.frame_bytes + 8) {
+        rec.idx_tags.push(0)
+        rec.idx_offs.push(v_off)
+        rec.idx_lens.push(rec.frame_bytes)
+        rec.movi_bytes += (rec.frame_bytes + 8).to_u64()
+        rec.frames += 1
+    }
+    if audio_frames > 0 && audio_ptr != 0 {
+        let ab = audio_frames * 4
+        let ah: Vec<u8> = Vec.with_capacity(8)
+        ah.push_str("01wb")
+        ah.push_u32_le(ab)
+        let a_off = rec.movi_bytes.to_u32()
+        if cap_write_vec(rec.handle, ah) && cap_write_all(rec.handle, audio_ptr, ab) {
+            rec.idx_tags.push(1)
+            rec.idx_offs.push(a_off)
+            rec.idx_lens.push(ab)
+            rec.movi_bytes += (ab + 8).to_u64()
+            rec.audio_bytes += ab.to_u64()
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn avi_rec_stop(mut rec: AviRecorder) needs { Mem, std.Unsafe } {
+    if !rec.active { return }
+    // Append idx1 chunk
+    let n = rec.idx_tags.len()
+    let idx_bytes = (n * 16).to_u32()
+    let idx: Vec<u8> = Vec.with_capacity(8 + n * 16)
+    idx.push_str("idx1")
+    idx.push_u32_le(idx_bytes)
+    let i: u64 = 0
+    while i < n {
+        if rec.idx_tags[i] == 0 { idx.push_str("00dc") } else { idx.push_str("01wb") }
+        idx.push_u32_le(0x10) // AVIIF_KEYFRAME
+        idx.push_u32_le(rec.idx_offs[i])
+        idx.push_u32_le(rec.idx_lens[i])
+        i += 1
+    }
+    let _ = cap_write_vec(rec.handle, idx)
+    // Rewind to byte 0 and patch exact RIFF/hdrl/movi header!
+    let total_file = rec.movi_start + rec.movi_bytes + idx.len()
+    let hdr = avi_build_header(rec.width, rec.height, rec.frames, (rec.audio_bytes / 4).to_u32(), (total_file - 8).to_u32(), rec.movi_bytes.to_u32())
+    let _ = cap_seek(rec.handle, 0)
+    let _ = cap_write_vec(rec.handle, hdr)
+    let _ = Mem.close(rec.handle)
+    if rec.row_buf != 0 { let _ = Mem.release(rec.row_buf, 0, 0x8000) }
+    rec.handle = INVALID_HANDLE
+    rec.row_buf = 0
+    rec.active = false
+}

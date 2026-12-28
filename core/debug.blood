@@ -1,0 +1,460 @@
+namespace bba.core
+
+// Developer debugger & inspectors:
+//   - Hardware PC breakpoints (up to 16, zero overhead on run_frame when none set)
+//   - ARM7TDMI, Thumb, and SM83 disassemblers
+//   - Live CPU register, Memory Hex, and PPU / OAM inspector formatters
+
+pub const SC_DBG: u64 = 0x8F000
+const DBG_BP_CNT: u64 = SC_DBG + 0        // u32 number of active breakpoints (0..16)
+const DBG_BP_HIT: u64 = SC_DBG + 4        // u32 1 if last run stopped on a breakpoint
+const DBG_BP_ADDRS: u64 = SC_DBG + 16     // 16 x u32 breakpoint PCs
+
+pub fn dbg_bp_clear(g: Gba) needs { std.Unsafe } {
+    sc_set(g, DBG_BP_CNT, 0)
+    sc_set(g, DBG_BP_HIT, 0)
+}
+
+pub fn dbg_bp_count(g: Gba) -> u32 needs { std.Unsafe } {
+    sc_get(g, DBG_BP_CNT)
+}
+
+pub fn dbg_bp_add(g: Gba, addr: u32) -> bool needs { std.Unsafe } {
+    let n = sc_get(g, DBG_BP_CNT)
+    let i: u32 = 0
+    while i < n && i < 16 {
+        if le32(g.scratch, DBG_BP_ADDRS + (i * 4).to_u64()) == addr { return true }
+        i += 1
+    }
+    if n >= 16 { return false }
+    put32(g.scratch, DBG_BP_ADDRS + (n * 4).to_u64(), addr)
+    sc_set(g, DBG_BP_CNT, n + 1)
+    true
+}
+
+pub fn dbg_bp_list(g: Gba) -> Vec<u32> needs { std.Unsafe } {
+    let n = sc_get(g, DBG_BP_CNT)
+    let out: Vec<u32> = []
+    let i: u32 = 0
+    while i < n && i < 16 {
+        out.push(le32(g.scratch, DBG_BP_ADDRS + (i * 4).to_u64()))
+        i += 1
+    }
+    out
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn dbg_current_pc(g: Gba) -> u32 needs { std.Unsafe } {
+    if g.system != 0 { return rget(g, 9) & 0xFFFF }
+    let cpsr = g.cpsr.read()
+    rget(g, 15) - (if (cpsr & CPSR_T) != 0 { 4 } else { 8 })
+}
+
+@overflow(wrap)
+fn dbg_matches_bp(g: Gba, pc: u32) -> bool needs { std.Unsafe } {
+    let n = sc_get(g, DBG_BP_CNT)
+    let i: u32 = 0
+    while i < n && i < 16 {
+        if le32(g.scratch, DBG_BP_ADDRS + (i * 4).to_u64()) == pc { return true }
+        i += 1
+    }
+    false
+}
+
+/// Runs one frame, stopping early if any active PC breakpoint is hit. Returns `(cycles, hit_bp)`.
+@overflow(wrap)
+pub fn run_frame_debug(g: Gba) -> (u64, bool) needs { std.Unsafe } {
+    if sc_get(g, DBG_BP_CNT) == 0 {
+        sc_set(g, DBG_BP_HIT, 0)
+        return (run_frame(g), false)
+    }
+    let start_c = g.now.read()
+    let target = g.frame.read() + 1
+    let first = true
+    let guard: u32 = 0
+    while g.frame.read() < target && guard < 400_000 {
+        let pc = dbg_current_pc(g)
+        if !first && dbg_matches_bp(g, pc) {
+            sc_set(g, DBG_BP_HIT, 1)
+            return (g.now.read() - start_c, true)
+        }
+        first = false
+        if g.system != 0 {
+            let _ = gb_step(g)
+        } else {
+            step_instruction(g)
+        }
+        guard += 1
+    }
+    sc_set(g, DBG_BP_HIT, 0)
+    (g.now.read() - start_c, false)
+}
+
+/// Steps a single CPU instruction cleanly on GBA, GBC, or DMG.
+@overflow(wrap)
+pub fn dbg_step_one(g: Gba) needs { std.Unsafe } {
+    if g.system != 0 {
+        let _ = gb_step(g)
+    } else {
+        step_instruction(g)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ARM7TDMI / Thumb / SM83 Disassemblers
+// ---------------------------------------------------------------------------
+
+fn arm_cond_str(cond: u32) -> str {
+    match cond & 15 {
+        0 => "EQ", 1 => "NE", 2 => "CS", 3 => "CC", 4 => "MI", 5 => "PL", 6 => "VS", 7 => "VC",
+        8 => "HI", 9 => "LS", 10 => "GE", 11 => "LT", 12 => "GT", 13 => "LE", 14 => "", _ => "NV"
+    }
+}
+
+fn arm_alu_str(op: u32) -> str {
+    match op & 15 {
+        0 => "AND", 1 => "EOR", 2 => "SUB", 3 => "RSB", 4 => "ADD", 5 => "ADC", 6 => "SBC", 7 => "RSC",
+        8 => "TST", 9 => "TEQ", 10 => "CMP", 11 => "CMN", 12 => "ORR", 13 => "MOV", 14 => "BIC", _ => "MVN"
+    }
+}
+
+fn arm_reg_str(r: u32) -> str {
+    match r & 15 {
+        13 => "SP", 14 => "LR", 15 => "PC", _ => "R${r & 15}"
+    }
+}
+
+/// Disassembles one 32-bit ARM7TDMI instruction at `addr`.
+@overflow(wrap)
+pub fn disasm_arm(addr: u32, ins: u32) -> str {
+    let cc = arm_cond_str(ins >> 28)
+    if (ins & 0x0FFF_FFF0) == 0x012F_FF10 {
+        return "BX$cc ${arm_reg_str(ins & 15)}"
+    }
+    if (ins & 0x0F00_0000) == 0x0F00_0000 {
+        return "SWI$cc #0x${hex_n((ins >> 16) & 0xFF, 2)}"
+    }
+    let grp = (ins >> 25) & 7
+    if grp == 5 {
+        let link = if (ins & 0x0100_0000) != 0 { "L" } else { "" }
+        let off24 = ins & 0x00FF_FFFF
+        let sext: i32 = if (off24 & 0x0080_0000) != 0 { (off24 | 0xFF00_0000).to_i32() } else { off24.to_i32() }
+        let dst = (addr.to_i32() + 8 + (sext << 2)).to_u32()
+        return "B$link$cc 0x${hex_n(dst, 8)}"
+    }
+    if grp == 4 {
+        let mn = if (ins & 0x0010_0000) != 0 { "LDM" } else { "STM" }
+        let rn = arm_reg_str((ins >> 16) & 15)
+        let wb = if (ins & 0x0020_0000) != 0 { "!" } else { "" }
+        return "$mn$cc $rn$wb, {0x${hex_n(ins & 0xFFFF, 4)}}"
+    }
+    if grp == 2 || grp == 3 {
+        let mn = if (ins & 0x0010_0000) != 0 { "LDR" } else { "STR" }
+        let b = if (ins & 0x0040_0000) != 0 { "B" } else { "" }
+        let rd = arm_reg_str((ins >> 12) & 15)
+        let rn = arm_reg_str((ins >> 16) & 15)
+        if grp == 2 {
+            let imm = ins & 0xFFF
+            let sign = if (ins & 0x0080_0000) != 0 { "+" } else { "-" }
+            return "$mn$cc$b $rd, [$rn, #${sign}0x${hex_n(imm, 3)}]"
+        }
+        return "$mn$cc$b $rd, [$rn, ${arm_reg_str(ins & 15)}]"
+    }
+    if grp == 0 && (ins & 0x0FC0_00F0) == 0x0000_0090 {
+        let mn = if (ins & 0x0020_0000) != 0 { "MLA" } else { "MUL" }
+        return "$mn$cc ${arm_reg_str((ins >> 16) & 15)}, ${arm_reg_str(ins & 15)}, ${arm_reg_str((ins >> 8) & 15)}"
+    }
+    if grp == 0 && (ins & 0x0E00_0090) == 0x0000_0090 && ((ins >> 5) & 3) != 0 {
+        let mn = if (ins & 0x0010_0000) != 0 { "LDRH" } else { "STRH" }
+        return "$mn$cc ${arm_reg_str((ins >> 12) & 15)}, [${arm_reg_str((ins >> 16) & 15)}]"
+    }
+    if grp == 0 || grp == 1 {
+        let op = (ins >> 21) & 15
+        let s = if (ins & 0x0010_0000) != 0 && (op < 8 || op > 11) { "S" } else { "" }
+        let mn = "${arm_alu_str(op)}$cc$s"
+        let rd = arm_reg_str((ins >> 12) & 15)
+        let rn = arm_reg_str((ins >> 16) & 15)
+        let op2 = if grp == 1 {
+            let rot = ((ins >> 8) & 15) * 2
+            let imm = ins & 0xFF
+            let v = if rot == 0 { imm } else { (imm >> rot) | (imm << (32 - rot)) }
+            "#0x${hex_n(v, 8)}"
+        } else {
+            arm_reg_str(ins & 15)
+        }
+        if op == 13 || op == 15 { return "$mn $rd, $op2" }
+        if op >= 8 && op <= 11 { return "$mn $rn, $op2" }
+        return "$mn $rd, $rn, $op2"
+    }
+    "DCD 0x${hex_n(ins, 8)}"
+}
+
+/// Disassembles one 16-bit Thumb instruction at `addr`.
+@overflow(wrap)
+pub fn disasm_thumb(addr: u32, ins: u32) -> str {
+    let top = (ins >> 12) & 15
+    if top <= 1 {
+        let op = (ins >> 11) & 3
+        let rd = "R${ins & 7}"
+        let rs = "R${(ins >> 3) & 7}"
+        if op == 3 {
+            let sub = (ins >> 9) & 1
+            let imm = (ins >> 10) & 1
+            let mn = if sub != 0 { "SUB" } else { "ADD" }
+            let rn = (ins >> 6) & 7
+            return if imm != 0 { "$mn $rd, $rs, #$rn" } else { "$mn $rd, $rs, R$rn" }
+        }
+        let mn = match op { 0 => "LSL", 1 => "LSR", _ => "ASR" }
+        return "$mn $rd, $rs, #${(ins >> 6) & 31}"
+    }
+    if top == 2 || top == 3 {
+        let op = (ins >> 11) & 3
+        let rd = "R${(ins >> 8) & 7}"
+        let mn = match op { 0 => "MOV", 1 => "CMP", 2 => "ADD", _ => "SUB" }
+        return "$mn $rd, #0x${hex_n(ins & 0xFF, 2)}"
+    }
+    if top == 4 {
+        if (ins & 0xF800) == 0x4800 {
+            let dst = ((addr + 4) & ~3u32) + ((ins & 0xFF) << 2)
+            return "LDR R${(ins >> 8) & 7}, [0x${hex_n(dst, 8)}]"
+        }
+        if (ins & 0xFC00) == 0x4400 {
+            let op = (ins >> 8) & 3
+            let rs = arm_reg_str(((ins >> 3) & 7) | (((ins >> 6) & 1) << 3))
+            let rd = arm_reg_str((ins & 7) | (((ins >> 7) & 1) << 3))
+            if op == 3 { return "BX $rs" }
+            let mn = match op { 0 => "ADD", 1 => "CMP", _ => "MOV" }
+            return "$mn $rd, $rs"
+        }
+        let alu = match (ins >> 6) & 15 {
+            0 => "AND", 1 => "EOR", 2 => "LSL", 3 => "LSR", 4 => "ASR", 5 => "ADC", 6 => "SBC", 7 => "ROR",
+            8 => "TST", 9 => "NEG", 10 => "CMP", 11 => "CMN", 12 => "ORR", 13 => "MUL", 14 => "BIC", _ => "MVN"
+        }
+        return "$alu R${ins & 7}, R${(ins >> 3) & 7}"
+    }
+    if top >= 5 && top <= 9 {
+        let mn = if (ins & 0x0800) != 0 { "LDR" } else { "STR" }
+        return "$mn R${ins & 7}, [R${(ins >> 3) & 7}, #0x${hex_n((ins >> 6) & 31, 2)}]"
+    }
+    if top == 11 {
+        if (ins & 0xF600) == 0xB400 {
+            let mn = if (ins & 0x0800) != 0 { "POP" } else { "PUSH" }
+            return "$mn {0x${hex_n(ins & 0x1FF, 3)}}"
+        }
+        return "ADD/SUB SP"
+    }
+    if top == 12 {
+        let mn = if (ins & 0x0800) != 0 { "LDMIA" } else { "STMIA" }
+        return "$mn R${(ins >> 8) & 7}!, {0x${hex_n(ins & 0xFF, 2)}}"
+    }
+    if top == 13 {
+        let cond = (ins >> 8) & 15
+        if cond == 15 { return "SWI #0x${hex_n(ins & 0xFF, 2)}" }
+        let off8 = ins & 0xFF
+        let sext: i32 = if (off8 & 0x80) != 0 { off8.to_i32() - 256 } else { off8.to_i32() }
+        let dst = (addr.to_i32() + 4 + (sext << 1)).to_u32()
+        return "B${arm_cond_str(cond)} 0x${hex_n(dst, 8)}"
+    }
+    if top == 14 {
+        let off11 = ins & 0x7FF
+        let sext: i32 = if (off11 & 0x400) != 0 { off11.to_i32() - 2048 } else { off11.to_i32() }
+        let dst = (addr.to_i32() + 4 + (sext << 1)).to_u32()
+        return "B 0x${hex_n(dst, 8)}"
+    }
+    if top == 15 { return "BL (part) 0x${hex_n(ins & 0x7FF, 3)}" }
+    "DCW 0x${hex_n(ins, 4)}"
+}
+
+/// Disassembles one SM83 (Game Boy) instruction at `addr`, returning `(mnemonic, byte_len)`.
+@overflow(wrap)
+pub fn disasm_sm83(g: Gba, addr: u32) -> (str, u32) needs { std.Unsafe } {
+    let op = gb_read(g, addr)
+    let d8 = gb_read(g, addr + 1)
+    let d16 = d8 | (gb_read(g, addr + 2) << 8)
+    let s8: i32 = if (d8 & 0x80) != 0 { d8.to_i32() - 256 } else { d8.to_i32() }
+    let jr_dst = ((addr.to_i32() + 2 + s8) & 0xFFFF).to_u32()
+    match op {
+        0x00 => ("NOP", 1)
+        0x01 => ("LD BC, $$${hex_n(d16, 4)}", 3)
+        0x06 => ("LD B, $$${hex_n(d8, 2)}", 2)
+        0x0E => ("LD C, $$${hex_n(d8, 2)}", 2)
+        0x11 => ("LD DE, $$${hex_n(d16, 4)}", 3)
+        0x18 => ("JR $$${hex_n(jr_dst, 4)}", 2)
+        0x20 => ("JR NZ, $$${hex_n(jr_dst, 4)}", 2)
+        0x21 => ("LD HL, $$${hex_n(d16, 4)}", 3)
+        0x28 => ("JR Z, $$${hex_n(jr_dst, 4)}", 2)
+        0x31 => ("LD SP, $$${hex_n(d16, 4)}", 3)
+        0x3E => ("LD A, $$${hex_n(d8, 2)}", 2)
+        0x76 => ("HALT", 1)
+        0xAF => ("XOR A", 1)
+        0xC1 => ("POP BC", 1)
+        0xC3 => ("JP $$${hex_n(d16, 4)}", 3)
+        0xC5 => ("PUSH BC", 1)
+        0xC9 => ("RET", 1)
+        0xCB => ("CB $$${hex_n(d8, 2)}", 2)
+        0xCD => ("CALL $$${hex_n(d16, 4)}", 3)
+        0xD1 => ("POP DE", 1)
+        0xD5 => ("PUSH DE", 1)
+        0xD9 => ("RETI", 1)
+        0xE0 => ("LDH ($$FF${hex_n(d8, 2)}), A", 2)
+        0xE1 => ("POP HL", 1)
+        0xE5 => ("PUSH HL", 1)
+        0xEA => ("LD ($$${hex_n(d16, 4)}), A", 3)
+        0xF0 => ("LDH A, ($$FF${hex_n(d8, 2)})", 2)
+        0xF1 => ("POP AF", 1)
+        0xF3 => ("DI", 1)
+        0xF5 => ("PUSH AF", 1)
+        0xFA => ("LD A, ($$${hex_n(d16, 4)})", 3)
+        0xFB => ("EI", 1)
+        0xFE => ("CP $$${hex_n(d8, 2)}", 2)
+        _ => ("OP $$${hex_n(op, 2)}", 1)
+    }
+}
+
+/// Formats live CPU register state for the Debugger dialog.
+@overflow(wrap)
+pub fn dbg_cpu_summary(g: Gba) -> str needs { std.Unsafe } {
+    if g.system == 0 {
+        let cpsr = g.cpsr.read()
+        let pc = dbg_current_pc(g)
+        let st = if (cpsr & CPSR_T) != 0 { "Thumb" } else { "ARM" }
+        let f_n = if (cpsr & FLAG_N) != 0 { "N" } else { "-" }
+        let f_z = if (cpsr & FLAG_Z) != 0 { "Z" } else { "-" }
+        let f_c = if (cpsr & FLAG_C) != 0 { "C" } else { "-" }
+        let f_v = if (cpsr & FLAG_V) != 0 { "V" } else { "-" }
+        let f_i = if (cpsr & CPSR_I) != 0 { "I" } else { "-" }
+        let out: Vec<u8> = []
+        out.push_str("R0=${hex_n(rget(g, 0), 8)}  R1=${hex_n(rget(g, 1), 8)}  R2=${hex_n(rget(g, 2), 8)}  R3=${hex_n(rget(g, 3), 8)}\r\n")
+        out.push_str("R4=${hex_n(rget(g, 4), 8)}  R5=${hex_n(rget(g, 5), 8)}  R6=${hex_n(rget(g, 6), 8)}  R7=${hex_n(rget(g, 7), 8)}\r\n")
+        out.push_str("R8=${hex_n(rget(g, 8), 8)}  R9=${hex_n(rget(g, 9), 8)} R10=${hex_n(rget(g, 10), 8)} R11=${hex_n(rget(g, 11), 8)}\r\n")
+        out.push_str("R12=${hex_n(rget(g, 12), 8)}  SP=${hex_n(rget(g, 13), 8)}  LR=${hex_n(rget(g, 14), 8)}  PC=${hex_n(pc, 8)}\r\n")
+        out.push_str("CPSR=${hex_n(cpsr, 8)} [$f_n$f_z$f_c$f_v $f_i $st]  IE=${hex_n(io_r16(g, R_IE.to_u64()), 4)} IF=${hex_n(io_r16(g, R_IF.to_u64()), 4)} LY=${g.line.read()}")
+        return std.bytes.to_str(out) ?? ""
+    }
+    let af = (rget(g, 7) << 8) | (rget(g, 6) & 0xF0)
+    let bc = (rget(g, 0) << 8) | rget(g, 1)
+    let de = (rget(g, 2) << 8) | rget(g, 3)
+    let hl = (rget(g, 4) << 8) | rget(g, 5)
+    let sp = rget(g, 8) & 0xFFFF
+    let pc = rget(g, 9) & 0xFFFF
+    let out: Vec<u8> = []
+    out.push_str("AF=${hex_n(af, 4)}  BC=${hex_n(bc, 4)}  DE=${hex_n(de, 4)}  HL=${hex_n(hl, 4)}\r\n")
+    out.push_str("SP=${hex_n(sp, 4)}  PC=${hex_n(pc, 4)}  ROMBank=${rget(g, 13)}  RAMBank=${rget(g, 14)}\r\n")
+    out.push_str("LCDC=${hex_n(gb_io(g, 0x40), 2)} STAT=${hex_n(gb_io(g, 0x41), 2)} LY=${gb_io(g, 0x44)} IE=${hex_n(gb_io(g, 0xFF), 2)} IF=${hex_n(gb_io(g, 0x0F), 2)}")
+    std.bytes.to_str(out) ?? ""
+}
+
+/// Formats disassembly lines starting at current PC.
+@overflow(wrap)
+pub fn dbg_disasm_window(g: Gba, lines: u32) -> str needs { std.Unsafe } {
+    let out: Vec<u8> = []
+    let pc = dbg_current_pc(g)
+    if g.system == 0 {
+        let thumb = (g.cpsr.read() & CPSR_T) != 0
+        let step: u32 = if thumb { 2 } else { 4 }
+        let a = pc
+        let i: u32 = 0
+        while i < lines {
+            let mark = if i == 0 { ">" } else if dbg_matches_bp(g, a) { "*" } else { " " }
+            let line = if thumb {
+                let ins = read16(g, a)
+                "$mark ${hex_n(a, 8)}: ${hex_n(ins, 4)}      ${disasm_thumb(a, ins)}\r\n"
+            } else {
+                let ins = read32(g, a)
+                "$mark ${hex_n(a, 8)}: ${hex_n(ins, 8)}  ${disasm_arm(a, ins)}\r\n"
+            }
+            out.push_str(line)
+            a += step
+            i += 1
+        }
+    } else {
+        let a = pc
+        let i: u32 = 0
+        while i < lines {
+            let mark = if i == 0 { ">" } else if dbg_matches_bp(g, a) { "*" } else { " " }
+            let d = disasm_sm83(g, a)
+            out.push_str("$mark ${hex_n(a, 4)}: ${hex_n(gb_read(g, a), 2)}  ${d.0}\r\n")
+            a = (a + d.1) & 0xFFFF
+            i += 1
+        }
+    }
+    std.bytes.to_str(out) ?? ""
+}
+
+/// Formats a 16-byte-per-row hex + ASCII memory dump starting at `base`.
+@overflow(wrap)
+pub fn dbg_hexdump(g: Gba, base: u32, rows: u32) -> str needs { std.Unsafe } {
+    let out: Vec<u8> = []
+    let digits: u32 = if g.system == 0 { 8 } else { 4 }
+    let r: u32 = 0
+    while r < rows {
+        let a = base + r * 16
+        out.push_str("${hex_n(a, digits)}:")
+        let ascii: Vec<u8> = Vec.with_capacity(16)
+        let c: u32 = 0
+        while c < 16 {
+            let b = if g.system == 0 { read8(g, a + c) } else { gb_read(g, (a + c) & 0xFFFF) }
+            out.push_str(" ${hex_n(b, 2)}")
+            ascii.push_byte(if b >= 0x20 && b <= 0x7E { b.to_u8() } else { 0x2E })
+            c += 1
+        }
+        out.push_str("  ")
+        out.push_bytes(ascii)
+        out.push_str("\r\n")
+        r += 1
+    }
+    std.bytes.to_str(out) ?? ""
+}
+
+/// Formats live PPU registers, palette summary, and active OAM sprites.
+@overflow(wrap)
+pub fn dbg_ppu_inspector(g: Gba) -> str needs { std.Unsafe } {
+    let out: Vec<u8> = []
+    if g.system == 0 {
+        let dc = io_r16(g, 0)
+        let ds = io_r16(g, 4)
+        out.push_str("GBA PPU  Mode=${dc & 7}  DISPCNT=${hex_n(dc, 4)}  DISPSTAT=${hex_n(ds, 4)}  VCOUNT=${g.line.read()}\r\n")
+        out.push_str("BG0=${hex_n(io_r16(g, 8), 4)}  BG1=${hex_n(io_r16(g, 10), 4)}  BG2=${hex_n(io_r16(g, 12), 4)}  BG3=${hex_n(io_r16(g, 14), 4)}\r\n")
+        out.push_str("BG Pal[0..7]: ")
+        let p: u64 = 0
+        while p < 8 { out.push_str("${hex_n(le16(g.pal, p * 2), 4)} "); p += 1 }
+        out.push_str("\r\n\r\nVisible OAM Sprites:\r\n")
+        let shown: u32 = 0
+        let oi: u32 = 0
+        while oi < 128 && shown < 24 {
+            let a0 = le16(g.oam, (oi * 8).to_u64())
+            let a1 = le16(g.oam, (oi * 8 + 2).to_u64())
+            let a2 = le16(g.oam, (oi * 8 + 4).to_u64())
+            let om = (a0 >> 8) & 3
+            if om != 2 {
+                let y = a0 & 0xFF
+                let x = a1 & 0x1FF
+                let tile = a2 & 0x3FF
+                let prio = (a2 >> 10) & 3
+                out.push_str("  #${oi}: pos=(${x},${y}) tile=0x${hex_n(tile, 3)} prio=$prio attr0=${hex_n(a0, 4)}\r\n")
+                shown += 1
+            }
+            oi += 1
+        }
+        if shown == 0 { out.push_str("  (no visible sprites)\r\n") }
+    } else {
+        out.push_str("GB/GBC PPU  LCDC=${hex_n(gb_io(g, 0x40), 2)}  STAT=${hex_n(gb_io(g, 0x41), 2)}  LY=${gb_io(g, 0x44)}\r\n")
+        out.push_str("SCX=${gb_io(g, 0x43)}  SCY=${gb_io(g, 0x42)}  WX=${gb_io(g, 0x4B)}  WY=${gb_io(g, 0x4A)}  BGP=${hex_n(gb_io(g, 0x47), 2)}\r\n\r\nVisible OAM Sprites:\r\n")
+        let shown: u32 = 0
+        let oi: u32 = 0
+        while oi < 40 && shown < 24 {
+            let y = g.oam.read_at((oi * 4).to_u64()).to_u32()
+            let x = g.oam.read_at((oi * 4 + 1).to_u64()).to_u32()
+            let tile = g.oam.read_at((oi * 4 + 2).to_u64()).to_u32()
+            let attr = g.oam.read_at((oi * 4 + 3).to_u64()).to_u32()
+            if y > 0 && y < 160 && x > 0 && x < 168 {
+                out.push_str("  #${oi}: pos=(${x.to_i32() - 8},${y.to_i32() - 16}) tile=0x${hex_n(tile, 2)} attr=${hex_n(attr, 2)}\r\n")
+                shown += 1
+            }
+            oi += 1
+        }
+        if shown == 0 { out.push_str("  (no visible sprites)\r\n") }
+    }
+    std.bytes.to_str(out) ?? ""
+}

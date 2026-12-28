@@ -1,9 +1,10 @@
 Package {
     name: "bba.core"
-    version: "0.8.0"
+    version: "0.9.0"
     ffi: Ffi {
         symbols: [
             "VirtualAlloc", "VirtualFree", "CreateFileW", "GetFileSizeEx",
+            "WriteFile", "SetFilePointerEx",
             "CreateFileMappingW", "MapViewOfFile", "UnmapViewOfFile", "CloseHandle",
             "GetLocalTime", "GetSystemTimeAsFileTime",
             "WSAStartup", "WSACleanup", "socket", "bind", "listen", "accept",
