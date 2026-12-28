@@ -33,6 +33,7 @@ fn preferences(m: std.ffi.MutPtr<u8>, path: str, cmd: u32, choice: u32, recents:
     if choice == 250 { m.write_at(PROFILE + PREF_COLOR_CORR, m.read_at(PROFILE + PREF_COLOR_CORR) ^ 1); changed = true }
     if choice == 251 { m.write_at(PROFILE + PREF_FRAME_BLEND, m.read_at(PROFILE + PREF_FRAME_BLEND) ^ 1); changed = true }
     if choice == 252 { m.write_at(PROFILE + PREF_LCD_GRID, m.read_at(PROFILE + PREF_LCD_GRID) ^ 1); changed = true }
+    if choice == 253 { m.write_at(PROFILE + PREF_SGB_BORDER, m.read_at(PROFILE + PREF_SGB_BORDER) ^ 1); changed = true }
     if choice >= 260 && choice <= 265 { m.write_at(PROFILE + PREF_DMG_PAL, (choice - 260).to_u8()); changed = true }
     if choice >= 110 && choice <= 112 { m.write_at(PROFILE + 4, (choice - 110).to_u8()); changed = true }
     if (cmd & 4) != 0 { m.write_at(PROFILE + 1, ((m8(m, PROFILE + 1) + 1) % 5).to_u8()); changed = true }

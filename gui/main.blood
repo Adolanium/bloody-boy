@@ -37,6 +37,8 @@ pub extern service U32 {
     fn cheats_sym() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> u64>
     @c_symbol("bba_link_proc")
     fn link_sym() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> u64>
+    @c_symbol("bba_bios_proc")
+    fn bios_sym() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> u64>
     fn GetWindowTextW(hwnd: u64, dst: u64, max_chars: i32) -> i32 = "GetWindowTextW"
     fn DwmSetWindowAttribute(hwnd: u64, attr: u32, value: u64, size: u32) -> i32 = "DwmSetWindowAttribute"
     fn SetWindowTheme(hwnd: u64, app: u64, ids: u64) -> i32 = "SetWindowTheme"
@@ -169,6 +171,8 @@ const ST_REWIND_HELD: u64 = 0x98 // u32 keyboard rewind held (0/1)
 const ST_TURBO_HELD: u64 = 0x9C  // u32 keyboard autofire held bitmask (bit 0 = A, bit 1 = B)
 const ST_FRAME_CTR: u64 = 0xA4   // u32 monotonic display/emulation frame counter
 const ST_PREV_FB_VALID: u64 = 0xA8 // u32 interframe blend previous-frame valid flag
+const ST_PRINTER_ON: u64 = 0xAC    // u32 virtual Game Boy Printer attached (0/1)
+const ST_RFU_ON: u64 = 0xB0        // u32 GBA Wireless Adapter (RFU) enabled (0/1)
 const OFF_LABEL: u64 = 0x1200
 
 const OFF_WC: u64 = 0x0100       // WNDCLASSEXW (80 bytes)
@@ -189,7 +193,8 @@ const OFF_RING: u64 = 0x7000     // 16384 frames x 4 bytes staging ring
 const OFF_PREV_FB: u64 = 0x60000 // previous native frame for LCD interframe blending (256 KiB)
 const OFF_OUT_FB: u64 = 0xA0000  // post-processed native frame (color correction / blending, 256 KiB)
 const OFF_GRID_FB: u64 = 0x100000 // 3x3 LCD pixel grid upscaled frame (up to 768x672x4 = 2 MiB)
-const MEM_SIZE: u64 = 0x300000
+const OFF_SGB_FB: u64 = 0x300000  // 256x224x4 composed Super Game Boy border frame (229 KiB)
+const MEM_SIZE: u64 = 0x380000
 const RING_FRAMES: u32 = 16384
 const ABUF_FRAMES: u32 = 1024
 const ABUF_BYTES: u32 = 4096
@@ -349,8 +354,10 @@ fn build_menu(m: std.ffi.MutPtr<u8>, recents: Vec<str>) needs { U32, std.Unsafe 
     menu_item(m, link, 190, "&Host local link (port 41952)")
     menu_item(m, link, 191, "&Connect to local host (127.0.0.1:41952)")
     menu_item(m, link, 193, "Host / Connect over &LAN...")
+    menu_item(m, link, 194, "GBA &Wireless Adapter (RFU)")
     menu_item(m, link, 0, "")
     menu_item(m, link, 192, "&Disconnect")
+    menu_item(m, emu, 226, "Game Boy &Printer (auto-PNG)")
     menu_item(m, emu, 0, "")
     menu_item(m, emu, 195, "C&heats...\tF3")
     menu_item(m, emu, 196, "Enable c&heats")
@@ -361,6 +368,7 @@ fn build_menu(m: std.ffi.MutPtr<u8>, recents: Vec<str>) needs { U32, std.Unsafe 
     menu_item(m, view, 250, "LCD &color correction")
     menu_item(m, view, 251, "Interframe &blending (ghosting)")
     menu_item(m, view, 252, "LCD pixel &grid (3x)")
+    menu_item(m, view, 253, "&Super Game Boy border")
     let dmgp = submenu(m, view, "Game Boy &palette")
     menu_item(m, dmgp, 260, "&Classic Green")
     menu_item(m, dmgp, 261, "DMG &Olive")
@@ -370,6 +378,7 @@ fn build_menu(m: std.ffi.MutPtr<u8>, recents: Vec<str>) needs { U32, std.Unsafe 
     menu_item(m, dmgp, 265, "GBC &Auto-Color")
     let settings = submenu(m, bar, "&Settings")
     menu_item(m, settings, 94, "&Preferences...\tF2")
+    menu_item(m, settings, 227, "&BIOS / Boot ROMs...")
     menu_item(m, settings, 95, "&Dark mode")
     menu_item(m, settings, 0, "")
     let volume = submenu(m, settings, "&Volume")
@@ -401,11 +410,14 @@ fn refresh_menu(m: std.ffi.MutPtr<u8>, paused: bool, speed: u32, mute: u32, chea
     check_item(bar, 95, dark(m))
     check_item(bar, 1, paused)
     check_item(bar, 64, mr32(m, ST_INTSCALE) != 0)
+    check_item(bar, 194, mr32(m, ST_RFU_ON) != 0)
     check_item(bar, 196, cheats_on)
     check_item(bar, 222, m8(m, PROFILE + PREF_REWIND_ON) != 0)
+    check_item(bar, 226, mr32(m, ST_PRINTER_ON) != 0)
     check_item(bar, 250, m8(m, PROFILE + PREF_COLOR_CORR) != 0)
     check_item(bar, 251, m8(m, PROFILE + PREF_FRAME_BLEND) != 0)
     check_item(bar, 252, m8(m, PROFILE + PREF_LCD_GRID) != 0)
+    check_item(bar, 253, m8(m, PROFILE + PREF_SGB_BORDER) != 0)
     let dmg_pal = m8(m, PROFILE + PREF_DMG_PAL)
     let slot = mr32(m, ST_SLOT)
     let solar = mr32(m, ST_SOLAR)
@@ -738,16 +750,22 @@ fn audio_after_frame(g: bba.core.Gba, m: std.ffi.MutPtr<u8>, st: u64, muted: boo
 // ---------------------------------------------------------------------------
 
 fn prepare_display_fb(g: bba.core.Gba, m: std.ffi.MutPtr<u8>, st: u64, sw: u32, sh: u32) -> u64 needs { std.Unsafe } {
-    let color_corr = m8(m, PROFILE + PREF_COLOR_CORR) != 0 && g.system != 1
+    let base_fb: u64 = if bba.core.sgb_border_active(g) {
+        bba.core.sgb_compose_border(g, std.ffi.MutPtr.from_raw<u32>(st + OFF_SGB_FB))
+        st + OFF_SGB_FB
+    } else {
+        g.fb.raw()
+    }
+    let color_corr = m8(m, PROFILE + PREF_COLOR_CORR) != 0 && (g.system != 1 || bba.core.sgb_pal_active(g))
     let blend = m8(m, PROFILE + PREF_FRAME_BLEND) != 0
     if !color_corr && !blend {
         mw32(m, ST_PREV_FB_VALID, 0)
-        return g.fb.raw()
+        return base_fb
     }
     let prev = std.ffi.MutPtr.from_raw<u32>(st + OFF_PREV_FB)
     let dst = std.ffi.MutPtr.from_raw<u32>(st + OFF_OUT_FB)
     let has_prev = mr32(m, ST_PREV_FB_VALID) != 0
-    bba.core.video_postprocess(g.fb, prev, dst, (sw * sh).to_u64(), color_corr, g.system == 2, blend, has_prev)
+    bba.core.video_postprocess(std.ffi.MutPtr.from_raw<u32>(base_fb), prev, dst, (sw * sh).to_u64(), color_corr, g.system == 2, blend, has_prev)
     mw32(m, ST_PREV_FB_VALID, 1)
     st + OFF_OUT_FB
 }
@@ -832,6 +850,20 @@ fn screenshot_path_for(rom_path: str) -> str needs { std.sys.Fs } {
     replace_ext(rom_path, "-shot.png")
 }
 
+fn printer_path_for(rom_path: str) -> str needs { std.sys.Fs } {
+    let i: u32 = 1
+    while i <= 999 {
+        let d2 = i / 100
+        let d1 = (i / 10) % 10
+        let d0 = i % 10
+        let cand = replace_ext(rom_path, "-print-${d2}${d1}${d0}.png")
+        let probe = std.sys.Fs.read(cand) ?? Vec.new()
+        if probe.len() == 0 { return cand }
+        i += 1
+    }
+    replace_ext(rom_path, "-print.png")
+}
+
 fn open_custom_dialog(m: std.ffi.MutPtr<u8>, st: u64, title: str, filters: Vec<str>) -> str needs { C32, std.Unsafe } {
     let at = OFF_FILTER
     let n: u64 = 0
@@ -845,7 +877,7 @@ fn open_custom_dialog(m: std.ffi.MutPtr<u8>, st: u64, title: str, filters: Vec<s
     let ok = native_dialog(m, st, st + OFF_FILEBUF)
     let res = if ok { selected_path(m, OFF_FILEBUF) } else { "" }
     // Restore standard ROM picker filter & title.
-    let rom_filters: Vec<str> = ["Game cartridges", "*.gba;*.agb;*.gb;*.gbc;*.sgb;*.bin;*.zip", "Game Boy Advance", "*.gba;*.agb;*.bin", "Game Boy Color", "*.gbc", "Game Boy", "*.gb;*.sgb", "ZIP archives", "*.zip", "All files", "*.*"]
+    let rom_filters: Vec<str> = ["Game cartridges", "*.gba;*.agb;*.gb;*.gbc;*.sgb;*.bin;*.zip;*.7z", "Game Boy Advance", "*.gba;*.agb;*.bin", "Game Boy Color", "*.gbc", "Game Boy", "*.gb;*.sgb", "Archives (ZIP / 7z)", "*.zip;*.7z", "All files", "*.*"]
     at = OFF_FILTER
     n = 0
     while n < rom_filters.len() {
@@ -917,7 +949,7 @@ fn init_ui(m: std.ffi.MutPtr<u8>, st: u64) needs { K32, U32, std.Unsafe } {
     wstr(m, OFF_CLS, "BloodyBoy")
     wstr(m, OFF_TITLE, "Bloody Boy")
     // OPENFILENAMEW expects pairs of terminated strings and an extra NUL.
-    let filters: Vec<str> = ["Game cartridges", "*.gba;*.agb;*.gb;*.gbc;*.sgb;*.bin;*.zip", "Game Boy Advance", "*.gba;*.agb;*.bin", "Game Boy Color", "*.gbc", "Game Boy", "*.gb;*.sgb", "ZIP archives", "*.zip", "All files", "*.*"]
+    let filters: Vec<str> = ["Game cartridges", "*.gba;*.agb;*.gb;*.gbc;*.sgb;*.bin;*.zip;*.7z", "Game Boy Advance", "*.gba;*.agb;*.bin", "Game Boy Color", "*.gbc", "Game Boy", "*.gb;*.sgb", "Archives (ZIP / 7z)", "*.zip;*.7z", "All files", "*.*"]
     let at = OFF_FILTER
     let n: u64 = 0
     while n < filters.len() {
@@ -981,6 +1013,8 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
     let prefs = profile_path(m)
     let rec_path = recent_file_path(m)
     let recents = recent_load(rec_path)
+    let bios_cfg = bios_cfg_path(m)
+    let bios_paths = bios_load_cfg(bios_cfg)
     load_profile(m, prefs)
     init_theme(m)
     let menu_font = mr64(m, MENU_FONT)
@@ -995,6 +1029,7 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
     // Pick the ROM: first non-flag command-line argument, otherwise the native open dialog.
     let cli_rom: str = ""
     let cli_patch: str = ""
+    let cli_bios: str = ""
     let cli_link_mode: u32 = 0 // 1=host, 2=connect
     let cli_link_ip: u32 = bba.core.LINK_LOOPBACK_BE
     let cli_link_port: u32 = bba.core.LINK_DEFAULT_PORT
@@ -1002,6 +1037,9 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
     while ai < args.len() {
         if args[ai] == "--patch" && ai + 1 < args.len() {
             cli_patch = args[ai + 1].clone()
+            ai += 1
+        } else if args[ai] == "--bios" && ai + 1 < args.len() {
+            cli_bios = args[ai + 1].clone()
             ai += 1
         } else if args[ai] == "--link-host" {
             cli_link_mode = 1
@@ -1061,6 +1099,8 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
     bba.core.cheats_set_enabled(g, cheats_master)
     let active_cheats = bba.core.cheats_compile(g, cheats_list)
     bba.core.set_dmg_palette(g, m8(m, PROFILE + PREF_DMG_PAL))
+    bba.core.sgb_set_border_enabled(g, m8(m, PROFILE + PREF_SGB_BORDER) != 0)
+    let _ = bios_apply_for(m, g, bios_paths, cli_bios)
     let lc = bba.core.link_create()
     if cli_link_mode == 1 { let _ = bba.core.link_host(lc, g, cli_link_port) }
     else if cli_link_mode == 2 { let _ = bba.core.link_connect(lc, g, cli_link_ip, cli_link_port) }
@@ -1117,11 +1157,12 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
             mw32(m, ST_CMD, 0)
             let choice = mr32(m, ST_CHOICE)
             mw32(m, ST_CHOICE, 0)
-            if choice == 93 || choice == 94 || choice == 193 || choice == 195 || choice == 225 || (choice >= 230 && choice < 240) || (cmd & 0x120) != 0 { flush_audio(m) }
+            if choice == 93 || choice == 94 || choice == 193 || choice == 195 || choice == 225 || choice == 227 || (choice >= 230 && choice < 240) || (cmd & 0x120) != 0 { flush_audio(m) }
             preferences(m, prefs, cmd, choice, recents)
             ff_idx = m8(m, PROFILE + 1)
             mute_mode = m8(m, PROFILE + 4)
             bba.core.set_dmg_palette(g, m8(m, PROFILE + PREF_DMG_PAL))
+            bba.core.sgb_set_border_enabled(g, m8(m, PROFILE + PREF_SGB_BORDER) != 0)
             if choice == 93 || choice == 94 {
                 next_tick = std.sys.Clock.now()
                 fps_t0 = next_tick
@@ -1153,13 +1194,40 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
             }
             if choice == 220 {
                 // Save PNG screenshot beside current ROM.
-                let sw: u32 = if g.system == 0 { 240 } else { 160 }
-                let sh: u32 = if g.system == 0 { 160 } else { 144 }
-                let png = bba.core.encode_png_bgra(std.ffi.MutPtr.from_raw<u32>(last_disp_fb), sw, sh)
+                let dims = bba.core.display_dims(g)
+                let png = bba.core.encode_png_bgra(std.ffi.MutPtr.from_raw<u32>(last_disp_fb), dims.0, dims.1)
                 let out_path = screenshot_path_for(rom_path)
                 let ok = true
                 try { std.sys.Fs.write(out_path, png)? } catch { std.sys.IoError { .. } => { ok = false } }
                 mw32(m, ST_TOAST_CODE, if ok { 10 } else { 11 })
+                mw64(m, ST_TOAST_NS, std.sys.Clock.now() + 2_000_000_000)
+            }
+            if choice == 226 {
+                let nxt = if mr32(m, ST_PRINTER_ON) != 0 { 0 } else { 1 }
+                mw32(m, ST_PRINTER_ON, nxt)
+                bba.core.gb_printer_set_enabled(g, nxt != 0)
+                mw32(m, ST_TOAST_CODE, if nxt != 0 { 14 } else { 15 })
+                mw64(m, ST_TOAST_NS, std.sys.Clock.now() + 2_000_000_000)
+            }
+            if choice == 227 {
+                let bres = edit_bios_paths(m, st, bios_paths, m8(m, PROFILE + PREF_USE_BIOS) != 0)
+                if bres.0 {
+                    m.write_at(PROFILE + PREF_USE_BIOS, if bres.1 { 1 } else { 0 })
+                    let _ = save_profile(m, prefs)
+                    bios_paths = bres.2
+                    bios_save_cfg(bios_cfg, bios_paths)
+                    let _ = bios_apply_for(m, g, bios_paths, cli_bios)
+                    bba.core.rewind_clear(mut rb)
+                    mw32(m, ST_TOAST_CODE, 17)
+                    mw64(m, ST_TOAST_NS, std.sys.Clock.now() + 2_500_000_000)
+                }
+                next_tick = std.sys.Clock.now()
+            }
+            if choice == 194 {
+                let nxt = if mr32(m, ST_RFU_ON) != 0 { 0 } else { 1 }
+                mw32(m, ST_RFU_ON, nxt)
+                bba.core.rfu_set_enabled(g, nxt != 0)
+                mw32(m, ST_TOAST_CODE, if nxt != 0 { 18 } else { 19 })
                 mw64(m, ST_TOAST_NS, std.sys.Clock.now() + 2_000_000_000)
             }
             if choice == 221 {
@@ -1310,6 +1378,10 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
                     bba.core.cheats_set_enabled(g, cheats_master)
                     active_cheats = bba.core.cheats_compile(g, cheats_list)
                     bba.core.set_dmg_palette(g, m8(m, PROFILE + PREF_DMG_PAL))
+                    bba.core.sgb_set_border_enabled(g, m8(m, PROFILE + PREF_SGB_BORDER) != 0)
+                    bba.core.gb_printer_set_enabled(g, mr32(m, ST_PRINTER_ON) != 0)
+                    bba.core.rfu_set_enabled(g, mr32(m, ST_RFU_ON) != 0)
+                    let _ = bios_apply_for(m, g, bios_paths, cli_bios)
                     bba.core.rewind_clear(mut rb)
                     mw32(m, ST_PREV_FB_VALID, 0)
                     paused = false
@@ -1412,11 +1484,20 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
             next_tick = now
         }
 
+        if bba.core.gb_printer_has_output(g) {
+            let ppng = bba.core.gb_printer_take_png(g)
+            if ppng.len() > 0 {
+                let pout = printer_path_for(rom_path)
+                try { std.sys.Fs.write(pout, ppng)? } catch { std.sys.IoError { .. } => () }
+                mw32(m, ST_TOAST_CODE, 16)
+                mw64(m, ST_TOAST_NS, std.sys.Clock.now() + 2_500_000_000)
+            }
+        }
+
         set_gamepad_rumble(m, st, !paused && !rewinding && bba.core.rumble_active(g))
-        let sw: u32 = if g.system == 0 { 240 } else { 160 }
-        let sh: u32 = if g.system == 0 { 160 } else { 144 }
-        last_disp_fb = prepare_display_fb(g, m, st, sw, sh)
-        blit(g, m, st, last_disp_fb, sw.to_i32(), sh.to_i32())
+        let dims = bba.core.display_dims(g)
+        last_disp_fb = prepare_display_fb(g, m, st, dims.0, dims.1)
+        blit(g, m, st, last_disp_fb, dims.0.to_i32(), dims.1.to_i32())
 
         // Periodic save write-back while the cartridge flash is dirty.
         let t2 = std.sys.Clock.now()
@@ -1455,6 +1536,12 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
                     11 => "  |  Screenshot failed"
                     12 => "  |  Patch applied"
                     13 => "  |  Invalid patch"
+                    14 => "  |  GB Printer attached"
+                    15 => "  |  GB Printer detached"
+                    16 => "  |  GB Printer saved PNG"
+                    17 => "  |  BIOS settings updated"
+                    18 => "  |  RFU Wireless enabled"
+                    19 => "  |  RFU Wireless disabled"
                     _ => ""
                 }
             } else { "" }

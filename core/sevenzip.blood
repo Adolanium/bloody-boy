@@ -1,0 +1,758 @@
+namespace bba.core
+
+// Pure-Blood .7z archive container reader + LZMA1, LZMA2, Copy, and BCJ (x86/ARM) decoders.
+// Supports both plain kHeader and LZMA/LZMA2-compressed kEncodedHeader archives with zero DLLs.
+
+const SZ_MAX_OUT: u64 = 0x0200_0000 // 32 MiB cartridge limit
+
+// ---------------------------------------------------------------------------
+// Shared LZMA1 / LZMA2 state & range decoder
+// ---------------------------------------------------------------------------
+
+const P_IS_MATCH: u64 = 0
+const P_IS_REP: u64 = 192
+const P_IS_REP_G0: u64 = 204
+const P_IS_REP_G1: u64 = 216
+const P_IS_REP_G2: u64 = 228
+const P_IS_REP0_LONG: u64 = 240
+const P_POS_SLOT: u64 = 432
+const P_SPEC_POS: u64 = 688
+const P_ALIGN: u64 = 816
+const P_LEN_CHOICE: u64 = 832
+const P_LEN_CHOICE2: u64 = 833
+const P_LEN_LOW: u64 = 834
+const P_LEN_MID: u64 = 962
+const P_LEN_HIGH: u64 = 1090
+const P_RLEN_CHOICE: u64 = 1346
+const P_RLEN_CHOICE2: u64 = 1347
+const P_RLEN_LOW: u64 = 1348
+const P_RLEN_MID: u64 = 1476
+const P_RLEN_HIGH: u64 = 1604
+const P_LITERAL: u64 = 1860
+
+struct LzmaDec {
+    probs: Vec<u16>
+    lc: u32
+    lp: u32
+    pb: u32
+    state: u32
+    rep0: u32
+    rep1: u32
+    rep2: u32
+    rep3: u32
+    range: u32
+    code: u32
+    in_pos: u64
+    in_end: u64
+    dict_start: u64
+}
+
+@overflow(wrap)
+fn lzma_new() -> LzmaDec {
+    LzmaDec {
+        probs: Vec.new(), lc: 3, lp: 0, pb: 2,
+        state: 0, rep0: 0, rep1: 0, rep2: 0, rep3: 0,
+        range: 0xFFFF_FFFF, code: 0, in_pos: 0, in_end: 0, dict_start: 0,
+    }
+}
+
+@overflow(wrap)
+fn lzma_set_props(mut d: LzmaDec, prop_byte: u32) -> bool {
+    if prop_byte >= 225 { return false }
+    let lc = prop_byte % 9
+    let rem = prop_byte / 9
+    let lp = rem % 5
+    let pb = rem / 5
+    if lc + lp > 12 { return false }
+    d.lc = lc
+    d.lp = lp
+    d.pb = pb
+    let lit_size: u64 = 0x300 << (lc + lp).to_u64()
+    let total = P_LITERAL + lit_size
+    d.probs = Vec.with_capacity(total)
+    let i: u64 = 0
+    while i < total { d.probs.push(1024); i += 1 }
+    true
+}
+
+@overflow(wrap)
+fn lzma_reset_state(mut d: LzmaDec) {
+    d.state = 0
+    d.rep0 = 0
+    d.rep1 = 0
+    d.rep2 = 0
+    d.rep3 = 0
+    let i: u64 = 0
+    while i < d.probs.len() { d.probs[i] = 1024; i += 1 }
+}
+
+@overflow(wrap)
+fn lzma_rd_init(mut d: LzmaDec, src: [u8], pos: u64, end: u64) -> bool {
+    if pos + 5 > end { return false }
+    if src[pos] != 0 { return false }
+    d.range = 0xFFFF_FFFF
+    d.code = (src[pos + 1].to_u32() << 24) | (src[pos + 2].to_u32() << 16) |
+             (src[pos + 3].to_u32() << 8) | src[pos + 4].to_u32()
+    d.in_pos = pos + 5
+    d.in_end = end
+    true
+}
+
+@inline(always)
+@overflow(wrap)
+fn lzma_rd_norm(mut d: LzmaDec, src: [u8]) {
+    if d.range < 0x0100_0000 {
+        d.range = d.range << 8
+        let b: u32 = if d.in_pos < d.in_end { let x = src[d.in_pos].to_u32(); d.in_pos += 1; x } else { 0 }
+        d.code = (d.code << 8) | b
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+fn lzma_bit(mut d: LzmaDec, src: [u8], idx: u64) -> u32 {
+    let p = d.probs[idx].to_u32()
+    let bound = (d.range >> 11) * p
+    if d.code < bound {
+        d.range = bound
+        d.probs[idx] = (p + ((2048 - p) >> 5)).to_u16()
+        lzma_rd_norm(mut d, src)
+        0
+    } else {
+        d.range -= bound
+        d.code -= bound
+        d.probs[idx] = (p - (p >> 5)).to_u16()
+        lzma_rd_norm(mut d, src)
+        1
+    }
+}
+
+@overflow(wrap)
+fn lzma_direct(mut d: LzmaDec, src: [u8], bits: u32) -> u32 {
+    let res: u32 = 0
+    let i: u32 = 0
+    while i < bits {
+        d.range = d.range >> 1
+        res = res << 1
+        if d.code >= d.range {
+            d.code -= d.range
+            res |= 1
+        }
+        lzma_rd_norm(mut d, src)
+        i += 1
+    }
+    res
+}
+
+@overflow(wrap)
+fn lzma_tree(mut d: LzmaDec, src: [u8], base: u64, bits: u32) -> u32 {
+    let m: u32 = 1
+    let i: u32 = 0
+    while i < bits {
+        m = (m << 1) | lzma_bit(mut d, src, base + m.to_u64())
+        i += 1
+    }
+    m - (1 << bits)
+}
+
+@overflow(wrap)
+fn lzma_rev_tree(mut d: LzmaDec, src: [u8], base: u64, bits: u32) -> u32 {
+    let m: u32 = 1
+    let sym: u32 = 0
+    let i: u32 = 0
+    while i < bits {
+        let b = lzma_bit(mut d, src, base + m.to_u64())
+        m = (m << 1) | b
+        sym |= b << i
+        i += 1
+    }
+    sym
+}
+
+@overflow(wrap)
+fn lzma_decode_len(mut d: LzmaDec, src: [u8], is_rep: bool, pos_state: u32) -> u32 {
+    let c0 = if is_rep { P_RLEN_CHOICE } else { P_LEN_CHOICE }
+    let c1 = if is_rep { P_RLEN_CHOICE2 } else { P_LEN_CHOICE2 }
+    let lo = if is_rep { P_RLEN_LOW } else { P_LEN_LOW }
+    let mid = if is_rep { P_RLEN_MID } else { P_LEN_MID }
+    let hi = if is_rep { P_RLEN_HIGH } else { P_LEN_HIGH }
+    if lzma_bit(mut d, src, c0) == 0 {
+        return lzma_tree(mut d, src, lo + (pos_state * 8).to_u64(), 3)
+    }
+    if lzma_bit(mut d, src, c1) == 0 {
+        return 8 + lzma_tree(mut d, src, mid + (pos_state * 8).to_u64(), 3)
+    }
+    16 + lzma_tree(mut d, src, hi, 8)
+}
+
+@overflow(wrap)
+fn lzma_decode_chunk(mut d: LzmaDec, src: [u8], mut out: Vec<u8>, target_len: u64) -> bool {
+    let pos_mask = (1u32 << d.pb) - 1
+    let lp_mask = (1u32 << d.lp) - 1
+    while out.len() < target_len {
+        let dict_pos = (out.len() - d.dict_start).to_u32()
+        let pos_state = dict_pos & pos_mask
+        let im_idx = P_IS_MATCH + ((d.state << 4) + pos_state).to_u64()
+        if lzma_bit(mut d, src, im_idx) == 0 {
+            // Literal
+            let prev: u32 = if out.len() > d.dict_start { out[out.len() - 1].to_u32() } else { 0 }
+            let sub = P_LITERAL + (((dict_pos & lp_mask) << d.lc) + (prev >> (8 - d.lc))).to_u64() * 0x300
+            let sym: u32 = 1
+            if d.state >= 7 {
+                if d.rep0.to_u64() + 1 > out.len() - d.dict_start { return false }
+                let mb = out[out.len() - d.rep0.to_u64() - 1].to_u32()
+                while sym < 0x100 {
+                    let match_bit = (mb >> 7) & 1
+                    mb = (mb << 1) & 0xFF
+                    let bit = lzma_bit(mut d, src, sub + (((1 + match_bit) << 8) + sym).to_u64())
+                    sym = (sym << 1) | bit
+                    if match_bit != bit { break }
+                }
+            }
+            while sym < 0x100 {
+                sym = (sym << 1) | lzma_bit(mut d, src, sub + sym.to_u64())
+            }
+            out.push_byte((sym & 0xFF).to_u8())
+            d.state = if d.state < 4 { 0 } else if d.state < 10 { d.state - 3 } else { d.state - 6 }
+        } else {
+            let mlen: u32 = 0
+            if lzma_bit(mut d, src, P_IS_REP + d.state.to_u64()) == 1 {
+                if lzma_bit(mut d, src, P_IS_REP_G0 + d.state.to_u64()) == 0 {
+                    if lzma_bit(mut d, src, P_IS_REP0_LONG + ((d.state << 4) + pos_state).to_u64()) == 0 {
+                        // ShortRep (1 byte at rep0)
+                        d.state = if d.state < 7 { 9 } else { 11 }
+                        if d.rep0.to_u64() + 1 > out.len() - d.dict_start { return false }
+                        let b = out[out.len() - d.rep0.to_u64() - 1]
+                        out.push_byte(b)
+                        continue
+                    }
+                } else {
+                    let dist: u32 = 0
+                    if lzma_bit(mut d, src, P_IS_REP_G1 + d.state.to_u64()) == 0 {
+                        dist = d.rep1
+                    } else {
+                        if lzma_bit(mut d, src, P_IS_REP_G2 + d.state.to_u64()) == 0 {
+                            dist = d.rep2
+                        } else {
+                            dist = d.rep3
+                            d.rep3 = d.rep2
+                        }
+                        d.rep2 = d.rep1
+                    }
+                    d.rep1 = d.rep0
+                    d.rep0 = dist
+                }
+                mlen = lzma_decode_len(mut d, src, true, pos_state) + 2
+                d.state = if d.state < 7 { 8 } else { 11 }
+            } else {
+                d.rep3 = d.rep2
+                d.rep2 = d.rep1
+                d.rep1 = d.rep0
+                mlen = lzma_decode_len(mut d, src, false, pos_state) + 2
+                d.state = if d.state < 7 { 7 } else { 10 }
+                let lstate: u32 = if mlen - 2 < 4 { mlen - 2 } else { 3 }
+                let pos_slot = lzma_tree(mut d, src, P_POS_SLOT + (lstate * 64).to_u64(), 6)
+                if pos_slot < 4 {
+                    d.rep0 = pos_slot
+                } else {
+                    let num_bits = (pos_slot >> 1) - 1
+                    let base_dist = (2 | (pos_slot & 1)) << num_bits
+                    if pos_slot < 14 {
+                        d.rep0 = base_dist + lzma_rev_tree(mut d, src, P_SPEC_POS + (base_dist - pos_slot).to_u64() - 1, num_bits)
+                    } else {
+                        let hi = lzma_direct(mut d, src, num_bits - 4) << 4
+                        let lo = lzma_rev_tree(mut d, src, P_ALIGN, 4)
+                        d.rep0 = base_dist + hi + lo
+                        if d.rep0 == 0xFFFF_FFFF { return true } // EOS marker
+                    }
+                }
+            }
+            let dist_u64 = d.rep0.to_u64() + 1
+            if dist_u64 > out.len() - d.dict_start { return false }
+            let k: u32 = 0
+            while k < mlen && out.len() < target_len {
+                let b = out[out.len() - dist_u64]
+                out.push_byte(b)
+                k += 1
+            }
+        }
+    }
+    true
+}
+
+/// Decodes a raw LZMA1 stream (5-byte properties + compressed payload) into `unpack_size` bytes.
+@overflow(wrap)
+pub fn lzma1_decode(src: [u8], off: u64, len: u64, prop_byte: u32, unpack_size: u64) -> Option<Vec<u8>> {
+    if unpack_size > SZ_MAX_OUT || off + len > src.len() { return .None }
+    let d = lzma_new()
+    if !lzma_set_props(mut d, prop_byte) { return .None }
+    if !lzma_rd_init(mut d, src, off, off + len) { return .None }
+    let out: Vec<u8> = Vec.with_capacity(if unpack_size < 65536 { unpack_size } else { 65536 })
+    if !lzma_decode_chunk(mut d, src, mut out, unpack_size) { return .None }
+    if out.len() != unpack_size { return .None }
+    .Some(out)
+}
+
+/// Decodes a raw LZMA2 stream into `unpack_size` bytes.
+@overflow(wrap)
+pub fn lzma2_decode(src: [u8], off: u64, len: u64, unpack_size: u64) -> Option<Vec<u8>> {
+    if unpack_size > SZ_MAX_OUT || off + len > src.len() { return .None }
+    let d = lzma_new()
+    let has_props = false
+    let out: Vec<u8> = Vec.with_capacity(if unpack_size < 65536 { unpack_size } else { 65536 })
+    let pos = off
+    let end = off + len
+    while pos < end {
+        let ctrl = src[pos].to_u32()
+        pos += 1
+        if ctrl == 0 { break }
+        if ctrl == 1 || ctrl == 2 {
+            // Uncompressed chunk
+            if pos + 2 > end { return .None }
+            let csz = ((src[pos].to_u64() << 8) | src[pos + 1].to_u64()) + 1
+            pos += 2
+            if pos + csz > end || out.len() + csz > unpack_size { return .None }
+            if ctrl == 1 { d.dict_start = out.len() }
+            let i: u64 = 0
+            while i < csz { out.push_byte(src[pos + i]); i += 1 }
+            pos += csz
+        } else if (ctrl & 0x80) != 0 {
+            if pos + 4 > end { return .None }
+            let usz = ((((ctrl & 0x1F) << 16) | (src[pos].to_u32() << 8) | src[pos + 1].to_u32()) + 1).to_u64()
+            let psz = (((src[pos + 2].to_u32() << 8) | src[pos + 3].to_u32()) + 1).to_u64()
+            pos += 4
+            let mode = (ctrl >> 5) & 3
+            if mode >= 2 {
+                if pos >= end { return .None }
+                let pb = src[pos].to_u32()
+                pos += 1
+                if !lzma_set_props(mut d, pb) { return .None }
+                has_props = true
+            }
+            if !has_props { return .None }
+            if mode == 3 { d.dict_start = out.len() }
+            if mode >= 1 { lzma_reset_state(mut d) }
+            if pos + psz > end || out.len() + usz > unpack_size { return .None }
+            if !lzma_rd_init(mut d, src, pos, pos + psz) { return .None }
+            let target = out.len() + usz
+            if !lzma_decode_chunk(mut d, src, mut out, target) { return .None }
+            pos += psz
+        } else {
+            return .None
+        }
+    }
+    if out.len() != unpack_size { return .None }
+    .Some(out)
+}
+
+@overflow(wrap)
+fn bcj_arm_decode(mut buf: Vec<u8>) {
+    let i: u64 = 0
+    while i + 4 <= buf.len() {
+        if buf[i + 3] == 0xEB {
+            let src = ((buf[i + 2].to_u32() << 16) | (buf[i + 1].to_u32() << 8) | buf[i].to_u32()) << 2
+            let dst = (src - (i.to_u32() + 8)) >> 2
+            buf[i] = (dst & 0xFF).to_u8()
+            buf[i + 1] = ((dst >> 8) & 0xFF).to_u8()
+            buf[i + 2] = ((dst >> 16) & 0xFF).to_u8()
+        }
+        i += 4
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7z container header parser
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+fn sz_read_u64(data: [u8], pos0: u64) -> (bool, u64, u64) {
+    if pos0 >= data.len() { return (false, 0, pos0) }
+    let first = data[pos0].to_u32()
+    let pos = pos0 + 1
+    let mask: u32 = 0x80
+    let val: u64 = 0
+    let i: u32 = 0
+    while i < 8 {
+        if (first & mask) == 0 {
+            let hi = (first & (mask - 1)).to_u64()
+            return (true, val | (hi << (i * 8).to_u64()), pos)
+        }
+        if pos >= data.len() { return (false, 0, pos) }
+        val |= data[pos].to_u64() << (i * 8).to_u64()
+        pos += 1
+        mask = mask >> 1
+        i += 1
+    }
+    (true, val, pos)
+}
+
+@overflow(wrap)
+fn sz_skip_digests(data: [u8], pos0: u64, count: u64) -> (bool, u64) {
+    if pos0 >= data.len() { return (false, pos0) }
+    let all_def = data[pos0]
+    let pos = pos0 + 1
+    let num = count
+    if all_def == 0 {
+        let bits_bytes = (count + 7) >> 3
+        if pos + bits_bytes > data.len() { return (false, pos) }
+        num = 0
+        let i: u64 = 0
+        while i < count {
+            if (data[pos + (i >> 3)].to_u32() & (0x80 >> (i & 7).to_u32())) != 0 { num += 1 }
+            i += 1
+        }
+        pos += bits_bytes
+    }
+    if pos + num * 4 > data.len() { return (false, pos) }
+    (true, pos + num * 4)
+}
+
+struct SzFolder {
+    coder_id: u32       // 0=Copy, 1=LZMA1, 2=LZMA2
+    lzma_prop: u32
+    has_bcj_arm: bool
+    pack_size: u64
+    unpack_size: u64
+    pack_off: u64
+}
+
+struct SzStreams {
+    folders: Vec<SzFolder>
+    sub_counts: Vec<u64>
+    sub_sizes: Vec<u64>
+}
+
+@overflow(wrap)
+fn sz_parse_streams(data: [u8], pos0: u64, pack_base: u64) -> Option<(SzStreams, u64)> {
+    let pos = pos0
+    let pack_pos: u64 = 0
+    let pack_sizes: Vec<u64> = []
+    let folders: Vec<SzFolder> = []
+    let sub_counts: Vec<u64> = []
+    let sub_sizes: Vec<u64> = []
+
+    while pos < data.len() {
+        let id = data[pos]
+        pos += 1
+        if id == 0x00 { break } // kEnd
+        if id == 0x06 {
+            // kPackInfo
+            let r0 = sz_read_u64(data, pos); if !r0.0 { return .None }; pack_pos = r0.1; pos = r0.2
+            let r1 = sz_read_u64(data, pos); if !r1.0 { return .None }; let num_pack = r1.1; pos = r1.2
+            while pos < data.len() {
+                let pid = data[pos]; pos += 1
+                if pid == 0x00 { break }
+                if pid == 0x09 {
+                    let i: u64 = 0
+                    while i < num_pack {
+                        let rs = sz_read_u64(data, pos); if !rs.0 { return .None }
+                        pack_sizes.push(rs.1); pos = rs.2; i += 1
+                    }
+                } else if pid == 0x0A {
+                    let sd = sz_skip_digests(data, pos, num_pack); if !sd.0 { return .None }; pos = sd.1
+                } else {
+                    return .None
+                }
+            }
+        } else if id == 0x07 {
+            // kUnPackInfo
+            let folder_num_coders: Vec<u64> = []
+            while pos < data.len() {
+                let uid = data[pos]; pos += 1
+                if uid == 0x00 { break }
+                if uid == 0x0B {
+                    // kFolder
+                    let rf = sz_read_u64(data, pos); if !rf.0 { return .None }; let nf = rf.1; pos = rf.2
+                    if pos >= data.len() || data[pos] != 0 { return .None } // external=0
+                    pos += 1
+                    let cur_pack_off = pack_base + pack_pos
+                    let pi_idx: u64 = 0
+                    let fi: u64 = 0
+                    while fi < nf {
+                        let rnc = sz_read_u64(data, pos); if !rnc.0 { return .None }; let nc = rnc.1; pos = rnc.2
+                        folder_num_coders.push(nc)
+                        let cid: u32 = 99
+                        let lprop: u32 = 0
+                        let has_arm = false
+                        let total_in: u64 = 0
+                        let total_out: u64 = 0
+                        let ci: u64 = 0
+                        while ci < nc {
+                            if pos >= data.len() { return .None }
+                            let flags = data[pos].to_u32(); pos += 1
+                            let id_sz = (flags & 0x0F).to_u64()
+                            if pos + id_sz > data.len() { return .None }
+                            let id_off = pos
+                            pos += id_sz
+                            let nin: u64 = 1
+                            let nout: u64 = 1
+                            if (flags & 0x10) != 0 {
+                                let ri = sz_read_u64(data, pos); if !ri.0 { return .None }; nin = ri.1; pos = ri.2
+                                let ro = sz_read_u64(data, pos); if !ro.0 { return .None }; nout = ro.1; pos = ro.2
+                            }
+                            total_in += nin; total_out += nout
+                            let props_off: u64 = pos
+                            let props_sz: u64 = 0
+                            if (flags & 0x20) != 0 {
+                                let rp = sz_read_u64(data, pos); if !rp.0 { return .None }; props_sz = rp.1; pos = rp.2
+                                props_off = pos
+                                if pos + props_sz > data.len() { return .None }
+                                pos += props_sz
+                            }
+                            if id_sz == 1 && data[id_off] == 0x00 {
+                                cid = 0 // Copy
+                            } else if id_sz == 3 && data[id_off] == 0x03 && data[id_off + 1] == 0x01 && data[id_off + 2] == 0x01 {
+                                cid = 1 // LZMA1
+                                if props_sz >= 1 { lprop = data[props_off].to_u32() }
+                            } else if id_sz == 1 && data[id_off] == 0x21 {
+                                cid = 2 // LZMA2
+                            } else if id_sz == 4 && data[id_off] == 0x03 && data[id_off + 1] == 0x03 && data[id_off + 2] == 0x05 && data[id_off + 3] == 0x01 {
+                                has_arm = true // BCJ ARM
+                            }
+                            ci += 1
+                        }
+                        // Bind pairs (total_out - 1)
+                        let bp: u64 = 0
+                        while bp + 1 < total_out {
+                            let b1 = sz_read_u64(data, pos); if !b1.0 { return .None }; pos = b1.2
+                            let b2 = sz_read_u64(data, pos); if !b2.0 { return .None }; pos = b2.2
+                            bp += 1
+                        }
+                        let packed_cnt = if total_in > total_out - 1 { total_in - (total_out - 1) } else { 1 }
+                        if packed_cnt > 1 {
+                            let pk: u64 = 0
+                            while pk < packed_cnt {
+                                let rp = sz_read_u64(data, pos); if !rp.0 { return .None }; pos = rp.2
+                                pk += 1
+                            }
+                        }
+                        let psz: u64 = if pi_idx < pack_sizes.len() { pack_sizes[pi_idx] } else { 0 }
+                        folders.push(SzFolder { coder_id: cid, lzma_prop: lprop, has_bcj_arm: has_arm, pack_size: psz, unpack_size: 0, pack_off: cur_pack_off })
+                        cur_pack_off += psz
+                        pi_idx += packed_cnt
+                        fi += 1
+                    }
+                } else if uid == 0x0C {
+                    // kCodersUnPackSize: one size per coder output per folder (use last / max as folder output)
+                    let fi: u64 = 0
+                    while fi < folders.len() {
+                        let nc = folder_num_coders[fi]
+                        let ci: u64 = 0
+                        let last_sz: u64 = 0
+                        while ci < nc {
+                            let ru = sz_read_u64(data, pos); if !ru.0 { return .None }
+                            last_sz = ru.1; pos = ru.2; ci += 1
+                        }
+                        folders[fi].unpack_size = last_sz
+                        fi += 1
+                    }
+                } else if uid == 0x0A {
+                    let sd = sz_skip_digests(data, pos, folders.len()); if !sd.0 { return .None }; pos = sd.1
+                } else {
+                    return .None
+                }
+            }
+        } else if id == 0x08 {
+            // kSubStreamsInfo
+            let fi: u64 = 0
+            while fi < folders.len() { sub_counts.push(1); fi += 1 }
+            while pos < data.len() {
+                let sid = data[pos]; pos += 1
+                if sid == 0x00 { break }
+                if sid == 0x0D {
+                    let i: u64 = 0
+                    while i < folders.len() {
+                        let rc = sz_read_u64(data, pos); if !rc.0 { return .None }
+                        sub_counts[i] = rc.1; pos = rc.2; i += 1
+                    }
+                } else if sid == 0x09 {
+                    let i: u64 = 0
+                    while i < folders.len() {
+                        let cnt = sub_counts[i]
+                        let sum: u64 = 0
+                        let k: u64 = 0
+                        while k + 1 < cnt {
+                            let rs = sz_read_u64(data, pos); if !rs.0 { return .None }
+                            sub_sizes.push(rs.1); sum += rs.1; pos = rs.2; k += 1
+                        }
+                        if cnt > 0 {
+                            let rem = if folders[i].unpack_size >= sum { folders[i].unpack_size - sum } else { 0 }
+                            sub_sizes.push(rem)
+                        }
+                        i += 1
+                    }
+                } else if sid == 0x0A {
+                    let total_subs: u64 = 0
+                    let i: u64 = 0
+                    while i < sub_counts.len() { total_subs += sub_counts[i]; i += 1 }
+                    let sd = sz_skip_digests(data, pos, total_subs); if !sd.0 { return .None }; pos = sd.1
+                } else {
+                    return .None
+                }
+            }
+        } else {
+            return .None
+        }
+    }
+    if sub_counts.len() == 0 {
+        let fi: u64 = 0
+        while fi < folders.len() { sub_counts.push(1); fi += 1 }
+    }
+    if sub_sizes.len() == 0 {
+        let fi: u64 = 0
+        while fi < folders.len() { sub_sizes.push(folders[fi].unpack_size); fi += 1 }
+    }
+    .Some((SzStreams { folders: folders, sub_counts: sub_counts, sub_sizes: sub_sizes }, pos))
+}
+
+@overflow(wrap)
+fn sz_decode_folder(archive: [u8], f: SzFolder) -> Option<Vec<u8>> {
+    if f.pack_off + f.pack_size > archive.len() || f.unpack_size > SZ_MAX_OUT { return .None }
+    let res: Option<Vec<u8>> = if f.coder_id == 0 {
+        let out: Vec<u8> = Vec.with_capacity(f.unpack_size)
+        let i: u64 = 0
+        while i < f.unpack_size && i < f.pack_size { out.push_byte(archive[f.pack_off + i]); i += 1 }
+        .Some(out)
+    } else if f.coder_id == 1 {
+        lzma1_decode(archive, f.pack_off, f.pack_size, f.lzma_prop, f.unpack_size)
+    } else if f.coder_id == 2 {
+        lzma2_decode(archive, f.pack_off, f.pack_size, f.unpack_size)
+    } else {
+        .None
+    }
+    let .Some(buf) = res else { return .None }
+    if f.has_bcj_arm { bcj_arm_decode(mut buf) }
+    .Some(buf)
+}
+
+@overflow(wrap)
+fn sz_is_cart_name(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    std.text.ends_with(low, ".gba") || std.text.ends_with(low, ".agb") ||
+    std.text.ends_with(low, ".gbc") || std.text.ends_with(low, ".gb") ||
+    std.text.ends_with(low, ".sgb") || std.text.ends_with(low, ".bin")
+}
+
+/// Extracts the first supported GB/GBC/GBA cartridge image from a `.7z` archive.
+@overflow(wrap)
+pub fn sevenzip_extract_cartridge(archive: [u8]) -> Option<(str, Vec<u8>)> {
+    if archive.len() < 32 { return .None }
+    // Signature: 37 7A BC AF 27 1C
+    if archive[0] != 0x37 || archive[1] != 0x7A || archive[2] != 0xBC ||
+       archive[3] != 0xAF || archive[4] != 0x27 || archive[5] != 0x1C { return .None }
+    let start_crc = slice_u32le(archive, 8)
+    let hdr_slice: Vec<u8> = Vec.with_capacity(20)
+    let hi: u64 = 0
+    while hi < 20 { hdr_slice.push_byte(archive[12 + hi]); hi += 1 }
+    if crc32_bytes(hdr_slice) != start_crc { return .None }
+
+    let next_off = slice_u32le(archive, 12).to_u64() | (slice_u32le(archive, 16).to_u64() << 32)
+    let next_sz = slice_u32le(archive, 20).to_u64() | (slice_u32le(archive, 24).to_u64() << 32)
+    let next_crc = slice_u32le(archive, 28)
+    let h_start = 32 + next_off
+    if h_start + next_sz > archive.len() || next_sz == 0 { return .None }
+
+    let hdr: Vec<u8> = Vec.with_capacity(next_sz)
+    let i: u64 = 0
+    while i < next_sz { hdr.push_byte(archive[h_start + i]); i += 1 }
+    if crc32_bytes(hdr) != next_crc { return .None }
+
+    // If kEncodedHeader (0x17), decode the compressed metadata header first!
+    if hdr[0] == 0x17 {
+        let .Some(enc) = sz_parse_streams(hdr, 1, 32) else { return .None }
+        if enc.0.folders.len() == 0 { return .None }
+        let .Some(decoded_hdr) = sz_decode_folder(archive, enc.0.folders[0]) else { return .None }
+        hdr = decoded_hdr
+    }
+    if hdr.len() < 2 || hdr[0] != 0x01 { return .None } // kHeader
+
+    let pos: u64 = 1
+    let streams = SzStreams { folders: Vec.new(), sub_counts: Vec.new(), sub_sizes: Vec.new() }
+    let names: Vec<str> = []
+    let empty_flags: Vec<u8> = []
+    let num_files: u64 = 0
+
+    while pos < hdr.len() {
+        let id = hdr[pos]; pos += 1
+        if id == 0x00 { break }
+        if id == 0x04 {
+            let .Some(st) = sz_parse_streams(hdr, pos, 32) else { return .None }
+            streams = st.0
+            pos = st.1
+        } else if id == 0x05 {
+            // kFilesInfo
+            let rnf = sz_read_u64(hdr, pos); if !rnf.0 { return .None }; num_files = rnf.1; pos = rnf.2
+            while pos < hdr.len() {
+                let pid = hdr[pos]; pos += 1
+                if pid == 0x00 { break }
+                let rsz = sz_read_u64(hdr, pos); if !rsz.0 { return .None }; let psz = rsz.1; pos = rsz.2
+                if pos + psz > hdr.len() { return .None }
+                let p_end = pos + psz
+                if pid == 0x0E {
+                    // kEmptyStream bitset
+                    let fi: u64 = 0
+                    while fi < num_files {
+                        let bit = if pos + (fi >> 3) < p_end {
+                            (hdr[pos + (fi >> 3)].to_u32() >> (7 - (fi & 7).to_u32())) & 1
+                        } else { 0 }
+                        empty_flags.push_byte(bit.to_u8())
+                        fi += 1
+                    }
+                } else if pid == 0x11 && psz >= 1 && hdr[pos] == 0 {
+                    // kName (UTF-16LE null-terminated sequence)
+                    let np = pos + 1
+                    let fi: u64 = 0
+                    while fi < num_files && np + 2 <= p_end {
+                        let units: Vec<u16> = []
+                        while np + 2 <= p_end {
+                            let ch = hdr[np].to_u16() | (hdr[np + 1].to_u16() << 8)
+                            np += 2
+                            if ch == 0 { break }
+                            units.push(ch)
+                        }
+                        names.push(std.sys.utf16_to_utf8(units) ?? "")
+                        fi += 1
+                    }
+                }
+                pos = p_end
+            }
+        } else {
+            return .None
+        }
+    }
+
+    // Match each non-empty file to its stream index and extract the first supported cartridge.
+    let stream_idx: u64 = 0
+    let fi: u64 = 0
+    while fi < num_files {
+        let is_empty = fi < empty_flags.len() && empty_flags[fi] != 0
+        if !is_empty {
+            let fname = if fi < names.len() { names[fi].clone() } else { "rom.gba" }
+            if sz_is_cart_name(fname) && stream_idx < streams.sub_sizes.len() {
+                // Find containing folder & offset inside folder.
+                let f_idx: u64 = 0
+                let cur_s: u64 = 0
+                while f_idx < streams.folders.len() {
+                    let cnt = streams.sub_counts[f_idx]
+                    if stream_idx < cur_s + cnt {
+                        let .Some(fbuf) = sz_decode_folder(archive, streams.folders[f_idx]) else { return .None }
+                        let off_in: u64 = 0
+                        let k = cur_s
+                        while k < stream_idx { off_in += streams.sub_sizes[k]; k += 1 }
+                        let sz = streams.sub_sizes[stream_idx]
+                        if off_in + sz > fbuf.len() { return .None }
+                        let rom: Vec<u8> = Vec.with_capacity(sz)
+                        let bi: u64 = 0
+                        while bi < sz { rom.push_byte(fbuf[off_in + bi]); bi += 1 }
+                        return .Some((fname, rom))
+                    }
+                    cur_s += cnt
+                    f_idx += 1
+                }
+            }
+            stream_idx += 1
+        }
+        fi += 1
+    }
+    .None
+}

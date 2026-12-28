@@ -94,6 +94,13 @@ pub fn gb_serial_write_sc(g: Gba, v: u32) needs { std.Unsafe } {
     }
     if (val & 0x01) != 0 {
         // Master (internal clock) transfer.
+        if gb_printer_enabled(g) {
+            let rx = gb_printer_transfer(g, gb_io(g, 1))
+            gb_set_io(g, 1, rx)
+            gb_set_io(g, 2, val & 0x7F)
+            gb_irq(g, 8)
+            return
+        }
         if sc_get(g, SIO_CONNECTED) == 0 {
             gb_set_io(g, 1, 0xFF)
             gb_set_io(g, 2, val & 0x7F)
@@ -196,6 +203,14 @@ pub fn sio_gba_write16(g: Gba, off: u32, value: u32) needs { std.Unsafe } {
     // Normal mode (0 = 8-bit, 1 = 32-bit).
     let is32 = mode == 1
     if (v & 0x80) != 0 && (v & 0x01) != 0 {
+        if is32 && rfu_enabled(g) {
+            let tx = io_r32(g, R_SIOMULTI0.to_u64())
+            let rx = rfu_transfer32(g, tx)
+            io_w32raw(g, R_SIOMULTI0.to_u64(), rx)
+            io_w16(g, R_SIOCNT.to_u64(), v & ~0x80)
+            if (v & 0x4000) != 0 { irq_raise(g, 7) }
+            return
+        }
         if sc_get(g, SIO_CONNECTED) == 0 {
             if is32 {
                 io_w32raw(g, R_SIOMULTI0.to_u64(), 0xFFFF_FFFF)

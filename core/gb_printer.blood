@@ -1,0 +1,245 @@
+namespace bba.core
+
+// Virtual Game Boy Printer over GB/GBC serial port (SB/SC).
+// Implements the 0x88 0x33 packet protocol (INIT, DATA with optional RLE, PRINT, INQUIRY),
+// accumulates 160px-wide 2bpp tile strips, and encodes finished prints as standard PNG bytes.
+//
+// Scratch region: SC_PRINTER (0x90000..0x9FFFF, 64 KiB)
+//   +0x0000..0x003F: protocol state scalars
+//   +0x0040..0x02FF: packet payload scratch (up to 640 bytes)
+//   +0x0300..0x32FF: strip tile buffer (up to 12288 bytes = 160x304 pixels!)
+//   +0x4000..0xFFFF: temporary ARGB render buffer (160x304 max; clipped to 160x192 = 122 KiB -> use Vec!)
+
+pub const SC_PRINTER: u64 = 0x90000
+const PRN_ENABLED: u64 = SC_PRINTER + 0
+const PRN_STATE: u64 = SC_PRINTER + 4     // 0=sync0 1=sync1 2=cmd 3=comp 4=lenlo 5=lenhi 6=data 7=chklo 8=chkhi 9=ack 10=status
+const PRN_CMD: u64 = SC_PRINTER + 8
+const PRN_COMP: u64 = SC_PRINTER + 12
+const PRN_LEN: u64 = SC_PRINTER + 16
+const PRN_POS: u64 = SC_PRINTER + 20
+const PRN_CHK_CALC: u64 = SC_PRINTER + 24
+const PRN_CHK_RX: u64 = SC_PRINTER + 28
+const PRN_STATUS: u64 = SC_PRINTER + 32
+const PRN_STRIP_LEN: u64 = SC_PRINTER + 36
+const PRN_READY: u64 = SC_PRINTER + 40    // 1 when a PRINT command completed and PNG is ready to read
+const PRN_PALETTE: u64 = SC_PRINTER + 44
+const PRN_PKT: u64 = SC_PRINTER + 0x0040
+const PRN_STRIP: u64 = SC_PRINTER + 0x0300
+const PRN_MAX_STRIP: u32 = 12288          // 384 rows of 160px @ 2bpp
+
+pub fn gb_printer_set_enabled(g: Gba, on: bool) needs { std.Unsafe } {
+    sc_set(g, PRN_ENABLED, if on { 1 } else { 0 })
+    if on {
+        sc_set(g, PRN_STATE, 0)
+        sc_set(g, PRN_STATUS, 0)
+        sc_set(g, PRN_STRIP_LEN, 0)
+        sc_set(g, PRN_READY, 0)
+        sc_set(g, PRN_PALETTE, 0xE4)
+    }
+}
+
+pub fn gb_printer_enabled(g: Gba) -> bool needs { std.Unsafe } {
+    sc_get(g, PRN_ENABLED) != 0
+}
+
+pub fn gb_printer_has_output(g: Gba) -> bool needs { std.Unsafe } {
+    sc_get(g, PRN_READY) != 0 && sc_get(g, PRN_STRIP_LEN) >= 320
+}
+
+@overflow(wrap)
+fn prn_append_tile_byte(g: Gba, b: u8) needs { std.Unsafe } {
+    let n = sc_get(g, PRN_STRIP_LEN)
+    if n < PRN_MAX_STRIP {
+        g.scratch.write_at(PRN_STRIP + n.to_u64(), b)
+        sc_set(g, PRN_STRIP_LEN, n + 1)
+    }
+}
+
+@overflow(wrap)
+fn prn_finish_packet(g: Gba) needs { std.Unsafe } {
+    let calc = sc_get(g, PRN_CHK_CALC) & 0xFFFF
+    let rx = sc_get(g, PRN_CHK_RX) & 0xFFFF
+    if calc != rx {
+        sc_set(g, PRN_STATUS, 0x01) // checksum error
+        return
+    }
+    let cmd = sc_get(g, PRN_CMD)
+    let len = sc_get(g, PRN_LEN)
+    let comp = sc_get(g, PRN_COMP) != 0
+    if cmd == 0x01 {
+        // INIT
+        sc_set(g, PRN_STRIP_LEN, 0)
+        sc_set(g, PRN_STATUS, 0)
+        sc_set(g, PRN_READY, 0)
+    } else if cmd == 0x04 {
+        // DATA
+        if len > 0 {
+            if !comp {
+                let i: u32 = 0
+                while i < len && i < 640 {
+                    prn_append_tile_byte(g, g.scratch.read_at(PRN_PKT + i.to_u64()))
+                    i += 1
+                }
+            } else {
+                // Game Boy Printer RLE decompression
+                let i: u32 = 0
+                while i < len && i < 640 {
+                    let hdr = g.scratch.read_at(PRN_PKT + i.to_u64()).to_u32()
+                    i += 1
+                    if (hdr & 0x80) != 0 {
+                        let run = (hdr & 0x7F) + 2
+                        if i < len && i < 640 {
+                            let val = g.scratch.read_at(PRN_PKT + i.to_u64())
+                            i += 1
+                            let k: u32 = 0
+                            while k < run { prn_append_tile_byte(g, val); k += 1 }
+                        }
+                    } else {
+                        let run = (hdr & 0x7F) + 1
+                        let k: u32 = 0
+                        while k < run && i < len && i < 640 {
+                            prn_append_tile_byte(g, g.scratch.read_at(PRN_PKT + i.to_u64()))
+                            i += 1
+                            k += 1
+                        }
+                    }
+                }
+            }
+            sc_set(g, PRN_STATUS, 0x08) // image data present
+        }
+    } else if cmd == 0x02 {
+        // PRINT
+        let pal: u32 = if len >= 3 { g.scratch.read_at(PRN_PKT + 2).to_u32() } else { 0xE4 }
+        sc_set(g, PRN_PALETTE, if pal == 0 { 0xE4 } else { pal })
+        sc_set(g, PRN_STATUS, 0x06) // printed / ready
+        if sc_get(g, PRN_STRIP_LEN) >= 320 {
+            sc_set(g, PRN_READY, 1)
+        }
+    } else if cmd == 0x0F {
+        // INQUIRY: clear busy bit after reporting
+        let st = sc_get(g, PRN_STATUS)
+        if (st & 0x02) != 0 { sc_set(g, PRN_STATUS, st & ~0x02) }
+    }
+}
+
+/// Processes one byte transmitted from the GB to the virtual Game Boy Printer and returns the response byte.
+@overflow(wrap)
+pub fn gb_printer_transfer(g: Gba, tx: u32) -> u32 needs { std.Unsafe } {
+    let b = tx & 0xFF
+    let st = sc_get(g, PRN_STATE)
+    if st == 0 {
+        if b == 0x88 { sc_set(g, PRN_STATE, 1) }
+        return 0x00
+    }
+    if st == 1 {
+        if b == 0x33 {
+            sc_set(g, PRN_STATE, 2)
+            sc_set(g, PRN_CHK_CALC, 0)
+        } else {
+            sc_set(g, PRN_STATE, if b == 0x88 { 1 } else { 0 })
+        }
+        return 0x00
+    }
+    if st == 2 {
+        sc_set(g, PRN_CMD, b)
+        sc_set(g, PRN_CHK_CALC, sc_get(g, PRN_CHK_CALC) + b)
+        sc_set(g, PRN_STATE, 3)
+        return 0x00
+    }
+    if st == 3 {
+        sc_set(g, PRN_COMP, b)
+        sc_set(g, PRN_CHK_CALC, sc_get(g, PRN_CHK_CALC) + b)
+        sc_set(g, PRN_STATE, 4)
+        return 0x00
+    }
+    if st == 4 {
+        sc_set(g, PRN_LEN, b)
+        sc_set(g, PRN_CHK_CALC, sc_get(g, PRN_CHK_CALC) + b)
+        sc_set(g, PRN_STATE, 5)
+        return 0x00
+    }
+    if st == 5 {
+        let len = sc_get(g, PRN_LEN) | (b << 8)
+        sc_set(g, PRN_LEN, len)
+        sc_set(g, PRN_CHK_CALC, sc_get(g, PRN_CHK_CALC) + b)
+        sc_set(g, PRN_POS, 0)
+        sc_set(g, PRN_STATE, if len > 0 { 6 } else { 7 })
+        return 0x00
+    }
+    if st == 6 {
+        let pos = sc_get(g, PRN_POS)
+        if pos < 640 { g.scratch.write_at(PRN_PKT + pos.to_u64(), b.to_u8()) }
+        sc_set(g, PRN_CHK_CALC, sc_get(g, PRN_CHK_CALC) + b)
+        let npos = pos + 1
+        sc_set(g, PRN_POS, npos)
+        if npos >= sc_get(g, PRN_LEN) { sc_set(g, PRN_STATE, 7) }
+        return 0x00
+    }
+    if st == 7 {
+        sc_set(g, PRN_CHK_RX, b)
+        sc_set(g, PRN_STATE, 8)
+        return 0x00
+    }
+    if st == 8 {
+        sc_set(g, PRN_CHK_RX, sc_get(g, PRN_CHK_RX) | (b << 8))
+        prn_finish_packet(g)
+        sc_set(g, PRN_STATE, 9)
+        return 0x00
+    }
+    if st == 9 {
+        sc_set(g, PRN_STATE, 10)
+        return 0x81 // Printer alive magic byte
+    }
+    sc_set(g, PRN_STATE, 0)
+    sc_get(g, PRN_STATUS) & 0xFF
+}
+
+/// Renders the finished Game Boy Printer strip into a standard PNG byte stream and clears the ready flag.
+@overflow(wrap)
+pub fn gb_printer_take_png(g: Gba) -> Vec<u8> needs { Mem, std.Unsafe } {
+    let total = sc_get(g, PRN_STRIP_LEN)
+    sc_set(g, PRN_READY, 0)
+    let tile_rows = total / 320 // 20 tiles x 16 bytes = 320 bytes per 8-pixel row
+    if tile_rows == 0 { return Vec.new() }
+    let w: u32 = 160
+    let h: u32 = tile_rows * 8
+    let bytes = (w * h * 4).to_u64()
+    let buf = Mem.reserve(0, bytes, 0x3000, 0x04)
+    if buf == 0 { return Vec.new() }
+    let px = std.ffi.MutPtr.from_raw<u32>(buf)
+    let pal = sc_get(g, PRN_PALETTE)
+    let tr: u32 = 0
+    while tr < tile_rows {
+        let tc: u32 = 0
+        while tc < 20 {
+            let tbase = PRN_STRIP + ((tr * 20 + tc) * 16).to_u64()
+            let py: u32 = 0
+            while py < 8 {
+                let lo = g.scratch.read_at(tbase + (py * 2).to_u64()).to_u32()
+                let hi = g.scratch.read_at(tbase + (py * 2 + 1).to_u64()).to_u32()
+                let y = tr * 8 + py
+                let col: u32 = 0
+                while col < 8 {
+                    let bit = 7 - col
+                    let idx = ((lo >> bit) & 1) | (((hi >> bit) & 1) << 1)
+                    let shade = (pal >> (idx * 2)) & 3
+                    let rgb: u32 = match shade {
+                        0 => 0xFFF8F8F4
+                        1 => 0xFFB0B0A8
+                        2 => 0xFF585850
+                        _ => 0xFF141414
+                    }
+                    px.write_at((y * w + tc * 8 + col).to_u64(), rgb)
+                    col += 1
+                }
+                py += 1
+            }
+            tc += 1
+        }
+        tr += 1
+    }
+    let png = encode_png_bgra(px, w, h)
+    let _ = Mem.release(buf, 0, 0x8000)
+    sc_set(g, PRN_STRIP_LEN, 0)
+    png
+}

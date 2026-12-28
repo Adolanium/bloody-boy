@@ -60,6 +60,11 @@ fn run_cli() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, bba.
         std.sys.Stdio.eprintln("Unsupported or invalid cartridge: $path")
         return
     }
+    let bi = find_arg(args, "--bios")
+    if bi != 0xFFFF_FFFF_FFFF_FFFF && bi + 1 < args.len() {
+        let bb = std.sys.Fs.read(args[bi + 1]) ?? Vec.new()
+        let _ = bba.core.load_bios_rom(g, bb)
+    }
     let si = find_arg(args, "--save-in")
     if si != 0xFFFF_FFFF_FFFF_FFFF && si + 1 < args.len() {
         let sb = std.sys.Fs.read(args[si + 1]) ?? Vec.new()

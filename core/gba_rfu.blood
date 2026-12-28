@@ -1,0 +1,278 @@
+namespace bba.core
+
+// Nintendo AGB-015 GBA Wireless Adapter (RFU) emulation over SIO Normal 32-bit mode.
+// Handles the 0x9966xxxx command / 0x8000xxxx response protocol, host broadcast beacons,
+// child search/connect handshake, and bidirectional wireless data frames bridged over TCP LinkCable.
+//
+// Scratch region: SC_RFU (0x98000..0x99FFF, 8 KiB)
+pub const SC_RFU: u64 = 0x98000
+const RFU_ON: u64 = SC_RFU + 0
+const RFU_STATE: u64 = SC_RFU + 4       // 0=idle/recv-cmd, 1=recv-args, 2=send-resp
+const RFU_CMD: u64 = SC_RFU + 8
+const RFU_ARG_LEN: u64 = SC_RFU + 12
+const RFU_ARG_POS: u64 = SC_RFU + 16
+const RFU_RESP_LEN: u64 = SC_RFU + 20
+const RFU_RESP_POS: u64 = SC_RFU + 24
+const RFU_HOSTING: u64 = SC_RFU + 28
+const RFU_CONNECTED: u64 = SC_RFU + 32
+const RFU_LOCAL_ID: u64 = SC_RFU + 36
+const RFU_PEER_ID: u64 = SC_RFU + 40
+const RFU_HAS_PEER: u64 = SC_RFU + 44
+const RFU_TX_DIRTY: u64 = SC_RFU + 48   // 1 when outgoing wireless data awaits transport flush
+const RFU_TX_LEN: u64 = SC_RFU + 52     // outgoing words (0..24)
+const RFU_RX_LEN: u64 = SC_RFU + 56     // incoming words waiting for RECV_DATA (0..24)
+const RFU_BCAST_DIRTY: u64 = SC_RFU + 60
+const RFU_ARGS: u64 = SC_RFU + 0x100    // 32 x u32 command arguments
+const RFU_RESP: u64 = SC_RFU + 0x200    // 32 x u32 response words
+const RFU_OWN_BCAST: u64 = SC_RFU + 0x300  // 6 x u32 own broadcast beacon (24 bytes)
+const RFU_PEER_BCAST: u64 = SC_RFU + 0x340 // 6 x u32 peer broadcast beacon (24 bytes)
+const RFU_TX_DATA: u64 = SC_RFU + 0x380    // 24 x u32 outgoing payload
+const RFU_RX_DATA: u64 = SC_RFU + 0x400    // 24 x u32 incoming payload
+
+@overflow(wrap)
+pub fn rfu_set_enabled(g: Gba, on: bool) needs { std.Unsafe } {
+    let i: u64 = 0
+    while i < 0x500 { g.scratch.write_at(SC_RFU + i, 0); i += 1 }
+    sc_set(g, RFU_ON, if on { 1 } else { 0 })
+    sc_set(g, RFU_LOCAL_ID, 0x1234)
+}
+
+pub fn rfu_enabled(g: Gba) -> bool needs { std.Unsafe } {
+    g.system == 0 && sc_get(g, RFU_ON) != 0
+}
+
+@overflow(wrap)
+fn rfu_push_resp(g: Gba, w: u32) needs { std.Unsafe } {
+    let n = sc_get(g, RFU_RESP_LEN)
+    if n < 32 {
+        put32(g.scratch, RFU_RESP + (n * 4).to_u64(), w)
+        sc_set(g, RFU_RESP_LEN, n + 1)
+    }
+}
+
+@overflow(wrap)
+fn rfu_begin_resp(g: Gba, cmd: u32, count: u32) needs { std.Unsafe } {
+    sc_set(g, RFU_RESP_LEN, 0)
+    sc_set(g, RFU_RESP_POS, 0)
+    // Header word: 0x99660000 | (count << 8) | (cmd | 0x80)
+    rfu_push_resp(g, 0x9966_0000 | ((count & 0xFF) << 8) | ((cmd & 0x7F) | 0x80))
+}
+
+@overflow(wrap)
+fn rfu_exec_cmd(g: Gba) needs { std.Unsafe } {
+    let cmd = sc_get(g, RFU_CMD)
+    let alen = sc_get(g, RFU_ARG_LEN)
+    if cmd == 0x10 || cmd == 0x3D {
+        // RESET / WAKE_UP
+        sc_set(g, RFU_HOSTING, 0)
+        sc_set(g, RFU_CONNECTED, 0)
+        sc_set(g, RFU_RX_LEN, 0)
+        rfu_begin_resp(g, cmd, 0)
+    } else if cmd == 0x11 || cmd == 0x13 {
+        // LINK_STATUS / GET_SYSTEM_STATUS
+        let pid = sc_get(g, SIO_PLAYER_ID)
+        let id = 0x1234 + pid
+        sc_set(g, RFU_LOCAL_ID, id)
+        rfu_begin_resp(g, cmd, 1)
+        rfu_push_resp(g, id)
+    } else if cmd == 0x14 {
+        // GET_SLOT_STATUS: 0 if connected, or idle status
+        rfu_begin_resp(g, cmd, 1)
+        rfu_push_resp(g, if sc_get(g, RFU_CONNECTED) != 0 { 0x0000_0001 } else { 0 })
+    } else if cmd == 0x16 {
+        // SET_BROADCAST_DATA (up to 6 words)
+        let i: u32 = 0
+        while i < 6 {
+            let w = if i < alen { le32(g.scratch, RFU_ARGS + (i * 4).to_u64()) } else { 0 }
+            put32(g.scratch, RFU_OWN_BCAST + (i * 4).to_u64(), w)
+            i += 1
+        }
+        sc_set(g, RFU_BCAST_DIRTY, 1)
+        rfu_begin_resp(g, cmd, 0)
+    } else if cmd == 0x17 {
+        // SET_CONFIG
+        rfu_begin_resp(g, cmd, 0)
+    } else if cmd == 0x19 {
+        // START_HOST
+        sc_set(g, RFU_HOSTING, 1)
+        sc_set(g, RFU_BCAST_DIRTY, 1)
+        rfu_begin_resp(g, cmd, 0)
+    } else if cmd == 0x1A {
+        // POLL_HOST: return connected child slot ID if a peer is linked
+        if sc_get(g, RFU_HAS_PEER) != 0 {
+            sc_set(g, RFU_CONNECTED, 1)
+            rfu_begin_resp(g, cmd, 1)
+            rfu_push_resp(g, (sc_get(g, RFU_PEER_ID) & 0xFFFF) | 0x0001_0000)
+        } else {
+            rfu_begin_resp(g, cmd, 0)
+        }
+    } else if cmd == 0x1B || cmd == 0x1E || cmd == 0x30 {
+        // END_HOST / END_SEARCH / DISCONNECT
+        if cmd == 0x30 { sc_set(g, RFU_CONNECTED, 0) }
+        rfu_begin_resp(g, cmd, 0)
+    } else if cmd == 0x1C {
+        // START_SEARCH
+        rfu_begin_resp(g, cmd, 0)
+    } else if cmd == 0x1D {
+        // POLL_SEARCH: return peer host ID + 6-word broadcast beacon if discovered
+        if sc_get(g, RFU_HAS_PEER) != 0 {
+            rfu_begin_resp(g, cmd, 7)
+            rfu_push_resp(g, sc_get(g, RFU_PEER_ID) & 0xFFFF)
+            let i: u32 = 0
+            while i < 6 {
+                rfu_push_resp(g, le32(g.scratch, RFU_PEER_BCAST + (i * 4).to_u64()))
+                i += 1
+            }
+        } else {
+            rfu_begin_resp(g, cmd, 0)
+        }
+    } else if cmd == 0x1F {
+        // START_CONNECT
+        if sc_get(g, RFU_HAS_PEER) != 0 { sc_set(g, RFU_CONNECTED, 1) }
+        rfu_begin_resp(g, cmd, 0)
+    } else if cmd == 0x20 || cmd == 0x21 {
+        // POLL_CONNECT / END_CONNECT
+        rfu_begin_resp(g, cmd, 1)
+        rfu_push_resp(g, if sc_get(g, RFU_CONNECTED) != 0 { (sc_get(g, RFU_PEER_ID) & 0xFFFF) | 0x0001_0000 } else { 0 })
+    } else if cmd == 0x24 || cmd == 0x25 {
+        // SEND_DATA / SEND_DATA_AND_WAIT
+        let cnt = if alen > 24 { 24 } else { alen }
+        let i: u32 = 0
+        while i < cnt {
+            put32(g.scratch, RFU_TX_DATA + (i * 4).to_u64(), le32(g.scratch, RFU_ARGS + (i * 4).to_u64()))
+            i += 1
+        }
+        sc_set(g, RFU_TX_LEN, cnt)
+        sc_set(g, RFU_TX_DIRTY, 1)
+        rfu_begin_resp(g, cmd, 0)
+    } else if cmd == 0x26 || cmd == 0x27 {
+        // RECV_DATA / WAIT_RECV
+        let cnt = sc_get(g, RFU_RX_LEN)
+        rfu_begin_resp(g, cmd, cnt)
+        let i: u32 = 0
+        while i < cnt && i < 24 {
+            rfu_push_resp(g, le32(g.scratch, RFU_RX_DATA + (i * 4).to_u64()))
+            i += 1
+        }
+        sc_set(g, RFU_RX_LEN, 0)
+    } else {
+        // Acknowledge any auxiliary RFU setup command cleanly
+        rfu_begin_resp(g, cmd, 0)
+    }
+    sc_set(g, RFU_STATE, 2)
+}
+
+/// Handles one 32-bit Normal SIO transfer with the GBA Wireless Adapter and returns the 32-bit reply.
+@overflow(wrap)
+pub fn rfu_transfer32(g: Gba, tx: u32) -> u32 needs { std.Unsafe } {
+    let st = sc_get(g, RFU_STATE)
+    if st == 2 {
+        let pos = sc_get(g, RFU_RESP_POS)
+        let len = sc_get(g, RFU_RESP_LEN)
+        if pos < len {
+            let out = le32(g.scratch, RFU_RESP + (pos * 4).to_u64())
+            sc_set(g, RFU_RESP_POS, pos + 1)
+            if pos + 1 >= len { sc_set(g, RFU_STATE, 0) }
+            return out
+        }
+        sc_set(g, RFU_STATE, 0)
+    }
+    if st == 1 {
+        let pos = sc_get(g, RFU_ARG_POS)
+        let alen = sc_get(g, RFU_ARG_LEN)
+        if pos < 32 { put32(g.scratch, RFU_ARGS + (pos * 4).to_u64(), tx) }
+        let npos = pos + 1
+        sc_set(g, RFU_ARG_POS, npos)
+        if npos >= alen { rfu_exec_cmd(g) }
+        return 0x8000_0000
+    }
+    // Idle: expect 0x9966LLCC command header (or 0xB0BB8001 adapter detection magic!)
+    if tx == 0xB0BB_8001 || tx == 0x494E_4B4E {
+        return 0xB0BB_8001
+    }
+    if (tx >> 16) == 0x9966 {
+        let cmd = tx & 0xFF
+        let alen = (tx >> 8) & 0xFF
+        sc_set(g, RFU_CMD, cmd)
+        sc_set(g, RFU_ARG_LEN, alen)
+        sc_set(g, RFU_ARG_POS, 0)
+        if alen == 0 {
+            rfu_exec_cmd(g)
+        } else {
+            sc_set(g, RFU_STATE, 1)
+        }
+        return 0x8000_0000
+    }
+    0x8000_0000
+}
+
+/// Directly links two in-memory RFU adapters (syncs beacons and pending wireless frames; used by tests).
+@overflow(wrap)
+pub fn rfu_link_pair(a: Gba, b: Gba) needs { std.Unsafe } {
+    if !rfu_enabled(a) || !rfu_enabled(b) { return }
+    sc_set(a, RFU_HAS_PEER, 1)
+    sc_set(b, RFU_HAS_PEER, 1)
+    sc_set(a, RFU_PEER_ID, sc_get(b, RFU_LOCAL_ID))
+    sc_set(b, RFU_PEER_ID, sc_get(a, RFU_LOCAL_ID))
+    let i: u32 = 0
+    while i < 6 {
+        put32(a.scratch, RFU_PEER_BCAST + (i * 4).to_u64(), le32(b.scratch, RFU_OWN_BCAST + (i * 4).to_u64()))
+        put32(b.scratch, RFU_PEER_BCAST + (i * 4).to_u64(), le32(a.scratch, RFU_OWN_BCAST + (i * 4).to_u64()))
+        i += 1
+    }
+    if sc_get(a, RFU_TX_DIRTY) != 0 {
+        let n = sc_get(a, RFU_TX_LEN)
+        let k: u32 = 0
+        while k < n && k < 24 {
+            put32(b.scratch, RFU_RX_DATA + (k * 4).to_u64(), le32(a.scratch, RFU_TX_DATA + (k * 4).to_u64()))
+            k += 1
+        }
+        sc_set(b, RFU_RX_LEN, n)
+        sc_set(a, RFU_TX_DIRTY, 0)
+    }
+    if sc_get(b, RFU_TX_DIRTY) != 0 {
+        let n = sc_get(b, RFU_TX_LEN)
+        let k: u32 = 0
+        while k < n && k < 24 {
+            put32(a.scratch, RFU_RX_DATA + (k * 4).to_u64(), le32(b.scratch, RFU_TX_DATA + (k * 4).to_u64()))
+            k += 1
+        }
+        sc_set(a, RFU_RX_LEN, n)
+        sc_set(b, RFU_TX_DIRTY, 0)
+    }
+}
+
+/// Exports pending RFU beacon or data words for TCP relay.
+@overflow(wrap)
+pub fn rfu_poll_outgoing(g: Gba) -> (u32, u32, u32, u32, u32) needs { std.Unsafe } {
+    if !rfu_enabled(g) { return (0, 0, 0, 0, 0) }
+    if sc_get(g, RFU_TX_DIRTY) != 0 {
+        let n = sc_get(g, RFU_TX_LEN)
+        sc_set(g, RFU_TX_DIRTY, 0)
+        return (2, n, le32(g.scratch, RFU_TX_DATA), le32(g.scratch, RFU_TX_DATA + 4), le32(g.scratch, RFU_TX_DATA + 8))
+    }
+    if sc_get(g, RFU_BCAST_DIRTY) != 0 {
+        sc_set(g, RFU_BCAST_DIRTY, 0)
+        return (1, sc_get(g, RFU_LOCAL_ID), le32(g.scratch, RFU_OWN_BCAST), le32(g.scratch, RFU_OWN_BCAST + 4), le32(g.scratch, RFU_OWN_BCAST + 8))
+    }
+    (0, 0, 0, 0, 0)
+}
+
+/// Applies an incoming RFU beacon or data packet received over TCP LinkCable.
+@overflow(wrap)
+pub fn rfu_apply_incoming(g: Gba, kind: u32, meta: u32, w0: u32, w1: u32, w2: u32) needs { std.Unsafe } {
+    if !rfu_enabled(g) { return }
+    sc_set(g, RFU_HAS_PEER, 1)
+    if kind == 1 {
+        sc_set(g, RFU_PEER_ID, meta & 0xFFFF)
+        put32(g.scratch, RFU_PEER_BCAST + 0, w0)
+        put32(g.scratch, RFU_PEER_BCAST + 4, w1)
+        put32(g.scratch, RFU_PEER_BCAST + 8, w2)
+    } else if kind == 2 {
+        let n = if meta > 3 { 3 } else { meta }
+        put32(g.scratch, RFU_RX_DATA + 0, w0)
+        put32(g.scratch, RFU_RX_DATA + 4, w1)
+        put32(g.scratch, RFU_RX_DATA + 8, w2)
+        sc_set(g, RFU_RX_LEN, n)
+    }
+}

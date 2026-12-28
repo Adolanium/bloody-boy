@@ -68,7 +68,7 @@ fn thumb_ldst_sign(g: Gba, instr: u32) needs { std.Unsafe } {
 pub fn thumb_step(g: Gba) needs { std.Unsafe } {
     let cpsr = g.cpsr.read()
     let addr = rget(g, 15) - 4
-    if addr == 0x13C && (cpsr & 0x1F) == MODE_IRQ { bios_irq_return(g); return }
+    if addr == 0x13C && (cpsr & 0x1F) == MODE_IRQ && sc_get(g, CFG_BIOS_MODE) == BIOS_MODE_HLE { bios_irq_return(g); return }
     let instr = read16(g, addr) & 0xFFFF
     if addr < 0x4000 { sc_set(g, HW_BIOS_LAST, instr | (instr << 16)) }
     rset(g, 15, addr + 6)
@@ -506,7 +506,11 @@ fn thumb_cond(g: Gba, instr: u32, cpsr: u32, addr: u32) needs { std.Unsafe } {
         }
     } else if cond == 15 {
         tick(g, 2)
-        hle_swi(g, instr & 0xFF, addr + 2, true)
+        if sc_get(g, CFG_BIOS_MODE) == BIOS_MODE_GBA {
+            enter_exception(g, MODE_SVC, 0x08, addr + 2)
+        } else {
+            hle_swi(g, instr & 0xFF, addr + 2, true)
+        }
     } else {
         tick(g, 2)
         enter_exception(g, MODE_UND, 0x04, addr + 2)

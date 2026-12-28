@@ -471,4 +471,69 @@ with tempfile.TemporaryDirectory() as tmp:
     bsav = bps_sav.read_bytes()
     assert struct.unpack_from("<H", bsav, 2)[0] == 0xCAFE, bsav[:8].hex()
 
-    print("All eighteen loader, EEPROM, ZIP, TCP link, cheat, soft-patch and PNG integration cases passed.")
+    # 19. Pure-Blood .7z archive extraction (REAL Python lzma1-compressed ROM + EncodedHeader!)
+    import lzma
+    def sz_u64(v: int) -> bytes:
+        if v < 0x80: return bytes([v])
+        mask = 0x80
+        n = 1
+        while v >= (1 << (7 * n + 8 - n)) and n < 8:
+            mask |= 0x80 >> n
+            n += 1
+        out = bytearray([mask | (v >> (8 * n))])
+        for i in range(n):
+            out.append((v >> (8 * i)) & 0xFF)
+        return bytes(out)
+
+    # Compress the GBA ROM using standard LZMA1 (lc=3, lp=0, pb=2 -> prop byte 0x5D)
+    raw_lzma = lzma.compress(bytes(rom), format=lzma.FORMAT_RAW, filters=[{"id": lzma.FILTER_LZMA1, "lc": 3, "lp": 0, "pb": 2, "dict_size": 65536}])
+    fname_u16 = "archived.gba".encode("utf-16-le") + b"\x00\x00"
+    plain_hdr = bytearray([
+        0x01,  # kHeader
+        0x04,  # kMainStreamsInfo
+        0x06, 0x00, 0x01, 0x09,  # kPackInfo: packPos=0, numPack=1, kSize
+    ])
+    plain_hdr += sz_u64(len(raw_lzma)) + bytes([0x00])
+    # kUnPackInfo: 1 folder, 1 LZMA1 coder (id=03 01 01, props=5 bytes: 0x5D + dict_size LE)
+    plain_hdr += bytes([0x07, 0x0B, 0x01, 0x00, 0x01, 0x23, 0x03, 0x01, 0x01, 0x05, 0x5D]) + struct.pack("<I", 65536)
+    plain_hdr += bytes([0x0C]) + sz_u64(len(rom)) + bytes([0x00, 0x00])
+    plain_hdr += bytes([0x05, 0x01, 0x11]) + sz_u64(1 + len(fname_u16)) + bytes([0x00]) + fname_u16 + bytes([0x00, 0x00])
+
+    # Compress the header itself as kEncodedHeader (0x17) just like real 7-Zip!
+    hdr_lzma = lzma.compress(bytes(plain_hdr), format=lzma.FORMAT_RAW, filters=[{"id": lzma.FILTER_LZMA1, "lc": 3, "lp": 0, "pb": 2, "dict_size": 65536}])
+    enc_hdr = bytearray([0x17, 0x06]) + sz_u64(len(raw_lzma)) + bytes([0x01, 0x09]) + sz_u64(len(hdr_lzma)) + bytes([0x00])
+    enc_hdr += bytes([0x07, 0x0B, 0x01, 0x00, 0x01, 0x23, 0x03, 0x01, 0x01, 0x05, 0x5D]) + struct.pack("<I", 65536)
+    enc_hdr += bytes([0x0C]) + sz_u64(len(plain_hdr)) + bytes([0x00, 0x00])
+
+    pack_blob = raw_lzma + hdr_lzma
+    start_hdr = struct.pack("<QQI", len(pack_blob), len(enc_hdr), zlib.crc32(enc_hdr) & 0xFFFFFFFF)
+    arc_7z = b"\x37\x7A\xBC\xAF\x27\x1C\x00\x04" + struct.pack("<I", zlib.crc32(start_hdr) & 0xFFFFFFFF) + start_hdr + pack_blob + enc_hdr
+    sz_path = folder / "lzma_rom.7z"
+    sz_sav = folder / "lzma_rom.sav"
+    sz_path.write_bytes(arc_7z)
+    subprocess.run([exe, "--headless", str(sz_path), "2", "--save-out", str(sz_sav)],
+                   capture_output=True, check=True, timeout=20)
+    sz_s = sz_sav.read_bytes()
+    assert struct.unpack_from("<H", sz_s, 2)[0] == 0x1111, sz_s[:8].hex()
+
+    # 20. Real GBA BIOS --bios CLI test (executes from 0x00000000 -> ROM -> hardware SWI 0x08 -> writes SRAM[0]=0x77)
+    bios_rom = folder / "bios_test.gba"
+    bios_bin = folder / "test_gba_bios.bin"
+    bios_sav = folder / "bios_test.sav"
+    brom = bytearray(0x200)
+    # 0x08000000: b +0 (EA000000 -> 0x08000008); nop; mov r1,#0x0E000000; swi #1; strb r0,[r1]; b $
+    for idx, w in enumerate([0xEA000000, 0xE1A00000, 0xE3A0140E, 0xEF000001, 0xE5C10000, 0xEAFFFFFE]):
+        struct.pack_into("<I", brom, idx * 4, w)
+    bios_rom.write_bytes(brom)
+    bbin = bytearray(16384)
+    struct.pack_into("<I", bbin, 0x00, 0xEA00000E)  # b 0x40
+    struct.pack_into("<I", bbin, 0x08, 0xE3A00077)  # SWI vector: mov r0, #0x77
+    struct.pack_into("<I", bbin, 0x0C, 0xE1B0F00E)  # movs pc, lr
+    struct.pack_into("<I", bbin, 0x40, 0xE3A02408)  # Reset: mov r2, #0x08000000
+    struct.pack_into("<I", bbin, 0x44, 0xE12FFF12)  # bx r2
+    bios_bin.write_bytes(bbin)
+    subprocess.run([exe, "--headless", str(bios_rom), "2", "--bios", str(bios_bin), "--save-out", str(bios_sav)],
+                   capture_output=True, check=True, timeout=20)
+    assert bios_sav.read_bytes()[0] == 0x77, bios_sav.read_bytes()[:4].hex()
+
+    print("All twenty loader, EEPROM, ZIP, 7z/LZMA, BIOS, TCP link, cheat, soft-patch and PNG integration cases passed.")

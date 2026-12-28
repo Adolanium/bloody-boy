@@ -146,8 +146,8 @@ Preferences live in `%LOCALAPPDATA%\BloodyBoy-v1.settings`. Changes to speed, vo
 
 <p align="center">Bloody Boy identifies cartridges by their headers, including dual-mode <code>.gb</code> and raw <code>.bin</code> images.</p>
 
-<p align="center">Supports raw images, <code>.zip</code> archives, and automatic or manual <code>.ips</code> / <code>.bps</code> / <code>.ups</code> soft patching. Classic cartridge types include ROM-only, MBC1, MBC2, MBC3 (RAM + RTC), MBC5 (RAM + rumble), MBC7 (tilt + EEPROM), and HuC1.<br>
-GBA saves and peripherals support SRAM, 64K/128K Flash, 512B/8K EEPROM, GPIO RTC, tilt/gyro/rumble (right stick / XInput vibration), and solar sensor (<kbd>F9</kbd>).<br>
+<p align="center">Supports raw images, <code>.zip</code> and <code>.7z</code> (Copy/LZMA/LZMA2/BCJ) archives, and automatic or manual <code>.ips</code> / <code>.bps</code> / <code>.ups</code> soft patching. Classic cartridge types include ROM-only, MBC1/MBC1M, MBC2, MBC3 (RAM + RTC), MBC5 (RAM + rumble), MBC7 (tilt + EEPROM), MMM01, HuC1, HuC3 (RTC + IR), TAMA5, Game Boy Pocket Camera, Super Game Boy palettes &amp; 256×224 borders, and virtual Game Boy Printer (auto-PNG).<br>
+GBA saves and peripherals support SRAM, 64K/128K Flash, 512B/8K EEPROM, GPIO RTC, tilt/gyro/rumble (right stick / XInput vibration), solar sensor (<kbd>F9</kbd>), optional user-supplied BIOS / Boot ROMs (<strong>Settings → BIOS / Boot ROMs…</strong>), and GBA Wireless Adapter (RFU).<br>
 Link cable multiplayer works over loopback or LAN via <strong>Emulation → Link cable → Host / Connect over LAN…</strong> (or <code>--link-host</code> / <code>--link-connect &lt;ip&gt; [port]</code>).<br>
 Cheat codes (<kbd>F3</kbd>, saved alongside each game as <code>.cht</code>) support Game Genie and GameShark on GB/GBC, plus GameShark v1/v2, Action Replay v3/v4, CodeBreaker, and raw <code>ADDR:VAL</code> patches on GBA. Keep backups of your saves.</p>
 

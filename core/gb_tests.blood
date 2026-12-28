@@ -96,7 +96,8 @@ test "joypad matrix, interrupt, WRAM echo, banked saves and timer reload" {
 test "cartridge routing checks headers and rejects unsupported mappers" {
     assert cartridge_ok("demo.GBC", gb_fixture(true, 27))
     assert cartridge_ok("demo.sgb", gb_fixture(false, 1))
-    assert !cartridge_ok("bad.gb", gb_fixture(false, 0xFC))
+    assert cartridge_ok("camera.gb", gb_fixture(false, 0xFC))
+    assert !cartridge_ok("bad.gb", gb_fixture(false, 0xEE))
     assert !cartridge_ok("bad.gb", tiny_rom())
 }
 
@@ -379,4 +380,189 @@ test "GB/GBC Game Genie 6/9-char ROM patches and GameShark banked WRAM cheats wo
         assert gb_read(g, 0x0300) == 0x01
         destroy(g)
     }
+}
+
+fn sgb_send_packet(g: Gba, pkt: [u8]) needs { std.Unsafe } {
+    // Reset pulse (P14=0, P15=0), then 128 bits LSB-first per byte, then stop bit 0.
+    gb_write(g, 0xFF00, 0x00)
+    gb_write(g, 0xFF00, 0x30)
+    let bi: u64 = 0
+    while bi < 16 {
+        let b = pkt[bi].to_u32()
+        let bit: u32 = 0
+        while bit < 8 {
+            let v: u32 = if ((b >> bit) & 1) != 0 { 0x10 } else { 0x20 }
+            gb_write(g, 0xFF00, v)
+            gb_write(g, 0xFF00, 0x30)
+            bit += 1
+        }
+        bi += 1
+    }
+    gb_write(g, 0xFF00, 0x20)
+    gb_write(g, 0xFF00, 0x30)
+}
+
+test "DMG boot ROM maps over 0x0000..0x00FF and unmaps cleanly via 0xFF50" {
+    provide { Mem, std.Unsafe } {
+        let rom = gb_fixture(false, 0)
+        rom[0x0000] = 0x5A // cartridge byte at 0x0000
+        let g = start(rom)
+        let boot: Vec<u8> = Vec.filled(256, 0)
+        // Boot ROM: ld a, 0x77; ld (0xC000), a; ld a, 1; ldh (0x50), a; jp 0x0100
+        boot[0] = 0x3E; boot[1] = 0x77
+        boot[2] = 0xEA; boot[3] = 0x00; boot[4] = 0xC0
+        boot[5] = 0x3E; boot[6] = 0x01
+        boot[7] = 0xE0; boot[8] = 0x50
+        boot[9] = 0xC3; boot[10] = 0x00; boot[11] = 0x01
+        assert load_bios_rom(g, boot)
+        assert bios_mode(g) == BIOS_MODE_DMG
+        assert gb_read(g, 0x0000) == 0x3E // boot ROM visible before unmap
+        let s: u32 = 0
+        while s < 10 { let _ = gb_step(g); s += 1 }
+        assert gb_read(g, 0xC000) == 0x77
+        assert gb_read(g, 0x0000) == 0x5A // cartridge ROM restored after 0xFF50 write!
+        destroy(g)
+    }
+}
+
+@overflow(wrap)
+fn fix_gb_hdr(mut rom: Vec<u8>) {
+    let chk: u32 = 0
+    let ci: u64 = 0x134
+    while ci < 0x14D { chk = (chk - rom[ci].to_u32() - 1) & 0xFF; ci += 1 }
+    rom[0x14D] = chk.to_u8()
+}
+
+test "Super Game Boy decodes JOYP packets, palettes, attributes, MLT_REQ, and 256x224 border" {
+    provide { Mem, std.Unsafe } {
+        let rom = gb_fixture(false, 0)
+        rom[0x146] = 0x03 // SGB flag
+        fix_gb_hdr(mut rom)
+        let g = start(rom)
+
+        // PAL01 packet: cmd 0x00, len 1 -> header 0x01, color0=0x7FFF (white), pal0_c3=0x001F (red), pal1_c3=0x7C00 (blue)
+        let p01: Vec<u8> = [0x01, 0xFF, 0x7F, 0x00, 0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x7C, 0x00]
+        sgb_send_packet(g, p01)
+        assert sgb_pal_active(g)
+        assert sgb_pixel_color(g, 0, 0, 3) == 0xFFFF_0000
+
+        // ATTR_BLK: set region (0,0)-(5,5) inside+border to palette 1
+        let ablk: Vec<u8> = [0x21, 1, 3, 1 | (1 << 2), 0, 0, 5, 5, 0, 0, 0, 0, 0, 0, 0, 0]
+        sgb_send_packet(g, ablk)
+        assert sgb_pixel_color(g, 2, 2, 3) == 0xFF00_00FF
+        assert sgb_pixel_color(g, 10, 10, 3) == 0xFFFF_0000
+
+        // MLT_REQ: 2 players -> JOYP high nibble cycles 0xFF -> 0xFE
+        let mlt: Vec<u8> = [0x89, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        sgb_send_packet(g, mlt)
+        gb_write(g, 0xFF00, 0x30)
+        let id0 = gb_read(g, 0xFF00) & 0x0F
+        gb_write(g, 0xFF00, 0x10)
+        gb_write(g, 0xFF00, 0x30)
+        let id1 = gb_read(g, 0xFF00) & 0x0F
+        assert id0 == 0x0F && id1 == 0x0E
+
+        // CHR_TRN + PCT_TRN enable 256x224 border rendering
+        let pct: Vec<u8> = [0xA1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        sgb_send_packet(g, pct)
+        sgb_set_border_enabled(g, true)
+        assert sgb_border_active(g)
+        let dims = display_dims(g)
+        assert dims.0 == 256 && dims.1 == 224
+        let out_ptr = std.ffi.MutPtr.from_raw<u32>(g.scratch.raw() + 0xB0000)
+        sgb_compose_border(g, out_ptr)
+        assert out_ptr.read_at(0) == 0xFFFF_FFFF // backdrop color 0
+        destroy(g)
+    }
+}
+
+test "niche GB mappers (MMM01, HuC3, TAMA5, Pocket Camera, MBC1M) and Game Boy Printer work" {
+    provide { Mem, std.Unsafe } {
+        // 1. HuC3 (0xFE) RAM + RTC latch/read
+        let hrom = gb_fixture(false, 0xFE)
+        hrom[0x149] = 0x02 // 8 KiB RAM
+        fix_gb_hdr(mut hrom)
+        let hg = start(hrom)
+        set_host_time(hg, 2026, 12, 1, 28, 10, 30, 0, 1798453800) // 10:30 = 630 = 0x276
+        gb_write(hg, 0x0000, 0x0A)
+        gb_write(hg, 0xA000, 0x5C)
+        assert gb_read(hg, 0xA000) == 0x5C
+        // Latch HuC3 RTC: mode 0x0B write cmd 0x60, mode 0x0D exec (0xFE)
+        gb_write(hg, 0x0000, 0x0B); gb_write(hg, 0xA000, 0x60)
+        gb_write(hg, 0x0000, 0x0D); gb_write(hg, 0xA000, 0xFE)
+        // Read lowest minute nibble (0x6) via cmd 0x10
+        gb_write(hg, 0x0000, 0x0B); gb_write(hg, 0xA000, 0x10)
+        gb_write(hg, 0x0000, 0x0D); gb_write(hg, 0xA000, 0xFE)
+        gb_write(hg, 0x0000, 0x0C)
+        assert (gb_read(hg, 0xA000) & 0x0F) == 6
+        destroy(hg)
+
+        // 2. TAMA5 (0xFD): RAM write/read + status 0xF1
+        let trom = gb_fixture(false, 0xFD)
+        fix_gb_hdr(mut trom)
+        let tg = start(trom)
+        gb_write(tg, 0xA001, 0x0A)
+        assert gb_read(tg, 0xA000) == 0xF1
+        // Write 0xAB to TAMA5 RAM slot 5
+        gb_write(tg, 0xA001, 0x04); gb_write(tg, 0xA000, 0x0B)
+        gb_write(tg, 0xA001, 0x05); gb_write(tg, 0xA000, 0x0A)
+        gb_write(tg, 0xA001, 0x06); gb_write(tg, 0xA000, 0x00) // cmd 0=write, addr bit4=0
+        gb_write(tg, 0xA001, 0x07); gb_write(tg, 0xA000, 0x05)
+        // Read back slot 5
+        gb_write(tg, 0xA001, 0x06); gb_write(tg, 0xA000, 0x02) // cmd 1=read
+        gb_write(tg, 0xA001, 0x07); gb_write(tg, 0xA000, 0x05)
+        gb_write(tg, 0xA001, 0x0C); let lo = gb_read(tg, 0xA000) & 0x0F
+        gb_write(tg, 0xA001, 0x0D); let hi = gb_read(tg, 0xA000) & 0x0F
+        assert ((hi << 4) | lo) == 0xAB
+        destroy(tg)
+
+        // 3. Pocket Camera (0xFC): trigger sensor capture and verify 2bpp tiles written to SRAM bank 0
+        let crom = gb_fixture(false, 0xFC)
+        fix_gb_hdr(mut crom)
+        let cg = start(crom)
+        gb_write(cg, 0x4000, 0x10) // select camera register bank
+        gb_write(cg, 0xA000, 0x01) // trigger capture
+        assert (gb_read(cg, 0xA000) & 1) == 0 // capture completed
+        gb_write(cg, 0x0000, 0x0A) // enable SRAM
+        gb_write(cg, 0x4000, 0x00) // select SRAM bank 0
+        let nz: u32 = 0
+        let pi: u32 = 0x100
+        while pi < 0xF00 { if gb_read(cg, 0xA000 + pi) != 0 { nz += 1 }; pi += 1 }
+        assert nz > 100
+        destroy(cg)
+
+        // 4. Game Boy Printer serial protocol -> valid PNG strip
+        let pg = start(gb_fixture(false, 0))
+        gb_printer_set_enabled(pg, true)
+        assert test_send_prn(pg, 0x01, 0, []) == 0x81 // INIT -> magic 0x81
+        let row_data: Vec<u8> = Vec.filled(320, 0xAA) // 1 tile row (160x8)
+        assert test_send_prn(pg, 0x04, 0, row_data) == 0x81 // DATA
+        assert test_send_prn(pg, 0x02, 0, [1, 0, 0xE4, 0x40]) == 0x81 // PRINT
+        assert gb_printer_has_output(pg)
+        let png = gb_printer_take_png(pg)
+        assert png.len() > 3800 && png[0] == 0x89 && png[1] == 0x50
+        destroy(pg)
+    }
+}
+
+fn test_send_prn(g: Gba, cmd: u32, comp: u32, payload: [u8]) -> u32 needs { std.Unsafe } {
+    let plen = payload.len().to_u32()
+    let sum = (cmd + comp + (plen & 0xFF) + ((plen >> 8) & 0xFF)) & 0xFFFF
+    let k: u64 = 0
+    while k < payload.len() { sum = (sum + payload[k].to_u32()) & 0xFFFF; k += 1 }
+    let tx: Vec<u8> = [0x88, 0x33, cmd.to_u8(), comp.to_u8(), (plen & 0xFF).to_u8(), ((plen >> 8) & 0xFF).to_u8()]
+    tx.push_bytes(payload)
+    tx.push_byte((sum & 0xFF).to_u8())
+    tx.push_byte(((sum >> 8) & 0xFF).to_u8())
+    tx.push_byte(0)
+    tx.push_byte(0)
+    let ack: u32 = 0
+    let ti: u64 = 0
+    while ti < tx.len() {
+        gb_write(g, 0xFF01, tx[ti].to_u32())
+        gb_write(g, 0xFF02, 0x81)
+        if ti == tx.len() - 2 { ack = gb_read(g, 0xFF01) }
+        ti += 1
+    }
+    ack
 }

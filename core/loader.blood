@@ -111,15 +111,17 @@ pub fn open_cartridge_patched(path: str, explicit_patch: str) -> Option<Gba> nee
     let address = Mem.map_view(section, 4, 0, 0, size)
     if address == 0 { return .None }
     let data = std.ffi.MutPtr.from_raw<u8>(address)
-    // Support compressed .zip archives containing a single cartridge image.
+    // Support compressed .zip and .7z archives containing a cartridge image.
     let lower_path = std.text.ascii_lower_str(path)
     let is_zip = std.text.ends_with(lower_path, ".zip") || (size >= 4 && data.read_at(0) == 0x50 && data.read_at(1) == 0x4B && data.read_at(2) == 0x03 && data.read_at(3) == 0x04)
-    if is_zip {
+    let is_7z = std.text.ends_with(lower_path, ".7z") || (size >= 6 && data.read_at(0) == 0x37 && data.read_at(1) == 0x7A && data.read_at(2) == 0xBC && data.read_at(3) == 0xAF && data.read_at(4) == 0x27 && data.read_at(5) == 0x1C)
+    if is_zip || is_7z {
         let archive: Vec<u8> = Vec.with_capacity(size)
         let zi: u64 = 0
         while zi < size { archive.push_byte(data.read_at(zi)); zi += 1 }
         let _ = Mem.unmap(address)
-        let .Some(extracted) = zip_extract_cartridge(archive) else { return .None }
+        let extracted_opt: Option<(str, Vec<u8>)> = if is_7z { sevenzip_extract_cartridge(archive) } else { zip_extract_cartridge(archive) }
+        let .Some(extracted) = extracted_opt else { return .None }
         let entry_name = extracted.0
         let rom_bytes = extracted.1
         if patch_opt is .Some(pbytes) {

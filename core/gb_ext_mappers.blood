@@ -1,0 +1,403 @@
+namespace bba.core
+
+// Niche Game Boy mappers:
+//   mapper 8  = MMM01 multicart (0x0B, 0x0C, 0x0D)
+//   mapper 9  = HuC3 (0xFE) with ROM/RAM banking, RTC command protocol, and IR
+//   mapper 10 = TAMA5 (0xFD, Bandai Tamagotchi 3) with 4-bit register bank, 32-nibble RAM, and RTC
+//   mapper 11 = MBC1M multicart (auto-detected 1 MiB+ MBC1 with repeated logo at 0x40104)
+//   mapper 12 = Game Boy Pocket Camera (0xFC) with 128 KiB SRAM + MAC-GBD sensor + Bayer dithering
+//
+// State lives inside SC_MAP_EXT (0x1700..0x17FF, saved automatically in save states!).
+pub const SC_MAP_EXT: u64 = 0x1700
+
+// MMM01 slots
+const MMM_MAPPED: u64 = SC_MAP_EXT + 0
+const MMM_ROM_BASE: u64 = SC_MAP_EXT + 4
+const MMM_ROM_MASK: u64 = SC_MAP_EXT + 8
+const MMM_RAM_BASE: u64 = SC_MAP_EXT + 12
+const MMM_RAM_MASK: u64 = SC_MAP_EXT + 16
+const MMM_ROM_LO: u64 = SC_MAP_EXT + 20
+const MMM_RAM_LO: u64 = SC_MAP_EXT + 24
+
+// HuC3 slots
+const H3_MODE: u64 = SC_MAP_EXT + 0
+const H3_CMD: u64 = SC_MAP_EXT + 4
+const H3_ARG: u64 = SC_MAP_EXT + 8
+const H3_RESP: u64 = SC_MAP_EXT + 12
+const H3_SHIFT: u64 = SC_MAP_EXT + 16
+const H3_LATCH_MIN: u64 = SC_MAP_EXT + 20
+const H3_LATCH_DAY: u64 = SC_MAP_EXT + 24
+
+// TAMA5 slots
+const T5_REG: u64 = SC_MAP_EXT + 0
+const T5_ROM_LO: u64 = SC_MAP_EXT + 4
+const T5_ROM_HI: u64 = SC_MAP_EXT + 8
+const T5_DATA_LO: u64 = SC_MAP_EXT + 12
+const T5_DATA_HI: u64 = SC_MAP_EXT + 16
+const T5_ADDR_LO: u64 = SC_MAP_EXT + 20
+const T5_ADDR_HI: u64 = SC_MAP_EXT + 24
+const T5_OUT_LO: u64 = SC_MAP_EXT + 28
+const T5_OUT_HI: u64 = SC_MAP_EXT + 32
+
+// Pocket Camera slots
+const CAM_REG_MODE: u64 = SC_MAP_EXT + 0  // 1 when 0xA000..0xBFFF points to camera registers
+const CAM_REGS: u64 = SC_MAP_EXT + 16     // 54 bytes (0x00..0x35)
+
+@overflow(wrap)
+pub fn ext_mapper_init(g: Gba) needs { std.Unsafe } {
+    let i: u64 = 0
+    while i < 256 { g.scratch.write_at(SC_MAP_EXT + i, 0); i += 1 }
+    if g.mapper == 8 {
+        // MMM01 boots unmapped (showing the final 32 KiB of the ROM image).
+        sc_set(g, MMM_ROM_MASK, 0x7FFF)
+        sc_set(g, MMM_RAM_MASK, 0x1FFF)
+        sc_set(g, MMM_ROM_LO, 1)
+    } else if g.mapper == 9 {
+        sc_set(g, H3_MODE, 0)
+        sc_set(g, H3_RESP, 1)
+    } else if g.mapper == 10 {
+        sc_set(g, T5_ROM_LO, 1)
+        rset(g, 13, 1)
+    }
+}
+
+/// Detects MBC1M multicart layout (1 MiB+ MBC1 ROM with Nintendo logo repeated at 0x40104).
+@overflow(wrap)
+pub fn is_mbc1m_rom(g: Gba) -> bool needs { std.Unsafe } {
+    if g.rom_bytes < 0x100000 { return false }
+    let i: u64 = 0
+    while i < 48 {
+        if g.rom.read_at(0x104 + i) != g.rom.read_at(0x40104 + i) { return false }
+        i += 1
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// MMM01 (mapper 8)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+pub fn mmm01_write(g: Gba, a: u32, v: u32) needs { std.Unsafe } {
+    let mapped = sc_get(g, MMM_MAPPED) != 0
+    if !mapped {
+        if a < 0x2000 {
+            if (v & 0x40) != 0 {
+                sc_set(g, MMM_MAPPED, 1)
+                rset(g, 15, if (v & 0x0F) == 0x0A { 1 } else { 0 })
+            }
+        } else if a < 0x4000 {
+            // Sub-game ROM base bank (in 16 KiB units)
+            sc_set(g, MMM_ROM_BASE, (v & 0x7F) << 14)
+        } else if a < 0x6000 {
+            // Sub-game RAM base + ROM mask bits
+            let rmask: u32 = match (v >> 2) & 3 {
+                0 => 0x7FFF
+                1 => 0xFFFF
+                2 => 0x1FFFF
+                _ => 0x3FFFF
+            }
+            sc_set(g, MMM_ROM_MASK, rmask)
+            sc_set(g, MMM_RAM_BASE, (v & 3) << 13)
+        } else {
+            sc_set(g, MMM_RAM_MASK, if (v & 1) != 0 { 0x7FFF } else { 0x1FFF })
+        }
+        return
+    }
+    if a < 0x2000 {
+        rset(g, 15, if (v & 0x0F) == 0x0A { 1 } else { 0 })
+    } else if a < 0x4000 {
+        let bank = v & 0x7F
+        sc_set(g, MMM_ROM_LO, if bank == 0 { 1 } else { bank })
+    } else if a < 0x6000 {
+        sc_set(g, MMM_RAM_LO, v & 3)
+    }
+}
+
+@overflow(wrap)
+pub fn mmm01_rom_addr(g: Gba, a: u32) -> u32 needs { std.Unsafe } {
+    if sc_get(g, MMM_MAPPED) == 0 {
+        let tail = if g.rom_bytes >= 0x8000 { g.rom_bytes - 0x8000 } else { 0 }
+        return (tail + (a & 0x7FFF)) & g.rom_mask
+    }
+    let bank = if a < 0x4000 { 0 } else { sc_get(g, MMM_ROM_LO) }
+    let off = (bank * 0x4000 + (a & 0x3FFF)) & sc_get(g, MMM_ROM_MASK)
+    (sc_get(g, MMM_ROM_BASE) + off) & g.rom_mask
+}
+
+@overflow(wrap)
+pub fn mmm01_ram_off(g: Gba, a: u32) -> u64 needs { std.Unsafe } {
+    if g.save_len == 0 { return 0 }
+    let off = (sc_get(g, MMM_RAM_LO) * 0x2000 + (a & 0x1FFF)) & sc_get(g, MMM_RAM_MASK)
+    ((sc_get(g, MMM_RAM_BASE) + off) & (g.save_len - 1)).to_u64()
+}
+
+// ---------------------------------------------------------------------------
+// HuC3 (mapper 9)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+pub fn huc3_bank_write(g: Gba, a: u32, v: u32) needs { std.Unsafe } {
+    if a < 0x2000 {
+        sc_set(g, H3_MODE, v & 0x0F)
+        rset(g, 15, if (v & 0x0F) == 0x0A { 1 } else { 0 })
+    } else if a < 0x4000 {
+        rset(g, 13, v & 0x7F)
+    } else if a < 0x6000 {
+        rset(g, 14, v & 0x0F)
+    }
+}
+
+@overflow(wrap)
+fn huc3_exec_rtc(g: Gba) needs { std.Unsafe } {
+    let cmd = sc_get(g, H3_CMD)
+    let arg = sc_get(g, H3_ARG)
+    if cmd == 1 {
+        // Read 4-bit value and advance shift register
+        let sh = sc_get(g, H3_SHIFT)
+        let val: u32 = if sh < 3 {
+            (sc_get(g, H3_LATCH_MIN) >> (sh * 4)) & 0x0F
+        } else {
+            (sc_get(g, H3_LATCH_DAY) >> ((sh - 3) * 4)) & 0x0F
+        }
+        sc_set(g, H3_ARG, val)
+        sc_set(g, H3_SHIFT, (sh + 1) & 7)
+    } else if cmd == 3 {
+        // Write 4-bit value and advance shift register
+        let sh = sc_get(g, H3_SHIFT)
+        if sh < 3 {
+            let m = sc_get(g, H3_LATCH_MIN) & ~(0x0F << (sh * 4))
+            sc_set(g, H3_LATCH_MIN, m | ((arg & 0x0F) << (sh * 4)))
+        } else {
+            let d = sc_get(g, H3_LATCH_DAY) & ~(0x0F << ((sh - 3) * 4))
+            sc_set(g, H3_LATCH_DAY, d | ((arg & 0x0F) << ((sh - 3) * 4)))
+        }
+        sc_set(g, H3_SHIFT, (sh + 1) & 7)
+    } else if cmd == 4 {
+        sc_set(g, H3_SHIFT, 0)
+    } else if cmd == 6 {
+        // Extended RTC commands: 0 = latch host time, 1 = commit, 2 = status
+        if arg == 0 {
+            let hr = le16(g.scratch, SC_HOST_TIME + 8)
+            let mn = le16(g.scratch, SC_HOST_TIME + 10)
+            let unix = sc_get64(g, SC_HOST_TIME + 24)
+            let mins = (hr * 60 + mn) & 0xFFF
+            let days = ((unix / 86400) % 365).to_u32() & 0xFFF
+            sc_set(g, H3_LATCH_MIN, mins)
+            sc_set(g, H3_LATCH_DAY, days)
+            sc_set(g, H3_SHIFT, 0)
+        }
+        sc_set(g, H3_ARG, 1)
+    }
+    sc_set(g, H3_RESP, (cmd << 4) | (sc_get(g, H3_ARG) & 0x0F))
+}
+
+@overflow(wrap)
+pub fn huc3_ram_read(g: Gba, a: u32) -> u32 needs { std.Unsafe } {
+    let mode = sc_get(g, H3_MODE)
+    if mode == 0x00 || mode == 0x0A {
+        if g.save_len == 0 { return 0xFF }
+        return g.save.read_at(gb_save_offset(g, a)).to_u32()
+    }
+    if mode == 0x0C { return sc_get(g, H3_RESP) & 0xFF }
+    if mode == 0x0D { return 0x01 } // RTC semaphore always ready
+    if mode == 0x0E { return 0xC0 } // IR no light received
+    0xFF
+}
+
+@overflow(wrap)
+pub fn huc3_ram_write(g: Gba, a: u32, v: u32) needs { std.Unsafe } {
+    let mode = sc_get(g, H3_MODE)
+    if mode == 0x0A {
+        if g.save_len != 0 {
+            g.save.write_at(gb_save_offset(g, a), (v & 0xFF).to_u8())
+            g.dirty.write(1)
+        }
+        return
+    }
+    if mode == 0x0B {
+        sc_set(g, H3_CMD, (v >> 4) & 0x0F)
+        sc_set(g, H3_ARG, v & 0x0F)
+    } else if mode == 0x0D && (v & 1) == 0 {
+        huc3_exec_rtc(g)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TAMA5 (mapper 10 — Bandai Tamagotchi 3)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+pub fn tama5_read(g: Gba, a: u32) -> u32 needs { std.Unsafe } {
+    if (a & 1) != 0 { return 0xFF }
+    let reg = sc_get(g, T5_REG)
+    if reg == 0x0A { return 0xF1 } // ready status
+    if reg == 0x0C { return 0xF0 | (sc_get(g, T5_OUT_LO) & 0x0F) }
+    if reg == 0x0D { return 0xF0 | (sc_get(g, T5_OUT_HI) & 0x0F) }
+    0xFF
+}
+
+@overflow(wrap)
+pub fn tama5_write(g: Gba, a: u32, v: u32) needs { std.Unsafe } {
+    if (a & 1) != 0 {
+        sc_set(g, T5_REG, v & 0x0F)
+        return
+    }
+    let reg = sc_get(g, T5_REG)
+    let d = v & 0x0F
+    if reg == 0x00 {
+        sc_set(g, T5_ROM_LO, d)
+        let bank = d | (sc_get(g, T5_ROM_HI) << 4)
+        rset(g, 13, if bank == 0 { 1 } else { bank })
+    } else if reg == 0x01 {
+        sc_set(g, T5_ROM_HI, d & 1)
+        let bank = sc_get(g, T5_ROM_LO) | ((d & 1) << 4)
+        rset(g, 13, if bank == 0 { 1 } else { bank })
+    } else if reg == 0x04 {
+        sc_set(g, T5_DATA_LO, d)
+    } else if reg == 0x05 {
+        sc_set(g, T5_DATA_HI, d)
+    } else if reg == 0x06 {
+        sc_set(g, T5_ADDR_HI, d)
+    } else if reg == 0x07 {
+        sc_set(g, T5_ADDR_LO, d)
+        let hi = sc_get(g, T5_ADDR_HI)
+        let cmd = (hi >> 1) & 3
+        let addr = ((hi & 1) << 4) | d
+        if cmd == 0 {
+            // RAM write (32 bytes stored in g.save[0..31])
+            let byte = (sc_get(g, T5_DATA_LO) & 0x0F) | ((sc_get(g, T5_DATA_HI) & 0x0F) << 4)
+            if g.save_len >= 32 {
+                g.save.write_at(addr.to_u64(), byte.to_u8())
+                g.dirty.write(1)
+            }
+        } else if cmd == 1 {
+            // RAM read
+            let byte = if g.save_len >= 32 { g.save.read_at(addr.to_u64()).to_u32() } else { 0 }
+            sc_set(g, T5_OUT_LO, byte & 0x0F)
+            sc_set(g, T5_OUT_HI, (byte >> 4) & 0x0F)
+        } else {
+            // RTC query (cmd 2/3): return current host seconds/minutes/hours BCD digits
+            let sec = le16(g.scratch, SC_HOST_TIME + 12)
+            let mn = le16(g.scratch, SC_HOST_TIME + 10)
+            let hr = le16(g.scratch, SC_HOST_TIME + 8)
+            let out = match d {
+                0 => sec % 10
+                1 => sec / 10
+                2 => mn % 10
+                3 => mn / 10
+                4 => hr % 10
+                5 => hr / 10
+                _ => 0
+            }
+            sc_set(g, T5_OUT_LO, out & 0x0F)
+            sc_set(g, T5_OUT_HI, 0)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Game Boy Pocket Camera (mapper 12, cart type 0xFC)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+pub fn camera_bank_write(g: Gba, a: u32, v: u32) needs { std.Unsafe } {
+    if a < 0x2000 {
+        rset(g, 15, if (v & 0x0F) == 0x0A { 1 } else { 0 })
+    } else if a < 0x4000 {
+        let bank = v & 0x3F
+        rset(g, 13, if bank == 0 { 1 } else { bank })
+    } else if a < 0x6000 {
+        if (v & 0x10) != 0 {
+            sc_set(g, CAM_REG_MODE, 1)
+        } else {
+            sc_set(g, CAM_REG_MODE, 0)
+            rset(g, 14, v & 0x0F)
+        }
+    }
+}
+
+/// Captures a synthesized 128x112 sensor scene through the Pocket Camera's 4x4 Bayer matrix into SRAM bank 0 (0x0100..0x0EFF).
+@overflow(wrap)
+fn camera_capture_sensor(g: Gba) needs { std.Unsafe } {
+    if g.save_len < 0x1000 { return }
+    let exp = (g.scratch.read_at(CAM_REGS + 2).to_u32() << 8) | g.scratch.read_at(CAM_REGS + 3).to_u32()
+    let gain = if exp == 0 { 128 } else { std.num.clamp(exp / 4, 48, 255) }
+    let ty: u32 = 0
+    while ty < 14 {
+        let tx: u32 = 0
+        while tx < 16 {
+            let tbase: u64 = 0x100 + ((ty * 16 + tx) * 16).to_u64()
+            let py: u32 = 0
+            while py < 8 {
+                let lo: u32 = 0
+                let hi: u32 = 0
+                let y = ty * 8 + py
+                let px: u32 = 0
+                while px < 8 {
+                    let x = tx * 8 + px
+                    // Pleasant geometric studio target (radial vignette + central emblem)
+                    let dx = x.to_i32() - 64
+                    let dy = y.to_i32() - 56
+                    let d2 = (dx * dx + dy * dy).to_u32()
+                    let raw_lum: u32 = if d2 < 400 {
+                        220 - (d2 >> 3)
+                    } else if d2 < 900 {
+                        72
+                    } else {
+                        ((x * 2 + y * 2) & 255) / 2 + 80
+                    }
+                    let lum = (raw_lum * gain) >> 7
+                    let cell = (((y & 3) * 4 + (x & 3)) * 3).to_u64()
+                    let t0 = g.scratch.read_at(CAM_REGS + 6 + cell).to_u32()
+                    let t1 = g.scratch.read_at(CAM_REGS + 6 + cell + 1).to_u32()
+                    let t2 = g.scratch.read_at(CAM_REGS + 6 + cell + 2).to_u32()
+                    // Default fallback thresholds when game hasn't loaded matrix yet.
+                    let c0 = if (t0 | t1 | t2) == 0 { 64 } else { t0 }
+                    let c1 = if (t0 | t1 | t2) == 0 { 128 } else { t1 }
+                    let c2 = if (t0 | t1 | t2) == 0 { 192 } else { t2 }
+                    let shade: u32 = if lum < c0 { 3 } else if lum < c1 { 2 } else if lum < c2 { 1 } else { 0 }
+                    let bit = 7 - px
+                    if (shade & 1) != 0 { lo |= 1 << bit }
+                    if (shade & 2) != 0 { hi |= 1 << bit }
+                    px += 1
+                }
+                g.save.write_at(tbase + (py * 2).to_u64(), lo.to_u8())
+                g.save.write_at(tbase + (py * 2 + 1).to_u64(), hi.to_u8())
+                py += 1
+            }
+            tx += 1
+        }
+        ty += 1
+    }
+    g.dirty.write(1)
+}
+
+@overflow(wrap)
+pub fn camera_ram_read(g: Gba, a: u32) -> u32 needs { std.Unsafe } {
+    if sc_get(g, CAM_REG_MODE) != 0 {
+        let r = a & 0x7F
+        return if r == 0 { g.scratch.read_at(CAM_REGS).to_u32() & 0x07 } else { 0 }
+    }
+    if rget(g, 15) == 0 || g.save_len == 0 { return 0xFF }
+    g.save.read_at(gb_save_offset(g, a)).to_u32()
+}
+
+@overflow(wrap)
+pub fn camera_ram_write(g: Gba, a: u32, v: u32) needs { std.Unsafe } {
+    if sc_get(g, CAM_REG_MODE) != 0 {
+        let r = a & 0x7F
+        if r < 54 {
+            g.scratch.write_at(CAM_REGS + r.to_u64(), (v & 0xFF).to_u8())
+            if r == 0 && (v & 1) != 0 {
+                camera_capture_sensor(g)
+                g.scratch.write_at(CAM_REGS, (v & 0xFE).to_u8()) // capture complete
+            }
+        }
+        return
+    }
+    if rget(g, 15) != 0 && g.save_len != 0 {
+        g.save.write_at(gb_save_offset(g, a), (v & 0xFF).to_u8())
+        g.dirty.write(1)
+    }
+}

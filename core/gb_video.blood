@@ -24,8 +24,10 @@ fn gb_tile(g: Gba, base: u32, attr: u32, col: u32, row: u32) -> u32 needs { std.
 
 @overflow(wrap)
 fn gb_render(g: Gba, y: u32) needs { std.Unsafe } {
+    if sgb_mask_mode(g) == 1 { return } // SGB MASK_EN freeze preserves current screen
     let lcd = gb_io(g, 0x40)
     let color = g.system == 2
+    let sgb_pal = sgb_pal_active(g)
     let show_bg = color || (lcd & 1) != 0
     let sx = gb_io(g, 0x43)
     let sy = gb_io(g, 0x42)
@@ -44,7 +46,14 @@ fn gb_render(g: Gba, y: u32) needs { std.Unsafe } {
         let attr = if color { g.vram.read_at(entry + 8192).to_u32() } else { 0 }
         let base: u32 = if (lcd & 16) == 0 && tile < 128 { 4096 } else { 0 }
         let idx = if show_bg { gb_tile(g, base + tile * 16, attr, px & 7, py & 7) } else { 0 }
-        let rgb = if show_bg { gb_color(g, false, attr & 7, idx) } else { dmg_shade_color(g, 0, 0) }
+        let rgb = if sgb_pal {
+            let shade = if show_bg { (gb_io(g, 0x47) >> (idx * 2)) & 3 } else { 0 }
+            sgb_pixel_color(g, x >> 3, y >> 3, shade)
+        } else if show_bg {
+            gb_color(g, false, attr & 7, idx)
+        } else {
+            dmg_shade_color(g, 0, 0)
+        }
         g.fb.write_at((y * 160 + x).to_u64(), rgb)
         g.bg_buf.write_at(64 + x.to_u64(), rgb)
         g.obj_win.write_at(x.to_u64(), ((attr & 128) | idx).to_u8())
@@ -80,7 +89,11 @@ fn gb_render(g: Gba, y: u32) needs { std.Unsafe } {
             let behind = (lcd & 1) != 0 && (bg & 3) != 0 && ((bg | attr) & 128) != 0
             let pos = (y * 160 + dx).to_u64()
             if behind { g.fb.write_at(pos, g.bg_buf.read_at(64 + dx.to_u64())) }
-            else { g.fb.write_at(pos, gb_color(g, true, palette, idx)) }
+            else if sgb_pal {
+                let reg = 0x48 + palette
+                let shade = (gb_io(g, reg) >> (idx * 2)) & 3
+                g.fb.write_at(pos, sgb_pixel_color(g, dx >> 3, y >> 3, shade))
+            } else { g.fb.write_at(pos, gb_color(g, true, palette, idx)) }
         }
     }
 }

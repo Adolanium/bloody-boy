@@ -119,6 +119,15 @@ pub fn check_irq(g: Gba) -> bool needs { std.Unsafe } {
     if g.irq_line.read() == 0 { return false }
     let cpsr = g.cpsr.read()
     if (cpsr & CPSR_I) != 0 { return false }
+    if sc_get(g, CFG_BIOS_MODE) == BIOS_MODE_GBA {
+        // Real GBA BIOS loaded: branch to authentic ARM7TDMI hardware IRQ vector at 0x00000018.
+        let next_addr = rget(g, 15) - (if (cpsr & CPSR_T) != 0 { 4 } else { 8 })
+        g.scalars.write_at(8, g.scalars.read_at(8) + 1)
+        g.scalars.write_at(9, next_addr)
+        enter_exception(g, MODE_IRQ, 0x18, next_addr + 4)
+        tick(g, 2)
+        return true
+    }
     let handler = read32(g, 0x03007FFC)
     if handler == 0 || handler == 0xFFFF_FFFF { return false }
     let next_addr = rget(g, 15) - (if (cpsr & CPSR_T) != 0 { 4 } else { 8 })

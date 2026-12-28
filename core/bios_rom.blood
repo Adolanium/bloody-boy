@@ -1,0 +1,61 @@
+namespace bba.core
+
+// Optional user-supplied real BIOS / Boot ROM loader.
+//   GBA: 16384 bytes (gba_bios.bin) -> real ARM7TDMI boot from 0x00000000, hardware SWI (0x08) & IRQ (0x18) vectors.
+//   DMG:   256 bytes (dmg_boot.bin) -> mapped over 0x0000..0x00FF until 0xFF50 write.
+//   CGB:  2304 bytes (cgb_boot.bin) -> mapped over 0x0000..0x00FF & 0x0200..0x08FF until 0xFF50 write.
+// When absent, Bloody Boy runs its built-in HLE BIOS / post-boot state cleanly.
+
+pub const BIOS_MODE_HLE: u32 = 0
+pub const BIOS_MODE_GBA: u32 = 1
+pub const BIOS_MODE_DMG: u32 = 2
+pub const BIOS_MODE_CGB: u32 = 3
+
+/// Loads an optional user-supplied BIOS / boot ROM matching `g.system` and resets into it.
+@overflow(wrap)
+pub fn load_bios_rom(g: Gba, data: [u8]) -> bool needs { std.Unsafe } {
+    if g.system == 0 {
+        if data.len() != 16384 { return false }
+        let i: u64 = 0
+        while i < 16384 { g.bios.write_at(i, data[i]); i += 1 }
+        sc_set(g, CFG_BIOS_MODE, BIOS_MODE_GBA)
+        let _ = reset(g)
+        return true
+    }
+    if g.system == 1 {
+        if data.len() != 256 { return false }
+        let i: u64 = 0
+        while i < 256 { g.bios.write_at(i, data[i]); i += 1 }
+        sc_set(g, CFG_BIOS_MODE, BIOS_MODE_DMG)
+        let _ = reset(g)
+        return true
+    }
+    if g.system == 2 {
+        if data.len() != 2304 && data.len() != 256 { return false }
+        let i: u64 = 0
+        while i < 2304 { g.bios.write_at(i, 0); i += 1 }
+        i = 0
+        while i < data.len() { g.bios.write_at(i, data[i]); i += 1 }
+        sc_set(g, CFG_BIOS_MODE, BIOS_MODE_CGB)
+        let _ = reset(g)
+        return true
+    }
+    false
+}
+
+/// Disables any loaded real BIOS / boot ROM and returns to HLE mode.
+@overflow(wrap)
+pub fn clear_bios_rom(g: Gba) needs { std.Unsafe } {
+    sc_set(g, CFG_BIOS_MODE, BIOS_MODE_HLE)
+}
+
+pub fn bios_mode(g: Gba) -> u32 needs { std.Unsafe } {
+    sc_get(g, CFG_BIOS_MODE)
+}
+
+/// Returns the active display dimensions `(width, height)` for the current machine/SGB state.
+pub fn display_dims(g: Gba) -> (u32, u32) needs { std.Unsafe } {
+    if g.system == 0 { return (240, 160) }
+    if sgb_border_active(g) { return (256, 224) }
+    (160, 144)
+}

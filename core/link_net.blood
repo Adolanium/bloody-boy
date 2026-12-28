@@ -32,6 +32,8 @@ const PKT_HELLO: u32 = 1
 const PKT_XFER_REQ: u32 = 2
 const PKT_XFER_RESP: u32 = 3
 const PKT_XFER_DONE: u32 = 4
+const PKT_RFU_BCAST: u32 = 5
+const PKT_RFU_DATA: u32 = 6
 
 // Layout inside the 4096-byte LinkCable native block:
 const LC_ROLE: u64 = 0x00          // u32 0=off, 1=host, 2=client
@@ -404,12 +406,33 @@ fn poll_host(lc: LinkCable, g: Gba) needs { Net, std.Unsafe } {
         }
     }
 
+    // 2b. Relay GBA Wireless Adapter (RFU) beacons/data if enabled.
+    let rfu_out = rfu_poll_outgoing(g)
+    if rfu_out.0 != 0 {
+        let pkind: u32 = if rfu_out.0 == 1 { PKT_RFU_BCAST } else { PKT_RFU_DATA }
+        let i: u64 = 0
+        while i < 3 {
+            let s = lr64(lc, LC_CONN + i * 8)
+            if s != INVALID_SOCK {
+                let _ = send_pkt(lc, s, pkind, rfu_out.1 & 0xFF, (rfu_out.1 >> 8) & 0xFF, rfu_out.2, rfu_out.3, rfu_out.4)
+            }
+            i += 1
+        }
+    }
+
     // 3. Receive packets from connected clients.
     let ci: u64 = 0
     while ci < 3 {
         let s = lr64(lc, LC_CONN + ci * 8)
         if s != INVALID_SOCK {
-            let alive = true
+            // Relay outgoing RFU beacon / wireless payload from client to host.
+    let rfu_out = rfu_poll_outgoing(g)
+    if rfu_out.0 != 0 {
+        let pkind: u32 = if rfu_out.0 == 1 { PKT_RFU_BCAST } else { PKT_RFU_DATA }
+        let _ = send_pkt(lc, s, pkind, rfu_out.1 & 0xFF, (rfu_out.1 >> 8) & 0xFF, rfu_out.2, rfu_out.3, rfu_out.4)
+    }
+
+    let alive = true
             while alive {
                 let st = recv_pkt(lc, s, ci)
                 if st == 0 { break }
@@ -428,8 +451,12 @@ fn poll_host(lc: LinkCable, g: Gba) needs { Net, std.Unsafe } {
                     let kind = p.read_at(base + 1).to_u32()
                     let mode = p.read_at(base + 2).to_u32()
                     let w0 = le32(p, base + 4)
+                    let w1 = le32(p, base + 8)
                     let seq = le32(p, base + 12)
-                    if kind == PKT_XFER_RESP && lr32(lc, LC_INFLIGHT) != 0 && seq == lr32(lc, LC_XFER_SEQ) {
+                    if kind == PKT_RFU_BCAST || kind == PKT_RFU_DATA {
+                        let meta = mode | (p.read_at(base + 3).to_u32() << 8)
+                        rfu_apply_incoming(g, if kind == PKT_RFU_BCAST { 1 } else { 2 }, meta, w0, w1, seq)
+                    } else if kind == PKT_XFER_RESP && lr32(lc, LC_INFLIGHT) != 0 && seq == lr32(lc, LC_XFER_SEQ) {
                         lw32(lc, LC_SLOTS + (ci + 1) * 4, w0)
                         let wm = lr32(lc, LC_WAIT_MASK) & ~(1 << ci.to_u32())
                         lw32(lc, LC_WAIT_MASK, wm)
@@ -469,6 +496,13 @@ fn poll_client(lc: LinkCable, g: Gba) needs { Net, std.Unsafe } {
         }
     }
 
+    // Relay outgoing RFU beacon / wireless payload from client to host.
+    let rfu_out = rfu_poll_outgoing(g)
+    if rfu_out.0 != 0 {
+        let pkind: u32 = if rfu_out.0 == 1 { PKT_RFU_BCAST } else { PKT_RFU_DATA }
+        let _ = send_pkt(lc, s, pkind, rfu_out.1 & 0xFF, (rfu_out.1 >> 8) & 0xFF, rfu_out.2, rfu_out.3, rfu_out.4)
+    }
+
     let alive = true
     while alive {
         let st = recv_pkt(lc, s, 3)
@@ -485,7 +519,10 @@ fn poll_client(lc: LinkCable, g: Gba) needs { Net, std.Unsafe } {
             let w0 = le32(p, base + 4)
             let w1 = le32(p, base + 8)
             let w2 = le32(p, base + 12)
-            if kind == PKT_HELLO {
+            if kind == PKT_RFU_BCAST || kind == PKT_RFU_DATA {
+                let meta = b2 | (b3 << 8)
+                rfu_apply_incoming(g, if kind == PKT_RFU_BCAST { 1 } else { 2 }, meta, w0, w1, w2)
+            } else if kind == PKT_HELLO {
                 lw32(lc, LC_PLAYER_ID, b2 & 3)
                 lw32(lc, LC_PEERS, b3)
                 sio_set_topology(g, b3 >= 2, b2 & 3, b3)

@@ -35,9 +35,16 @@ pub fn reset(g: Gba) -> u32 needs { std.Unsafe } {
     while f < 5 { g.bfiq.write_at(f.to_u64(), 0); f += 1 }
     g.bsp.write_at(2, 0x03007FA0) // IRQ stack
     g.bsp.write_at(3, 0x03007FE0) // Supervisor stack
-    rset(g, 13, 0x03007F00)
-    cpsr_set_raw(g, MODE_SYS)
-    rset(g, 15, 0x08000008)
+    if sc_get(g, CFG_BIOS_MODE) == BIOS_MODE_GBA {
+        g.bsp.write_at(0, 0x03007F00)
+        rset(g, 13, 0x03007FE0)
+        cpsr_set_raw(g, MODE_SVC | CPSR_I | CPSR_F)
+        rset(g, 15, 0x00000008) // execute real GBA BIOS from 0x00000000
+    } else {
+        rset(g, 13, 0x03007F00)
+        cpsr_set_raw(g, MODE_SYS)
+        rset(g, 15, 0x08000008)
+    }
 
     g.now.write(0)
     g.ppu_next.write(0)
@@ -78,7 +85,7 @@ pub fn reset(g: Gba) -> u32 needs { std.Unsafe } {
     io_w16(g, R_BG3PA.to_u64(), 0x0100)
     io_w16(g, R_BG3PA.to_u64() + 6, 0x0100)
     io_w16(g, R_SOUNDBIAS.to_u64(), 0x0200)
-    io_w(g, R_POSTFLG.to_u64(), 1)
+    io_w(g, R_POSTFLG.to_u64(), if sc_get(g, CFG_BIOS_MODE) == BIOS_MODE_GBA { 0 } else { 1 })
 
     let _ = timers_reset(g)
     let _ = dma_reset(g)

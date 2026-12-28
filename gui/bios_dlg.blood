@@ -1,0 +1,212 @@
+namespace bba.gui
+
+// Optional user-supplied BIOS / Boot ROM configuration persisted in %LOCALAPPDATA%\BloodyBoy-bios.txt
+// Scratch region: 0x1D800..0x1DEFF (modal; never overlaps Settings, Cheats, or Link dialog).
+const BIOS_DLG_ACT: u64 = 0x1D800
+const BDW: i32 = 310
+const BDH: i32 = 166
+
+struct BiosPaths {
+    pub gba: str
+    pub dmg: str
+    pub cgb: str
+}
+
+fn bios_cfg_path(m: std.ffi.MutPtr<u8>) -> str needs { K32, std.Unsafe } {
+    wstr(m, OFF_LABEL, "LOCALAPPDATA")
+    let n = K32.GetEnvironmentVariableW(m.raw() + OFF_LABEL, m.raw() + PREF_PATH, 1024)
+    if n == 0 || n >= 1024 { return "" }
+    "${selected_path(m, PREF_PATH)}\\BloodyBoy-bios.txt"
+}
+
+fn str_tail(s: str, skip: u64) -> str {
+    let bs: [u8] = s
+    let out: Vec<u8> = []
+    let i = skip
+    while i < bs.len() { out.push_byte(bs[i]); i += 1 }
+    (std.bytes.to_str(out) ?? "").trim().clone()
+}
+
+fn bios_load_cfg(path: str) -> BiosPaths needs { std.sys.Fs } {
+    let out = BiosPaths { gba: "", dmg: "", cgb: "" }
+    if path.len() == 0 { return out }
+    let data = std.sys.Fs.read(path) ?? Vec.new()
+    if data.len() == 0 { return out }
+    let text = std.bytes.to_str(data) ?? ""
+    let lines = text.split("\n")
+    let i: u64 = 0
+    while i < lines.len() {
+        let s = lines[i].trim()
+        if s.starts_with("gba=") { out.gba = str_tail(s, 4) }
+        else if s.starts_with("dmg=") { out.dmg = str_tail(s, 4) }
+        else if s.starts_with("cgb=") { out.cgb = str_tail(s, 4) }
+        i += 1
+    }
+    out
+}
+
+fn bios_save_cfg(path: str, bp: BiosPaths) needs { std.sys.Fs } {
+    if path.len() == 0 { return }
+    let out: Vec<u8> = []
+    out.push_str("gba=${bp.gba}\ndmg=${bp.dmg}\ncgb=${bp.cgb}\n")
+    try { std.sys.Fs.write(path, out)? } catch { std.sys.IoError { .. } => () }
+}
+
+fn bios_apply_for(m: std.ffi.MutPtr<u8>, g: bba.core.Gba, bp: BiosPaths, cli_bios: str) -> bool needs { std.sys.Fs, std.Unsafe } {
+    if cli_bios.len() > 0 {
+        let data = std.sys.Fs.read(cli_bios) ?? Vec.new()
+        if data.len() > 0 && bba.core.load_bios_rom(g, data) { return true }
+    }
+    if m8(m, PROFILE + PREF_USE_BIOS) == 0 {
+        bba.core.clear_bios_rom(g)
+        return false
+    }
+    let path = if g.system == 0 { bp.gba.clone() } else if g.system == 1 { bp.dmg.clone() } else { bp.cgb.clone() }
+    if path.len() == 0 {
+        bba.core.clear_bios_rom(g)
+        return false
+    }
+    let data = std.sys.Fs.read(path) ?? Vec.new()
+    if data.len() > 0 && bba.core.load_bios_rom(g, data) { return true }
+    bba.core.clear_bios_rom(g)
+    false
+}
+
+fn bctrl(m: std.ffi.MutPtr<u8>, dlg: u64, id: i32, cls: str, text: str, style: u32, x: i32, y: i32, w: i32, h: i32) -> u64 needs { U32, std.Unsafe } {
+    let cw = mr32(m, DIALOG_W).to_i32()
+    let ch = mr32(m, DIALOG_H).to_i32()
+    wstr(m, CTRL_CLASS, cls)
+    wstr(m, OFF_LABEL, text)
+    let child = U32.CreateWindowExW(0, m.raw() + CTRL_CLASS, m.raw() + OFF_LABEL, 0x50000000 | style,
+        x * cw / BDW, y * ch / BDH, w * cw / BDW, h * ch / BDH, dlg, id.to_u64(), mr64(m, OFF_WC + 24), 0)
+    let _ = U32.SendMessageW(child, 0x30, U32.SendMessageW(dlg, 0x31, 0, 0), 0)
+    if dark(m) {
+        wstr(m, CTRL_CLASS, "DarkMode_Explorer")
+        let _ = U32.SetWindowTheme(child, m.raw() + CTRL_CLASS, 0)
+    }
+    child
+}
+
+fn bios_dlg_event(dlg: u64, msg: u32, wp: u64, lp: u64) -> u64 needs { U32, G32, std.Unsafe } {
+    if msg == 0x110 {
+        let _ = U32.SetWindowLongPtrW(dlg, 0xFFFF_FFFF_FFFF_FFEB, lp)
+        return 1
+    }
+    let st = U32.GetWindowLongPtrW(dlg, 0xFFFF_FFFF_FFFF_FFEB)
+    if st == 0 { return 0 }
+    let m = std.ffi.MutPtr.from_raw<u8>(st)
+    if dark(m) && msg >= 0x132 && msg <= 0x138 {
+        let _ = U32.SetBkColor(wp, BACK)
+        let _ = G32.SetTextColor(wp, INK)
+        return mr64(m, THEME_BRUSH)
+    }
+    if msg == 16 { mw32(m, BIOS_DLG_ACT, 2); return 1 }
+    if msg != 0x111 { return 0 }
+    let id = (wp & 65535).to_u32()
+    let notify = (wp >> 16).to_u32()
+    if notify == 0 && (id == 1 || id == 2 || (id >= 410 && id <= 425)) {
+        mw32(m, BIOS_DLG_ACT, id)
+        return 1
+    }
+    0
+}
+
+@c_fn("bba_bios_proc")
+pub fn bios_proc(dlg: u64, msg: u32, wp: u64, lp: u64) -> u64 {
+    provide { U32, G32, std.Unsafe } { bios_dlg_event(dlg, msg, wp, lp) }
+}
+
+fn bios_display_name(p: str) -> str {
+    if p.len() == 0 { "(Built-in HLE)" } else { recent_basename(p) }
+}
+
+/// Opens modal BIOS / Boot ROM configuration dialog. Returns (saved, new_use_bios, new_paths).
+fn edit_bios_paths(m: std.ffi.MutPtr<u8>, st: u64, cur: BiosPaths, use_in: bool) -> (bool, bool, BiosPaths) needs { U32, C32, std.Unsafe } {
+    let hwnd = mr64(m, ST_HWND)
+    let draft = BiosPaths { gba: cur.gba.clone(), dmg: cur.dmg.clone(), cgb: cur.cgb.clone() }
+    let use_bios = use_in
+    mw32(m, ST_KEYS, 0)
+    mw32(m, ST_HOT, 0)
+    mw32(m, BIOS_DLG_ACT, 0)
+    mw32(m, PANEL, 6)
+    mw32(m, TEMPLATE, 0x80C808C0)
+    mw16(m, TEMPLATE + 14, BDW.to_u32())
+    mw16(m, TEMPLATE + 16, BDH.to_u32())
+    mw16(m, TEMPLATE + 24, 9)
+    wstr(m, TEMPLATE + 26, "Segoe UI")
+    let dlg = U32.CreateDialogIndirectParamW(mr64(m, OFF_WC + 24), m.raw() + TEMPLATE, hwnd, std.ffi.CFn.raw(U32.bios_sym()), m.raw())
+    if dlg == 0 {
+        mw32(m, PANEL, 0)
+        return (false, use_bios, draft)
+    }
+    wstr(m, OFF_LABEL, "BIOS & Boot ROMs (Optional)")
+    let _ = U32.SetWindowTextW(dlg, m.raw() + OFF_LABEL)
+    let _ = U32.GetClientRect(dlg, m.raw() + OFF_RECT)
+    mw32(m, DIALOG_W, mr32(m, OFF_RECT + 8))
+    mw32(m, DIALOG_H, mr32(m, OFF_RECT + 12))
+    title_theme(m, dlg)
+    if !dark(m) { let _ = U32.EnableThemeDialogTexture(dlg, 6) }
+    let _ = U32.SendMessageW(dlg, 0x80, 0, mr64(m, OFF_WC + 72))
+
+    let chk = bctrl(m, dlg, 410, "BUTTON", "&Use real BIOS / boot ROMs when configured", 0x10003, 12, 10, 260, 14)
+    let _ = U32.SendMessageW(chk, 0xF1, if use_bios { 1 } else { 0 }, 0)
+
+    let _ = bctrl(m, dlg, 401, "STATIC", "GBA BIOS (16 KiB)", 0x200, 12, 34, 76, 14)
+    let _ = bctrl(m, dlg, 402, "STATIC", bios_display_name(draft.gba), 0x200, 90, 34, 118, 14)
+    let _ = bctrl(m, dlg, 411, "BUTTON", "Browse...", 0x10000, 212, 32, 46, 16)
+    let _ = bctrl(m, dlg, 421, "BUTTON", "Clear", 0x10000, 262, 32, 36, 16)
+
+    let _ = bctrl(m, dlg, 403, "STATIC", "GB Boot (256 B)", 0x200, 12, 58, 76, 14)
+    let _ = bctrl(m, dlg, 404, "STATIC", bios_display_name(draft.dmg), 0x200, 90, 58, 118, 14)
+    let _ = bctrl(m, dlg, 412, "BUTTON", "Browse...", 0x10000, 212, 56, 46, 16)
+    let _ = bctrl(m, dlg, 422, "BUTTON", "Clear", 0x10000, 262, 56, 36, 16)
+
+    let _ = bctrl(m, dlg, 405, "STATIC", "GBC Boot (2304 B)", 0x200, 12, 82, 76, 14)
+    let _ = bctrl(m, dlg, 406, "STATIC", bios_display_name(draft.cgb), 0x200, 90, 82, 118, 14)
+    let _ = bctrl(m, dlg, 413, "BUTTON", "Browse...", 0x10000, 212, 80, 46, 16)
+    let _ = bctrl(m, dlg, 423, "BUTTON", "Clear", 0x10000, 262, 80, 36, 16)
+
+    let _ = bctrl(m, dlg, 407, "STATIC", "Leave blank to use Bloody Boy's built-in HLE BIOS. Changes take effect on Reset or next ROM.", 0x200, 12, 106, 286, 24)
+    let _ = bctrl(m, dlg, 1, "BUTTON", "OK", 0x10001, 186, 138, 54, 17)
+    let _ = bctrl(m, dlg, 2, "BUTTON", "Cancel", 0x10000, 244, 138, 54, 17)
+
+    let _ = U32.EnableWindow(hwnd, 0)
+    let _ = U32.ShowWindow(dlg, 5)
+    let accepted = false
+    let msg = m.raw() + OFF_MSG
+    while mr32(m, ST_RUN) != 0 {
+        let act = mr32(m, BIOS_DLG_ACT)
+        if act != 0 {
+            mw32(m, BIOS_DLG_ACT, 0)
+            if act == 1 { accepted = true; break }
+            if act == 2 { break }
+            if act == 410 {
+                use_bios = (U32.SendMessageW(chk, 0xF0, 0, 0) & 1) != 0
+            } else if act == 411 || act == 412 || act == 413 {
+                let bf: Vec<str> = ["BIOS / Boot ROM", "*.bin;*.rom;*.bios", "All files", "*.*"]
+                let chosen = open_custom_dialog(m, st, "Select BIOS / Boot ROM", bf)
+                if chosen.len() > 0 {
+                    if act == 411 { draft.gba = chosen; set_label(m, dlg, 402, bios_display_name(draft.gba)) }
+                    else if act == 412 { draft.dmg = chosen; set_label(m, dlg, 404, bios_display_name(draft.dmg)) }
+                    else { draft.cgb = chosen; set_label(m, dlg, 406, bios_display_name(draft.cgb)) }
+                }
+            } else if act == 421 {
+                draft.gba = ""; set_label(m, dlg, 402, bios_display_name(draft.gba))
+            } else if act == 422 {
+                draft.dmg = ""; set_label(m, dlg, 404, bios_display_name(draft.dmg))
+            } else if act == 423 {
+                draft.cgb = ""; set_label(m, dlg, 406, bios_display_name(draft.cgb))
+            }
+        }
+        if U32.GetMessageW(msg, 0, 0, 0) <= 0 { mw32(m, ST_RUN, 0); break }
+        if U32.IsDialogMessageW(dlg, msg) == 0 {
+            let _ = U32.TranslateMessage(msg)
+            let _ = U32.DispatchMessageW(msg)
+        }
+    }
+    let _ = U32.EnableWindow(hwnd, 1)
+    let _ = U32.DestroyWindow(dlg)
+    let _ = U32.SetActiveWindow(hwnd)
+    mw32(m, PANEL, 0)
+    (accepted, use_bios, draft)
+}

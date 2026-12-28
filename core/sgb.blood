@@ -1,0 +1,426 @@
+namespace bba.core
+
+// Super Game Boy (SGB / SGB2) command processor and 256x224 border renderer.
+// State lives in g.scratch at SC_SGB (0x81000..0x8FFFF, 60 KiB):
+//   +0x0000..0x007F: control/receiver scalars
+//   +0x0080..0x00FF: 7 x 16 = 112-byte multi-packet buffer
+//   +0x0100..0x013F: 4 x 4 active SGB RGB555 palettes (32 bytes)
+//   +0x0140..0x02BF: 20 x 18 active tile attribute map (360 bytes, values 0..3)
+//   +0x0300..0x03FF: 64 x u16 border palettes (4 palettes x 16 RGB555 colors = 128 bytes)
+//   +0x0400..0x0BFF: 32 x 28 SNES border tilemap (2048 bytes)
+//   +0x1000..0x2FFF: 256 x 32-byte 4bpp SNES border tiles (8192 bytes)
+//   +0x3000..0x3FFF: 512 x 8-byte SGB system palettes (4096 bytes)
+//   +0x4000..0x4FFF: 45 x 90-byte stored ATF tables (4050 bytes)
+
+pub const SC_SGB: u64 = 0x81000
+const SGB_ENABLED: u64 = SC_SGB + 0       // u32 1 if cart has SGB flag (0x146==3) or .sgb
+const SGB_PAL_ON: u64 = SC_SGB + 4        // u32 1 once any PAL/PAL_SET command applied
+const SGB_BORDER_ON: u64 = SC_SGB + 8     // u32 1 once PCT_TRN loaded a border
+const SGB_MASK_MODE: u64 = SC_SGB + 12    // u32 MASK_EN mode (0=normal, 1=freeze, 2=black, 3=color0)
+const SGB_MLT_COUNT: u64 = SC_SGB + 16    // u32 multiplayer joypad count (1, 2, or 4)
+const SGB_MLT_CUR: u64 = SC_SGB + 20      // u32 active multiplayer joypad ID (0..3)
+const SGB_RX_ACTIVE: u64 = SC_SGB + 24    // u32 1 while receiving 128-bit packet
+const SGB_RX_BIT: u64 = SC_SGB + 28       // u32 bit index within current packet (0..128)
+const SGB_RX_PKT: u64 = SC_SGB + 32       // u32 current packet index (0..6)
+const SGB_RX_TOTAL: u64 = SC_SGB + 36     // u32 expected packet count (1..7)
+const SGB_PREV_JOYP: u64 = SC_SGB + 40    // u32 previous JOYP bits 4..5
+const SGB_PKT_BUF: u64 = SC_SGB + 0x0080
+const SGB_PAL_BUF: u64 = SC_SGB + 0x0100
+const SGB_ATF_BUF: u64 = SC_SGB + 0x0140
+const SGB_BPAL_BUF: u64 = SC_SGB + 0x0300
+const SGB_BMAP_BUF: u64 = SC_SGB + 0x0400
+const SGB_BCHR_BUF: u64 = SC_SGB + 0x1000
+const SGB_SYSPAL_BUF: u64 = SC_SGB + 0x3000
+const SGB_ATFTBL_BUF: u64 = SC_SGB + 0x4000
+
+@overflow(wrap)
+pub fn sgb_init(g: Gba, is_sgb_cart: bool) needs { std.Unsafe } {
+    let i: u64 = 0
+    while i < 0x5000 { g.scratch.write_at(SC_SGB + i, 0); i += 1 }
+    sc_set(g, SGB_ENABLED, if is_sgb_cart { 1 } else { 0 })
+    sc_set(g, SGB_MLT_COUNT, 1)
+    sc_set(g, SGB_PREV_JOYP, 0x30)
+    // Default SGB border display preference on (can be toggled by GUI).
+    if sc_get(g, CFG_SGB_BORDER) > 1 { sc_set(g, CFG_SGB_BORDER, 1) }
+}
+
+pub fn sgb_set_border_enabled(g: Gba, on: bool) needs { std.Unsafe } {
+    sc_set(g, CFG_SGB_BORDER, if on { 1 } else { 0 })
+}
+
+pub fn sgb_border_active(g: Gba) -> bool needs { std.Unsafe } {
+    g.system == 1 && sc_get(g, SGB_ENABLED) != 0 && sc_get(g, SGB_BORDER_ON) != 0 && sc_get(g, CFG_SGB_BORDER) != 0
+}
+
+pub fn sgb_pal_active(g: Gba) -> bool needs { std.Unsafe } {
+    g.system == 1 && sc_get(g, SGB_ENABLED) != 0 && sc_get(g, SGB_PAL_ON) != 0
+}
+
+pub fn sgb_mask_mode(g: Gba) -> u32 needs { std.Unsafe } {
+    if g.system == 1 && sc_get(g, SGB_ENABLED) != 0 { sc_get(g, SGB_MASK_MODE) } else { 0 }
+}
+
+@overflow(wrap)
+pub fn sgb_joyp_id(g: Gba) -> u32 needs { std.Unsafe } {
+    if sc_get(g, SGB_ENABLED) == 0 || sc_get(g, SGB_MLT_COUNT) <= 1 { return 0x0F }
+    0x0F - (sc_get(g, SGB_MLT_CUR) & 3)
+}
+
+@inline(always)
+@overflow(wrap)
+fn sgb_set_color(g: Gba, pal: u32, idx: u32, rgb555: u32) needs { std.Unsafe } {
+    let off = SGB_PAL_BUF + ((pal & 3) * 8 + (idx & 3) * 2).to_u64()
+    put16(g.scratch, off, rgb555 & 0x7FFF)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn sgb_pixel_color(g: Gba, tx: u32, ty: u32, shade: u32) -> u32 needs { std.Unsafe } {
+    let cx = if tx < 20 { tx } else { 19 }
+    let cy = if ty < 18 { ty } else { 17 }
+    let pal = g.scratch.read_at(SGB_ATF_BUF + (cy * 20 + cx).to_u64()).to_u32() & 3
+    let s = shade & 3
+    let off = SGB_PAL_BUF + ((if s == 0 { 0 } else { pal }) * 8 + s * 2).to_u64()
+    rgb555_to_fb(le16(g.scratch, off))
+}
+
+/// Copies 4096 bytes of current GB VRAM display data (using LCDC tile/map layout) as SGB transfer data.
+@overflow(wrap)
+fn sgb_vram_transfer(g: Gba, dst_off: u64, bytes: u64) needs { std.Unsafe } {
+    let lcd = gb_io(g, 0x40)
+    let map_base: u32 = if (lcd & 8) != 0 { 0x1C00 } else { 0x1800 }
+    let unsigned_tiles = (lcd & 16) != 0
+    let out_i: u64 = 0
+    let ty: u32 = 0
+    while ty < 18 && out_i < bytes {
+        let tx: u32 = 0
+        while tx < 20 && out_i < bytes {
+            let tile = g.vram.read_at((map_base + ty * 32 + tx).to_u64()).to_u32()
+            let tbase: u64 = if !unsigned_tiles && tile < 128 { (4096 + tile * 16).to_u64() } else { (tile * 16).to_u64() }
+            let k: u64 = 0
+            while k < 16 && out_i < bytes {
+                g.scratch.write_at(dst_off + out_i, g.vram.read_at(tbase + k))
+                out_i += 1
+                k += 1
+            }
+            tx += 1
+        }
+        ty += 1
+    }
+}
+
+@overflow(wrap)
+fn sgb_apply_atf_table(g: Gba, idx: u32) needs { std.Unsafe } {
+    if idx >= 45 { return }
+    let base = SGB_ATFTBL_BUF + (idx * 90).to_u64()
+    let ty: u32 = 0
+    while ty < 18 {
+        let b: u32 = 0
+        while b < 5 {
+            let v = g.scratch.read_at(base + (ty * 5 + b).to_u64()).to_u32()
+            g.scratch.write_at(SGB_ATF_BUF + (ty * 20 + b * 4 + 0).to_u64(), ((v >> 6) & 3).to_u8())
+            g.scratch.write_at(SGB_ATF_BUF + (ty * 20 + b * 4 + 1).to_u64(), ((v >> 4) & 3).to_u8())
+            g.scratch.write_at(SGB_ATF_BUF + (ty * 20 + b * 4 + 2).to_u64(), ((v >> 2) & 3).to_u8())
+            g.scratch.write_at(SGB_ATF_BUF + (ty * 20 + b * 4 + 3).to_u64(), (v & 3).to_u8())
+            b += 1
+        }
+        ty += 1
+    }
+}
+
+@overflow(wrap)
+fn sgb_exec_command(g: Gba) needs { std.Unsafe } {
+    let b0 = g.scratch.read_at(SGB_PKT_BUF).to_u32()
+    let cmd = b0 >> 3
+    if cmd <= 3 {
+        // PAL01 (0), PAL23 (1), PAL03 (2), PAL12 (3)
+        let p_a: u32 = match cmd { 0 => 0, 1 => 2, 2 => 0, _ => 1 }
+        let p_b: u32 = match cmd { 0 => 1, 1 => 3, 2 => 3, _ => 2 }
+        let c0 = le16(g.scratch, SGB_PKT_BUF + 1)
+        sgb_set_color(g, 0, 0, c0)
+        sgb_set_color(g, 1, 0, c0)
+        sgb_set_color(g, 2, 0, c0)
+        sgb_set_color(g, 3, 0, c0)
+        sgb_set_color(g, p_a, 1, le16(g.scratch, SGB_PKT_BUF + 3))
+        sgb_set_color(g, p_a, 2, le16(g.scratch, SGB_PKT_BUF + 5))
+        sgb_set_color(g, p_a, 3, le16(g.scratch, SGB_PKT_BUF + 7))
+        sgb_set_color(g, p_b, 1, le16(g.scratch, SGB_PKT_BUF + 9))
+        sgb_set_color(g, p_b, 2, le16(g.scratch, SGB_PKT_BUF + 11))
+        sgb_set_color(g, p_b, 3, le16(g.scratch, SGB_PKT_BUF + 13))
+        sc_set(g, SGB_PAL_ON, 1)
+    } else if cmd == 0x04 {
+        // ATTR_BLK
+        let n = g.scratch.read_at(SGB_PKT_BUF + 1).to_u32()
+        let di: u32 = 0
+        while di < n && di < 18 {
+            let off = SGB_PKT_BUF + 2 + (di * 6).to_u64()
+            let ctrl = g.scratch.read_at(off).to_u32()
+            let pset = g.scratch.read_at(off + 1).to_u32()
+            let x1 = g.scratch.read_at(off + 2).to_u32() & 31
+            let y1 = g.scratch.read_at(off + 3).to_u32() & 31
+            let x2 = g.scratch.read_at(off + 4).to_u32() & 31
+            let y2 = g.scratch.read_at(off + 5).to_u32() & 31
+            let p_in = pset & 3
+            let p_bd = (pset >> 2) & 3
+            let p_out = (pset >> 4) & 3
+            let do_in = (ctrl & 1) != 0
+            let do_bd = (ctrl & 2) != 0
+            let do_out = (ctrl & 4) != 0
+            let ty: u32 = 0
+            while ty < 18 {
+                let tx: u32 = 0
+                while tx < 20 {
+                    let inside = tx > x1 && tx < x2 && ty > y1 && ty < y2
+                    let outside = tx < x1 || tx > x2 || ty < y1 || ty > y2
+                    let border = !inside && !outside
+                    let at = SGB_ATF_BUF + (ty * 20 + tx).to_u64()
+                    if inside && do_in { g.scratch.write_at(at, p_in.to_u8()) }
+                    else if border && do_bd { g.scratch.write_at(at, p_bd.to_u8()) }
+                    else if border && do_in && !do_bd { g.scratch.write_at(at, p_in.to_u8()) }
+                    else if border && do_out && !do_bd { g.scratch.write_at(at, p_out.to_u8()) }
+                    else if outside && do_out { g.scratch.write_at(at, p_out.to_u8()) }
+                    tx += 1
+                }
+                ty += 1
+            }
+            di += 1
+        }
+    } else if cmd == 0x05 {
+        // ATTR_LIN
+        let n = g.scratch.read_at(SGB_PKT_BUF + 1).to_u32()
+        let di: u32 = 0
+        while di < n && di < 110 {
+            let v = g.scratch.read_at(SGB_PKT_BUF + 2 + di.to_u64()).to_u32()
+            let line = v & 0x1F
+            let pal = ((v >> 5) & 3).to_u8()
+            if (v & 0x80) != 0 {
+                if line < 18 {
+                    let tx: u32 = 0
+                    while tx < 20 { g.scratch.write_at(SGB_ATF_BUF + (line * 20 + tx).to_u64(), pal); tx += 1 }
+                }
+            } else {
+                if line < 20 {
+                    let ty: u32 = 0
+                    while ty < 18 { g.scratch.write_at(SGB_ATF_BUF + (ty * 20 + line).to_u64(), pal); ty += 1 }
+                }
+            }
+            di += 1
+        }
+    } else if cmd == 0x06 {
+        // ATTR_DIV
+        let v = g.scratch.read_at(SGB_PKT_BUF + 1).to_u32()
+        let coord = g.scratch.read_at(SGB_PKT_BUF + 2).to_u32() & 0x1F
+        let p_after = (v & 3).to_u8()
+        let p_before = ((v >> 2) & 3).to_u8()
+        let p_on = ((v >> 4) & 3).to_u8()
+        let horiz = (v & 0x40) != 0
+        let ty: u32 = 0
+        while ty < 18 {
+            let tx: u32 = 0
+            while tx < 20 {
+                let c = if horiz { ty } else { tx }
+                let pal = if c < coord { p_before } else if c == coord { p_on } else { p_after }
+                g.scratch.write_at(SGB_ATF_BUF + (ty * 20 + tx).to_u64(), pal)
+                tx += 1
+            }
+            ty += 1
+        }
+    } else if cmd == 0x07 {
+        // ATTR_CHR
+        let x0 = g.scratch.read_at(SGB_PKT_BUF + 1).to_u32() & 31
+        let y0 = g.scratch.read_at(SGB_PKT_BUF + 2).to_u32() & 31
+        let count = le16(g.scratch, SGB_PKT_BUF + 3)
+        let vert = (g.scratch.read_at(SGB_PKT_BUF + 5).to_u32() & 1) != 0
+        let x = x0
+        let y = y0
+        let i: u32 = 0
+        while i < count && i < 360 {
+            let byte = g.scratch.read_at(SGB_PKT_BUF + 6 + (i >> 2).to_u64()).to_u32()
+            let shift = (3 - (i & 3)) * 2
+            let pal = ((byte >> shift) & 3).to_u8()
+            if x < 20 && y < 18 {
+                g.scratch.write_at(SGB_ATF_BUF + (y * 20 + x).to_u64(), pal)
+            }
+            if vert {
+                y += 1
+                if y >= 18 { y = 0; x += 1 }
+            } else {
+                x += 1
+                if x >= 20 { x = 0; y += 1 }
+            }
+            i += 1
+        }
+    } else if cmd == 0x0A {
+        // PAL_SET
+        let p: u32 = 0
+        while p < 4 {
+            let idx = le16(g.scratch, SGB_PKT_BUF + 1 + (p * 2).to_u64()) & 0x1FF
+            let src = SGB_SYSPAL_BUF + (idx * 8).to_u64()
+            let c: u32 = 0
+            while c < 4 {
+                let col = le16(g.scratch, src + (c * 2).to_u64())
+                if c == 0 {
+                    if p == 0 {
+                        sgb_set_color(g, 0, 0, col)
+                        sgb_set_color(g, 1, 0, col)
+                        sgb_set_color(g, 2, 0, col)
+                        sgb_set_color(g, 3, 0, col)
+                    }
+                } else {
+                    sgb_set_color(g, p, c, col)
+                }
+                c += 1
+            }
+            p += 1
+        }
+        sc_set(g, SGB_PAL_ON, 1)
+        let flags = g.scratch.read_at(SGB_PKT_BUF + 9).to_u32()
+        if (flags & 0x80) != 0 { sgb_apply_atf_table(g, flags & 0x3F) }
+        if (flags & 0x40) != 0 { sc_set(g, SGB_MASK_MODE, 0) }
+    } else if cmd == 0x0B {
+        // PAL_TRN
+        sgb_vram_transfer(g, SGB_SYSPAL_BUF, 4096)
+    } else if cmd == 0x11 {
+        // MLT_REQ
+        let mode = g.scratch.read_at(SGB_PKT_BUF + 1).to_u32() & 3
+        let cnt: u32 = match mode { 1 => 2, 3 => 4, _ => 1 }
+        sc_set(g, SGB_MLT_COUNT, cnt)
+        sc_set(g, SGB_MLT_CUR, 0)
+    } else if cmd == 0x13 {
+        // CHR_TRN: bit 0 selects upper 128 tiles (offset 4096)
+        let hi = g.scratch.read_at(SGB_PKT_BUF + 1).to_u32() & 1
+        sgb_vram_transfer(g, SGB_BCHR_BUF + (hi * 4096).to_u64(), 4096)
+    } else if cmd == 0x14 {
+        // PCT_TRN: 2048 bytes map + 128 bytes palettes (at +2048)
+        let tmp_off = SGB_BMAP_BUF
+        sgb_vram_transfer(g, tmp_off, 2176)
+        let pi: u64 = 0
+        while pi < 128 {
+            g.scratch.write_at(SGB_BPAL_BUF + pi, g.scratch.read_at(tmp_off + 2048 + pi))
+            pi += 1
+        }
+        sc_set(g, SGB_BORDER_ON, 1)
+    } else if cmd == 0x15 {
+        // ATTR_TRN
+        sgb_vram_transfer(g, SGB_ATFTBL_BUF, 4050)
+    } else if cmd == 0x16 {
+        // ATTR_SET
+        let flags = g.scratch.read_at(SGB_PKT_BUF + 1).to_u32()
+        sgb_apply_atf_table(g, flags & 0x3F)
+        if (flags & 0x40) != 0 { sc_set(g, SGB_MASK_MODE, 0) }
+    } else if cmd == 0x17 {
+        // MASK_EN
+        sc_set(g, SGB_MASK_MODE, g.scratch.read_at(SGB_PKT_BUF + 1).to_u32() & 3)
+    }
+}
+
+/// Processes a write to GB JOYP (`0xFF00`) for SGB serial packet reception and MLT_REQ cycling.
+@overflow(wrap)
+pub fn sgb_joyp_write(g: Gba, v: u32) needs { std.Unsafe } {
+    if sc_get(g, SGB_ENABLED) == 0 { return }
+    let sel = v & 0x30
+    let prev = sc_get(g, SGB_PREV_JOYP)
+    sc_set(g, SGB_PREV_JOYP, sel)
+    // MLT_REQ: rising edge of P15 (0x20) when multiplayer active advances controller ID.
+    if sc_get(g, SGB_MLT_COUNT) > 1 && (prev & 0x20) == 0 && (sel & 0x20) != 0 {
+        sc_set(g, SGB_MLT_CUR, (sc_get(g, SGB_MLT_CUR) + 1) % sc_get(g, SGB_MLT_COUNT))
+    }
+    if sel == 0x00 {
+        // Reset pulse starts a 128-bit packet.
+        if sc_get(g, SGB_RX_ACTIVE) == 0 {
+            sc_set(g, SGB_RX_PKT, 0)
+            sc_set(g, SGB_RX_TOTAL, 1)
+        }
+        sc_set(g, SGB_RX_ACTIVE, 1)
+        sc_set(g, SGB_RX_BIT, 0)
+        return
+    }
+    if sc_get(g, SGB_RX_ACTIVE) == 0 || sel == 0x30 || sel == prev { return }
+    let bit_val: u32 = if sel == 0x10 { 1 } else { 0 } // P14=1,P15=0 -> 1; P14=0,P15=1 -> 0
+    let bi = sc_get(g, SGB_RX_BIT)
+    let pi = sc_get(g, SGB_RX_PKT)
+    if bi < 128 {
+        let byte_idx = SGB_PKT_BUF + (pi * 16 + (bi >> 3)).to_u64()
+        let shift = bi & 7
+        let cur = if shift == 0 { 0 } else { g.scratch.read_at(byte_idx).to_u32() }
+        g.scratch.write_at(byte_idx, (cur | (bit_val << shift)).to_u8())
+        sc_set(g, SGB_RX_BIT, bi + 1)
+    } else {
+        // Stop bit received: complete packet.
+        if pi == 0 {
+            let cnt = g.scratch.read_at(SGB_PKT_BUF).to_u32() & 7
+            sc_set(g, SGB_RX_TOTAL, if cnt >= 1 && cnt <= 7 { cnt } else { 1 })
+        }
+        let next_pkt = pi + 1
+        if next_pkt >= sc_get(g, SGB_RX_TOTAL) {
+            sc_set(g, SGB_RX_ACTIVE, 0)
+            sc_set(g, SGB_RX_PKT, 0)
+            sgb_exec_command(g)
+        } else {
+            sc_set(g, SGB_RX_PKT, next_pkt)
+            sc_set(g, SGB_RX_BIT, 0)
+        }
+    }
+}
+
+/// Composes the 256x224 SGB border frame with the live 160x144 GB framebuffer centered at (48, 40).
+@overflow(wrap)
+pub fn sgb_compose_border(g: Gba, dst: std.ffi.MutPtr<u32>) needs { std.Unsafe } {
+    let backdrop = rgb555_to_fb(le16(g.scratch, SGB_PAL_BUF))
+    let ty: u32 = 0
+    while ty < 28 {
+        let tx: u32 = 0
+        while tx < 32 {
+            let entry = le16(g.scratch, SGB_BMAP_BUF + ((ty * 32 + tx) * 2).to_u64())
+            let tile = entry & 0xFF
+            let pal = ((entry >> 10) & 7)
+            let pal_idx: u32 = if pal >= 4 { pal - 4 } else { 0 }
+            let hflip = (entry & 0x4000) != 0
+            let vflip = (entry & 0x8000) != 0
+            let py: u32 = 0
+            while py < 8 {
+                let sy = if vflip { 7 - py } else { py }
+                let tbase = SGB_BCHR_BUF + (tile * 32).to_u64()
+                let p0 = g.scratch.read_at(tbase + (sy * 2).to_u64()).to_u32()
+                let p1 = g.scratch.read_at(tbase + (sy * 2 + 1).to_u64()).to_u32()
+                let p2 = g.scratch.read_at(tbase + (16 + sy * 2).to_u64()).to_u32()
+                let p3 = g.scratch.read_at(tbase + (16 + sy * 2 + 1).to_u64()).to_u32()
+                let y = ty * 8 + py
+                let px: u32 = 0
+                while px < 8 {
+                    let sx = if hflip { px } else { 7 - px }
+                    let ci = ((p0 >> sx) & 1) | (((p1 >> sx) & 1) << 1) | (((p2 >> sx) & 1) << 2) | (((p3 >> sx) & 1) << 3)
+                    let x = tx * 8 + px
+                    let col: u32 = if ci == 0 {
+                        backdrop
+                    } else {
+                        rgb555_to_fb(le16(g.scratch, SGB_BPAL_BUF + (pal_idx * 32 + ci * 2).to_u64()))
+                    }
+                    dst.write_at((y * 256 + x).to_u64(), col)
+                    px += 1
+                }
+                py += 1
+            }
+            tx += 1
+        }
+        ty += 1
+    }
+    // Blit the live 160x144 Game Boy frame into the center viewport (48..207, 40..183).
+    let mask = sgb_mask_mode(g)
+    let gy: u32 = 0
+    while gy < 144 {
+        let gx: u32 = 0
+        while gx < 160 {
+            let col: u32 = if mask == 2 {
+                0xFF00_0000
+            } else if mask == 3 {
+                backdrop
+            } else {
+                g.fb.read_at((gy * 160 + gx).to_u64())
+            }
+            dst.write_at(((gy + 40) * 256 + (gx + 48)).to_u64(), col)
+            gx += 1
+        }
+        gy += 1
+    }
+}

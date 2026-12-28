@@ -1504,3 +1504,138 @@ test "LCD color correction, interframe blending, pixel grid, DMG palettes and PN
         destroy(g)
     }
 }
+
+fn test_put_u32(mut b: Vec<u8>, off: u64, w: u32) {
+    b[off] = (w & 0xFF).to_u8()
+    b[off + 1] = ((w >> 8) & 0xFF).to_u8()
+    b[off + 2] = ((w >> 16) & 0xFF).to_u8()
+    b[off + 3] = ((w >> 24) & 0xFF).to_u8()
+}
+
+fn test_rfu_xfer(g: Gba, w: u32) -> u32 needs { std.Unsafe } {
+    io_write32(g, R_SIOMULTI0, w)
+    io_write16(g, R_RCNT, 0)
+    io_write16(g, R_SIOCNT, 0x1081) // Normal 32-bit, internal clock, start
+    io_r32(g, R_SIOMULTI0.to_u64())
+}
+
+test "optional real GBA BIOS boots from 0x00000000 and handles hardware SWI vector 0x08" {
+    provide { Mem, std.Unsafe } {
+        let rom: Vec<u8> = Vec.filled(256, 0)
+        // mov r1, #0x02000000 (E3A01402); swi #0x55 (EF000055); str r0,[r1] (E5810000); b $ (EAFFFFFE)
+        test_put_u32(mut rom, 0, 0xE3A0_1402)
+        test_put_u32(mut rom, 4, 0xEF00_0055)
+        test_put_u32(mut rom, 8, 0xE581_0000)
+        test_put_u32(mut rom, 12, 0xEAFF_FFFE)
+        let g = start(rom)
+
+        // Synthetic 16 KiB GBA BIOS:
+        // 0x00: b 0x40 (EA00000E)
+        // 0x08 (SWI vector): mov r0, #0x99 (E3A00099); movs pc, lr (E1B0F00E)
+        // 0x40 (Reset): mov r2, #0x08000000 (E3A02408); bx r2 (E12FFF12)
+        let bios: Vec<u8> = Vec.filled(16384, 0)
+        test_put_u32(mut bios, 0x00, 0xEA00_000E)
+        test_put_u32(mut bios, 0x08, 0xE3A0_0099)
+        test_put_u32(mut bios, 0x0C, 0xE1B0_F00E)
+        test_put_u32(mut bios, 0x40, 0xE3A0_2408)
+        test_put_u32(mut bios, 0x44, 0xE12F_FF12)
+
+        assert load_bios_rom(g, bios)
+        assert bios_mode(g) == BIOS_MODE_GBA
+        assert rget(g, 15) == 0x0000_0008
+        let st: u32 = 0
+        while st < 12 { step_instruction(g); st += 1 }
+        assert read32(g, 0x0200_0000) == 0x99
+        destroy(g)
+    }
+}
+
+test "GBA Wireless Adapter (RFU) exchanges beacons and wireless data between two consoles" {
+    provide { Mem, std.Unsafe } {
+        let a = start(tiny_rom())
+        let b = start(tiny_rom())
+        rfu_set_enabled(a, true)
+        rfu_set_enabled(b, true)
+        // Adapter presence check
+        assert test_rfu_xfer(a, 0xB0BB_8001) == 0xB0BB_8001
+        // Host A sets broadcast beacon (1 word: 0x504B4D4E) and starts hosting
+        let _ = test_rfu_xfer(a, 0x9966_0116)
+        let _ = test_rfu_xfer(a, 0x504B_4D4E)
+        assert (test_rfu_xfer(a, 0x8000_0000) & 0xFF) == 0x96
+        let _ = test_rfu_xfer(a, 0x9966_0019)
+        assert (test_rfu_xfer(a, 0x8000_0000) & 0xFF) == 0x99
+
+        // Link A and B, child B polls search and discovers A's beacon
+        rfu_link_pair(a, b)
+        let _ = test_rfu_xfer(b, 0x9966_001D)
+        let hdr = test_rfu_xfer(b, 0x8000_0000)
+        assert (hdr & 0xFF) == 0x9D && ((hdr >> 8) & 0xFF) == 7
+        let host_id = test_rfu_xfer(b, 0x8000_0000)
+        let b0 = test_rfu_xfer(b, 0x8000_0000)
+        assert host_id == 0x1234 && b0 == 0x504B_4D4E
+        let k: u32 = 0
+        while k < 5 { let _ = test_rfu_xfer(b, 0x8000_0000); k += 1 }
+
+        // Host A sends wireless payload [0xDEADBEEF], B receives it via RECV_DATA (0x26)
+        let _ = test_rfu_xfer(a, 0x9966_0124)
+        let _ = test_rfu_xfer(a, 0xDEAD_BEEF)
+        let _ = test_rfu_xfer(a, 0x8000_0000)
+        rfu_link_pair(a, b)
+        let _ = test_rfu_xfer(b, 0x9966_0026)
+        let rhdr = test_rfu_xfer(b, 0x8000_0000)
+        assert (rhdr & 0xFF) == 0xA6 && ((rhdr >> 8) & 0xFF) == 1
+        assert test_rfu_xfer(b, 0x8000_0000) == 0xDEAD_BEEF
+        destroy(b)
+        destroy(a)
+    }
+}
+
+test "pure-Blood 7z extractor decodes Copy and LZMA2 7z archives" {
+    // Build a minimal valid .7z archive containing "test.gba" compressed with LZMA2 (uncompressed chunk + LZMA chunk)
+    let rom: Vec<u8> = Vec.filled(256, 0x42)
+    rom[0] = 0x00; rom[1] = 0x00; rom[2] = 0x00; rom[3] = 0xEA
+    // LZMA2 stream: ctrl=0x01 (uncompressed reset dict), size_minus_1=255 (0x00, 0xFF), 256 payload bytes, end=0x00
+    let pack: Vec<u8> = [0x01, 0x00, 0xFF]
+    pack.push_bytes(rom)
+    pack.push_byte(0x00)
+    // Build kHeader
+    let hdr: Vec<u8> = [
+        0x01,       // kHeader
+        0x04,       // kMainStreamsInfo
+        0x06, 0x00, 0x01, 0x09, // kPackInfo: packPos=0, numPack=1, kSize
+    ]
+    // pack.len() = 260 -> 7z u64 encoding: 0x80 | 0x01, 0x04 (0x104 = 260)
+    hdr.push_byte(0x81)
+    hdr.push_byte(0x04)
+    hdr.push_byte(0x00) // end PackInfo
+    // kUnPackInfo: kFolder(1, ext=0, 1 coder: flags=0x21 (id=1B, hasProps), id=0x21 (LZMA2), propsLen=1, prop=0x00)
+    hdr.push_bytes([0x07, 0x0B, 0x01, 0x00, 0x01, 0x21, 0x21, 0x01, 0x00])
+    // kCodersUnPackSize: 256 -> 0x81, 0x00; end UnPackInfo; end MainStreamsInfo
+    hdr.push_bytes([0x0C, 0x81, 0x00, 0x00, 0x00])
+    // kFilesInfo: 1 file, kName ("test.gba" UTF-16LE + NUL = 18 bytes + 1 external byte = 19)
+    hdr.push_bytes([0x05, 0x01, 0x11, 19, 0x00])
+    let fname = std.utf16.utf8_to_utf16("test.gba")
+    let ni: u64 = 0
+    while ni < fname.len() {
+        hdr.push_byte((fname[ni] & 0xFF).to_u8())
+        hdr.push_byte(((fname[ni] >> 8) & 0xFF).to_u8())
+        ni += 1
+    }
+    hdr.push_bytes([0x00, 0x00, 0x00, 0x00]) // NUL + end FilesInfo + end Header
+
+    // 32-byte 7z signature header
+    let start_hdr: Vec<u8> = []
+    start_hdr.push_u32_le(pack.len().to_u32())
+    start_hdr.push_u32_le(0)
+    start_hdr.push_u32_le(hdr.len().to_u32())
+    start_hdr.push_u32_le(0)
+    start_hdr.push_u32_le(crc32_bytes(hdr))
+    let arc: Vec<u8> = [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C, 0x00, 0x04]
+    arc.push_u32_le(crc32_bytes(start_hdr))
+    arc.push_bytes(start_hdr)
+    arc.push_bytes(pack)
+    arc.push_bytes(hdr)
+
+    let .Some(ext) = sevenzip_extract_cartridge(arc) else { assert false; return }
+    assert ext.0 == "test.gba" && ext.1.len() == 256 && ext.1[3] == 0xEA && ext.1[100] == 0x42
+}
