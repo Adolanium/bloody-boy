@@ -33,6 +33,9 @@ pub extern service U32 {
     fn EnableThemeDialogTexture(dialog: u64, flags: u32) -> i32 = "EnableThemeDialogTexture"
     @c_symbol("bba_settings_proc")
     fn settings_sym() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> u64>
+    @c_symbol("bba_cheats_proc")
+    fn cheats_sym() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> u64>
+    fn GetWindowTextW(hwnd: u64, dst: u64, max_chars: i32) -> i32 = "GetWindowTextW"
     fn DwmSetWindowAttribute(hwnd: u64, attr: u32, value: u64, size: u32) -> i32 = "DwmSetWindowAttribute"
     fn SetWindowTheme(hwnd: u64, app: u64, ids: u64) -> i32 = "SetWindowTheme"
     fn SetMenuInfo(menu: u64, info: u64) -> i32 = "SetMenuInfo"
@@ -177,7 +180,7 @@ const OFF_WAVEFMT: u64 = 0x1000  // WAVEFORMATEX (20 bytes)
 const OFF_HDRS: u64 = 0x1040     // 4 x WAVEHDR (48 bytes each)
 const OFF_ABUF: u64 = 0x2000     // 4 x 4096 byte sample buffers
 const OFF_RING: u64 = 0x7000     // 16384 frames x 4 bytes staging ring
-const MEM_SIZE: u64 = 0x30000
+const MEM_SIZE: u64 = 0x40000
 const RING_FRAMES: u32 = 16384
 const ABUF_FRAMES: u32 = 1024
 const ABUF_BYTES: u32 = 4096
@@ -319,6 +322,9 @@ fn build_menu(m: std.ffi.MutPtr<u8>) needs { U32, std.Unsafe } {
     menu_item(m, link, 191, "&Connect to local host (127.0.0.1:41952)")
     menu_item(m, link, 0, "")
     menu_item(m, link, 192, "&Disconnect")
+    menu_item(m, emu, 0, "")
+    menu_item(m, emu, 195, "C&heats...\tF3")
+    menu_item(m, emu, 196, "Enable c&heats")
     let view = submenu(m, bar, "&View")
     menu_item(m, view, 16, "&Fullscreen")
     menu_item(m, view, 64, "&Integer scaling")
@@ -350,11 +356,12 @@ fn check_item(bar: u64, id: u32, checked: bool) needs { U32 } {
     let _ = U32.CheckMenuItem(bar, id, if checked { 8 } else { 0 })
 }
 
-fn refresh_menu(m: std.ffi.MutPtr<u8>, paused: bool, speed: u32, mute: u32) needs { U32, std.Unsafe } {
+fn refresh_menu(m: std.ffi.MutPtr<u8>, paused: bool, speed: u32, mute: u32, cheats_on: bool) needs { U32, std.Unsafe } {
     let bar = mr64(m, ST_MENU)
     check_item(bar, 95, dark(m))
     check_item(bar, 1, paused)
     check_item(bar, 64, mr32(m, ST_INTSCALE) != 0)
+    check_item(bar, 196, cheats_on)
     let slot = mr32(m, ST_SLOT)
     let solar = mr32(m, ST_SOLAR)
     let i: u32 = 0
@@ -467,6 +474,7 @@ fn wnd_inner(hwnd: u64, msg: u32, wp: u64, lp: u64) -> u64 needs { U32, G32, W32
         let vk = (wp & 0xFF).to_u32()
         if vk == 0x70 { choose_command(m, 93) }
         else if vk == 0x71 { choose_command(m, 94) }
+        else if vk == 0x72 { choose_command(m, 195) } // F3 cheats dialog
         else if vk == 0x75 { choose_command(m, 130) } // F6 quick save state
         else if vk == 0x76 { choose_command(m, 131) } // F7 quick load state
         else if vk == 0x77 { choose_command(m, 132) } // F8 cycle state slot
@@ -852,7 +860,7 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
     let theme_brush = mr64(m, THEME_BRUSH)
     defer { let _ = G32.DeleteObject(menu_font); let _ = G32.DeleteObject(theme_brush) }
     build_menu(m)
-    refresh_menu(m, false, m8(m, PROFILE + 1), m8(m, PROFILE + 4))
+    refresh_menu(m, false, m8(m, PROFILE + 1), m8(m, PROFILE + 4), true)
     U32.DragAcceptFiles(hwnd, 1)
     let _ = U32.ShowWindow(hwnd, 5)
     let _ = U32.UpdateWindow(hwnd)
@@ -911,6 +919,13 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
     let savp = sav_path_for(rom_path)
     let sv = std.sys.Fs.read(savp) ?? Vec.new()
     if sv.len() > 0 { bba.core.load_save(g, sv) }
+    let chtp = cht_path_for(rom_path)
+    let cht_raw = std.sys.Fs.read(chtp) ?? Vec.new()
+    let cht_parsed: (bool, Vec<bba.core.CheatEntry>) = if cht_raw.len() > 0 { bba.core.cheats_parse_file(cht_raw) } else { (true, Vec.new()) }
+    let cheats_master = cht_parsed.0
+    let cheats_list = cht_parsed.1
+    bba.core.cheats_set_enabled(g, cheats_master)
+    let active_cheats = bba.core.cheats_compile(g, cheats_list)
     let lc = bba.core.link_create()
     if cli_link_mode == 1 { let _ = bba.core.link_host(lc, g, cli_link_port) }
     else if cli_link_mode == 2 { let _ = bba.core.link_connect(lc, g, cli_link_ip, cli_link_port) }
@@ -928,7 +943,7 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
     let ff_idx = m8(m, PROFILE + 1)
     let mute_mode = m8(m, PROFILE + 4)
     let paused = false
-    refresh_menu(m, paused, ff_idx, mute_mode)
+    refresh_menu(m, paused, ff_idx, mute_mode, cheats_master)
     let running = true
 
     while running {
@@ -955,7 +970,7 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
             mw32(m, ST_CMD, 0)
             let choice = mr32(m, ST_CHOICE)
             mw32(m, ST_CHOICE, 0)
-            if choice == 93 || choice == 94 || (cmd & 0x120) != 0 { flush_audio(m) }
+            if choice == 93 || choice == 94 || choice == 195 || (cmd & 0x120) != 0 { flush_audio(m) }
             preferences(m, prefs, cmd, choice)
             ff_idx = m8(m, PROFILE + 1)
             mute_mode = m8(m, PROFILE + 4)
@@ -964,6 +979,29 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
                 fps_t0 = next_tick
                 fps_frames = 0
                 if mr32(m, ST_RUN) == 0 { continue }
+            }
+            if choice == 195 {
+                let res = edit_cheats(m, g.system, cheats_list, cheats_master)
+                cheats_master = res.1
+                cheats_list = res.2
+                if res.0 {
+                    bba.core.cheats_set_enabled(g, cheats_master)
+                    active_cheats = bba.core.cheats_compile(g, cheats_list)
+                    let bytes = bba.core.cheats_serialize(cheats_list, cheats_master)
+                    try { std.sys.Fs.write(chtp, bytes)? } catch { std.sys.IoError { .. } => () }
+                }
+                next_tick = std.sys.Clock.now()
+                fps_t0 = next_tick
+                fps_frames = 0
+                if mr32(m, ST_RUN) == 0 { continue }
+            }
+            if choice == 196 {
+                cheats_master = !cheats_master
+                bba.core.cheats_set_enabled(g, cheats_master)
+                if cheats_list.len() > 0 {
+                    let bytes = bba.core.cheats_serialize(cheats_list, cheats_master)
+                    try { std.sys.Fs.write(chtp, bytes)? } catch { std.sys.IoError { .. } => () }
+                }
             }
             if choice == 130 || (choice >= 141 && choice <= 149) {
                 let slot = if choice == 130 { mr32(m, ST_SLOT) } else { choice - 140 }
@@ -1036,6 +1074,13 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
                         savp = sav_path_for(rom_path)
                         let ns = std.sys.Fs.read(savp) ?? Vec.new()
                         if ns.len() > 0 { bba.core.load_save(g, ns) }
+                        chtp = cht_path_for(rom_path)
+                        let nc = std.sys.Fs.read(chtp) ?? Vec.new()
+                        let nparsed: (bool, Vec<bba.core.CheatEntry>) = if nc.len() > 0 { bba.core.cheats_parse_file(nc) } else { (true, Vec.new()) }
+                        cheats_master = nparsed.0
+                        cheats_list = nparsed.1
+                        bba.core.cheats_set_enabled(g, cheats_master)
+                        active_cheats = bba.core.cheats_compile(g, cheats_list)
                         paused = false
                     } else {
                         wstr(m, OFF_LABEL, "Unsupported or invalid cartridge. Choose a raw GB, GBC or GBA ROM.")
@@ -1043,7 +1088,7 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
                     }
                 }
             }
-            refresh_menu(m, paused, ff_idx, mute_mode)
+            refresh_menu(m, paused, ff_idx, mute_mode, cheats_master)
         }
 
         // Input state (keyboard + gamepad), cartridge sensors, and fast-forward / mute modes.
@@ -1145,8 +1190,11 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
             } else if ls.0 == 2 {
                 if ls.2 >= 2 { "  |  Link P${ls.1 + 1} (${ls.2}p)" } else { "  |  Link Connecting..." }
             } else { "" }
+            let cheat_tag = if cheats_master && active_cheats > 0 {
+                if active_cheats == 1 { "  |  1 cheat" } else { "  |  ${active_cheats} cheats" }
+            } else { "" }
             let console = if g.system == 2 { "GBC" } else if g.system == 1 { "GB" } else { "GBA" }
-            let title = "Bloody Boy  |  ${console}  |  ${status}${rate}  |  ${sound}${link_tag}${toast}"
+            let title = "Bloody Boy  |  ${console}  |  ${status}${rate}  |  ${sound}${link_tag}${cheat_tag}${toast}"
             wstr(m, OFF_TXT, title)
             let _ = U32.SetWindowTextW(hwnd, st + OFF_TXT)
         }

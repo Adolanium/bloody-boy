@@ -145,6 +145,7 @@ pub fn run_frame(g: Gba) -> u64 needs { std.Unsafe } {
         if (g.cpsr.read() & CPSR_T) != 0 { thumb_step(g) } else { arm_step(g) }
         if g.now.read() >= g.next.read() { let _ = advance_events(g) }
     }
+    if sc_get(g, SC_CHEAT) != 0 && sc_get(g, SC_CHEAT + 8) != 0 { cheats_apply_frame(g) }
     g.now.read() - start_cycle
 }
 
@@ -171,6 +172,7 @@ pub fn start(rom: [u8]) -> Gba needs { Mem, std.Unsafe } {
     sync_host_time(g0)
     if gb_supported(rom) { return gb_setup(g0) }
     let g1 = cart_setup(g0)
+    cheats_init(g1)
     let _ = reset(g1)
     g1
 }

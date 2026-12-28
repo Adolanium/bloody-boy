@@ -76,6 +76,7 @@ pub const SC_HW: u64 = 0x01C0
 pub const SC_APU: u64 = 0x1000
 pub const APU_WORDS: u64 = 256
 pub const SC_SIO: u64 = 0x1600
+pub const SC_CHEAT: u64 = 0x70000
 
 pub const AUDIO_CAP: u32 = 65536
 

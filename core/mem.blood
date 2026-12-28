@@ -4,18 +4,20 @@ namespace bba.core
 // when masking. The mapped file can end partway through a bus word.
 @inline(always)
 fn rom_byte(g: Gba, off: u32) -> u32 needs { std.Unsafe } {
-    if off < g.rom_bytes { g.rom.read_at(off.to_u64()).to_u32() } else { 0 }
+    let b = if off < g.rom_bytes { g.rom.read_at(off.to_u64()).to_u32() } else { 0 }
+    if g.system == 0 && sc_get(g, SC_CHEAT + 4) != 0 { cheat_patch_gba_rom8(g, off, b) } else { b }
 }
 
 @inline(always)
 fn rom_half(g: Gba, off: u32) -> u32 needs { std.Unsafe } {
-    if off + 2 <= g.rom_bytes { le16(g.rom, off.to_u64()) } else { rom_byte(g, off) }
+    let h = if off + 2 <= g.rom_bytes { le16(g.rom, off.to_u64()) } else { rom_byte(g, off) }
+    if g.system == 0 && sc_get(g, SC_CHEAT + 4) != 0 { cheat_patch_gba_rom16(g, off, h) } else { h }
 }
 
 @inline(always)
 fn rom_word(g: Gba, off: u32) -> u32 needs { std.Unsafe } {
-    if off + 4 <= g.rom_bytes { return le32(g.rom, off.to_u64()) }
-    rom_half(g, off) | (rom_half(g, off + 2) << 16)
+    let w = if off + 4 <= g.rom_bytes { le32(g.rom, off.to_u64()) } else { rom_half(g, off) | (rom_half(g, off + 2) << 16) }
+    if g.system == 0 && sc_get(g, SC_CHEAT + 4) != 0 { cheat_patch_gba_rom32(g, off, w) } else { w }
 }
 
 @inline(always)

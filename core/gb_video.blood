@@ -215,6 +215,7 @@ fn gb_frame(g: Gba) -> u64 needs { std.Unsafe } {
     let begin = g.now.read()
     let target = (g.frame.read().to_u64() + 1) * 70224
     while g.now.read() < target { gb_tick(g, gb_step(g)) }
+    if sc_get(g, SC_CHEAT) != 0 && sc_get(g, SC_CHEAT + 8) != 0 { cheats_apply_frame(g) }
     g.frame.write(g.frame.read() + 1)
     g.now.read() - begin
 }

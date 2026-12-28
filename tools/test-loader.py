@@ -348,4 +348,64 @@ with tempfile.TemporaryDirectory() as tmp:
     assert h0 == 0x1234 and h1 == 0xBEEF, f"GBA link host failed: {hex(h0)} {hex(h1)}"
     assert c0 == 0x1234 and c1 == 0xBEEF and (cs[4] & 0x3C) == 0x1C, f"GBA link client failed: {hex(c0)} {hex(c1)} sc={hex(cs[4])}"
 
-    print("All fourteen loader, EEPROM, ZIP and two-process TCP link integration cases passed.")
+    # 15. Headless GBA CodeBreaker + Raw ROM patch .cht integration test
+    gba_c_rom = folder / "cheat_gba.gba"
+    gba_c_cht = folder / "cheat_gba.cht"
+    gba_c_sav = folder / "cheat_gba.sav"
+    rom = bytearray(0x400)
+    # Loop: read u16 at EWRAM 0x02000100 (written by CodeBreaker) and u16 at ROM 0x08000200 (patched by Raw ROM cheat),
+    # store both into SRAM 0x0E000000..0x0E000003!
+    pb = 0x100
+    lit = lambda rn, idx, pc: 0xE59F0000 | (rn << 12) | ((pb + idx * 4) - (pc + 8))
+    insns = []; pc = lambda: len(insns) * 4
+    pool = [0x02000100, 0x08000200, 0x0E000000]
+    insns.append(lit(0, 0, pc()))
+    insns.append(lit(1, 1, pc()))
+    insns.append(lit(2, 2, pc()))
+    loop_i = len(insns)
+    insns.append(0xE1D030B0) # ldrh r3, [r0]
+    insns.append(0xE5C23000) # strb r3, [r2, #0]
+    insns.append(0xE1A03423) # mov r3, r3, lsr #8
+    insns.append(0xE5C23001) # strb r3, [r2, #1]
+    insns.append(0xE1D130B0) # ldrh r3, [r1]
+    insns.append(0xE5C23002) # strb r3, [r2, #2]
+    insns.append(0xE1A03423) # mov r3, r3, lsr #8
+    insns.append(0xE5C23003) # strb r3, [r2, #3]
+    insns.append(0xEA000000 | ((loop_i - len(insns) - 2) & 0xFFFFFF))
+    for i, w in enumerate(insns): struct.pack_into("<I", rom, i * 4, w)
+    for i, w in enumerate(pool): struct.pack_into("<I", rom, pb + i * 4, w)
+    struct.pack_into("<H", rom, 0x200, 0x1111)
+    gba_c_rom.write_bytes(rom)
+    gba_c_cht.write_text("# Bloody Boy Cheats v1\nmaster=1\n\n[CB HP]\nenabled=1\ntype=auto\n82000100 03E7\n\n[ROM Patch]\nenabled=1\ntype=raw\n08000200:BEEF\n")
+    subprocess.run([exe, "--headless", str(gba_c_rom), "3", "--cheats", str(gba_c_cht), "--save-out", str(gba_c_sav)],
+                   capture_output=True, check=True, timeout=20)
+    gsav = gba_c_sav.read_bytes()
+    assert struct.unpack_from("<HH", gsav, 0) == (0x03E7, 0xBEEF), gsav[:8].hex()
+
+    # 16. Headless GBC Game Genie + GameShark .cht integration test
+    gb_c_rom = folder / "cheat_gb.gbc"
+    gb_c_cht = folder / "cheat_gb.cht"
+    gb_c_sav = folder / "cheat_gb.sav"
+    grom = bytearray(65536)
+    grom[0x100:0x103] = bytes([0xC3, 0x50, 0x01])
+    grom[0x143] = 0x80; grom[0x147] = 0x03; grom[0x148] = 0x01; grom[0x149] = 0x02
+    chk = 0
+    for i in range(0x134, 0x14D): chk = (chk - grom[i] - 1) & 0xFF
+    grom[0x14D] = chk
+    grom[0x0300] = 0x11 # Game Genie will patch 0x0300 -> 0x77
+    # Code: enable SRAM; loop: copy (0x0300)->(0xA000) and (0xC100)->(0xA001)
+    gcode = bytes([
+        0x3E, 0x0A, 0xEA, 0x00, 0x00,
+        0xFA, 0x00, 0x03, 0xEA, 0x00, 0xA0, # ld a,(0x0300); ld (0xA000),a
+        0xFA, 0x00, 0xC1, 0xEA, 0x01, 0xA0, # ld a,(0xC100); ld (0xA001),a
+        0x18, 0xF2,                         # jr -14
+    ])
+    grom[0x150:0x150 + len(gcode)] = gcode
+    gb_c_rom.write_bytes(grom)
+    gb_c_cht.write_text("# Bloody Boy Cheats v1\nmaster=1\n\n[GG]\nenabled=1\ntype=auto\n773-00F\n\n[GS]\nenabled=1\ntype=auto\n019900C1\n")
+    subprocess.run([exe, "--headless", str(gb_c_rom), "3", "--cheats", str(gb_c_cht), "--save-out", str(gb_c_sav)],
+                   capture_output=True, check=True, timeout=20)
+    cbsav = gb_c_sav.read_bytes()
+    assert cbsav[0] == 0x77 and cbsav[1] == 0x99, cbsav[:4].hex()
+
+    print("All sixteen loader, EEPROM, ZIP, TCP link and cheat integration cases passed.")

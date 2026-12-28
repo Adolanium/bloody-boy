@@ -63,6 +63,13 @@ fn run_cli() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, bba.
         let sb = std.sys.Fs.read(args[si + 1]) ?? Vec.new()
         bba.core.load_save(g, sb)
     }
+    let ci = find_arg(args, "--cheats")
+    if ci != 0xFFFF_FFFF_FFFF_FFFF && ci + 1 < args.len() {
+        let cb = std.sys.Fs.read(args[ci + 1]) ?? Vec.new()
+        let parsed = bba.core.cheats_parse_file(cb)
+        bba.core.cheats_set_enabled(g, parsed.0)
+        let _ = bba.core.cheats_compile(g, parsed.1)
+    }
     // Scripted key presses: repeatable triples "--key <first_frame> <key_mask> <duration>".
     let kf: Vec<u64> = []
     let km: Vec<u64> = []

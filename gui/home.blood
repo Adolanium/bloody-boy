@@ -75,7 +75,7 @@ fn home_open(m: std.ffi.MutPtr<u8>, st: u64, prefs: str) -> str needs { std.sys.
             let choice = mr32(m, ST_CHOICE)
             mw32(m, ST_CHOICE, 0)
             preferences(m, prefs, cmd, choice)
-            refresh_menu(m, false, m8(m, PROFILE + 1), m8(m, PROFILE + 4))
+            refresh_menu(m, false, m8(m, PROFILE + 1), m8(m, PROFILE + 4), true)
             if mr32(m, ST_RUN) == 0 { break }
             home_paint(m, hwnd)
         }

@@ -43,7 +43,7 @@
 
 1. Download [Bloody-Boy.exe](https://github.com/Adolanium/bloody-boy/releases/latest/download/Bloody-Boy.exe) and run it on 64-bit Windows. You can also build from source below.
 2. Choose a cartridge file or `.zip` archive in the picker. Cancel to see the welcome screen, then press <kbd>Enter</kbd> to reopen the picker.
-3. Use the arrow keys (or an XInput / USB gamepad) to move, <kbd>Z</kbd> and <kbd>X</kbd> for A and B, and <kbd>Enter</kbd> for Start. Hold <kbd>Space</kbd> (or Right Trigger) to fast-forward. Press <kbd>F6</kbd>/<kbd>F7</kbd> to save/load states and <kbd>F8</kbd> to switch slots.
+3. Use the arrow keys (or an XInput / USB gamepad) to move, <kbd>Z</kbd> and <kbd>X</kbd> for A and B, and <kbd>Enter</kbd> for Start. Hold <kbd>Space</kbd> (or Right Trigger) to fast-forward. Press <kbd>F3</kbd> for Cheats, <kbd>F6</kbd>/<kbd>F7</kbd> to save/load states, and <kbd>F8</kbd> to switch slots.
 
 To switch cartridges, drop a file onto the window or press <kbd>Ctrl</kbd> + <kbd>O</kbd>. Keep the cartridge folder writable so Bloody Boy can store saves alongside each file. No games are bundled.
 
@@ -147,7 +147,8 @@ Preferences live in `%LOCALAPPDATA%\BloodyBoy-v1.settings`. Changes to speed, vo
 
 <p align="center">Supports raw images and <code>.zip</code> archives. Classic cartridge types include ROM-only, MBC1, MBC2, MBC3 (RAM + RTC), MBC5 (RAM + rumble), MBC7 (tilt + EEPROM), and HuC1.<br>
 GBA saves and peripherals support SRAM, 64K/128K Flash, 512B/8K EEPROM, GPIO RTC, tilt/gyro/rumble (right stick / XInput vibration), and solar sensor (<kbd>F9</kbd>).<br>
-Link cable multiplayer works over loopback or LAN via <strong>Emulation → Link cable</strong> (or <code>--link-host</code> / <code>--link-connect &lt;ip&gt; [port]</code>). Keep backups of your saves.</p>
+Link cable multiplayer works over loopback or LAN via <strong>Emulation → Link cable</strong> (or <code>--link-host</code> / <code>--link-connect &lt;ip&gt; [port]</code>).<br>
+Cheat codes (<kbd>F3</kbd>, saved alongside each game as <code>.cht</code>) support Game Genie and GameShark on GB/GBC, plus GameShark v1/v2, Action Replay v3/v4, CodeBreaker, and raw <code>ADDR:VAL</code> patches on GBA. Keep backups of your saves.</p>
 
 <h2 align="center">Under the hood</h2>
 

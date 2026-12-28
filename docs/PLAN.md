@@ -70,6 +70,7 @@ See the [README](../README.md) for setup and controls.
 - [x] Native tabbed Windows preferences dialog (F2), persistent playback settings, remappable buttons and shortcuts, hold/toggle fast-forward and separate speed targets.
 - [x] Optional dark title bar, menus, start screen and settings. Separate Emulation menu targets for base and fast-forward speed.
 - [x] Gamepad support (XInput + winmm fallback), 9-slot checksummed save states (F6/F7/F8), and `.zip` cartridge extraction (DEFLATE/Stored).
+- [x] Cheat engine and native Cheats dialog (F3) with `.cht` persistence: Game Genie & GameShark (GB/GBC), GameShark v1/v2, Action Replay v3/v4, CodeBreaker, and raw `ADDR:VAL` patches (GBA).
 
 ## Game Boy and Game Boy Color
 

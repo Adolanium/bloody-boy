@@ -1,11 +1,11 @@
 namespace bba.gui
 
-const OFF_XINPUT: u64 = 0x1B000     // 16 bytes XINPUT_STATE
-const OFF_XVIB: u64 = 0x1B010       // 4 bytes XINPUT_VIBRATION
-const OFF_JOYINFO: u64 = 0x1B020    // 52 bytes JOYINFOEX
-const ST_GP_RX: u64 = 0x1B060       // i32 right-stick X (-32768..32767)
-const ST_GP_RY: u64 = 0x1B064       // i32 right-stick Y (-32768..32767)
-const ST_GP_RUMBLE: u64 = 0x1B068   // u32 last rumble strength sent
+const OFF_XINPUT: u64 = 0x1C000     // 16 bytes XINPUT_STATE
+const OFF_XVIB: u64 = 0x1C010       // 4 bytes XINPUT_VIBRATION
+const OFF_JOYINFO: u64 = 0x1C020    // 52 bytes JOYINFOEX
+const ST_GP_RX: u64 = 0x1C060       // i32 right-stick X (-32768..32767)
+const ST_GP_RY: u64 = 0x1C064       // i32 right-stick Y (-32768..32767)
+const ST_GP_RUMBLE: u64 = 0x1C068   // u32 last rumble strength sent
 const GP_DEADZONE: i32 = 8192
 
 @inline(always)

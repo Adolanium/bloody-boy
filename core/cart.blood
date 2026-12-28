@@ -123,6 +123,7 @@ fn setup_save(g: Gba, k: u32) -> Gba needs { std.Unsafe } {
     sc_set(out, SC_EEPROM_BUF, 0)
     sc_set(out, SC_EEPROM_STATE, EEPROM_IDLE)
     gpio_init(out)
+    cheats_init(out)
     save_erase_all(out)
     out
 }

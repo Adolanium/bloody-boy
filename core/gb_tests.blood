@@ -332,3 +332,51 @@ test "GB/GBC serial link exchanges SB/SC bytes in both directions and falls back
         destroy(a)
     }
 }
+
+test "GB/GBC Game Genie 6/9-char ROM patches and GameShark banked WRAM cheats work end to end" {
+    provide { Mem, std.Unsafe } {
+        let rom = gb_fixture(true, 1)
+        rom[0x0234] = 0x42
+        rom[0x0300] = 0x01
+        rom[0x4300] = 0x99
+        let g = start(rom)
+
+        // 1. 6-char Game Genie: 772-34F -> addr 0x0234, val 0x77 (no compare).
+        // 2. 9-char Game Genie: AA3-00F-E6E -> addr 0x0300, val 0xAA, compare = ror8(0xEE, 2)^0xBA = 0x01.
+        // 3. GameShark WRAM bank 0/1: 015500C1 -> addr 0xC100, val 0x55.
+        // 4. GameShark CGB WRAM bank 3: 938810D0 -> addr 0xD010 bank 3, val 0x88.
+        let entries: Vec<CheatEntry> = [
+            CheatEntry { name: "GG6", code: "772-34F", kind: CHEAT_AUTO, enabled: true },
+            CheatEntry { name: "GG9", code: "AA3-00F-E6E", kind: CHEAT_AUTO, enabled: true },
+            CheatEntry { name: "GS WRAM", code: "015500C1", kind: CHEAT_AUTO, enabled: true },
+            CheatEntry { name: "GS Bank3", code: "938810D0", kind: CHEAT_AUTO, enabled: true },
+        ]
+        assert cheat_detect_kind(2, "772-34F") == CHEAT_GB_GG
+        assert cheat_detect_kind(2, "AA3-00F-E6E") == CHEAT_GB_GG
+        assert cheat_detect_kind(2, "015500C1") == CHEAT_GB_GS
+
+        assert cheats_compile(g, entries) == 4
+        assert gb_read(g, 0x0234) == 0x77
+        assert gb_read(g, 0x0300) == 0xAA // original byte was 0x01 -> matches compare!
+
+        // If ROM byte at 0x0300 does NOT match compare 0x01, 9-char Game Genie must NOT patch.
+        g.rom.write_at(0x0300, 0x02)
+        assert gb_read(g, 0x0300) == 0x02
+        g.rom.write_at(0x0300, 0x01)
+        assert gb_read(g, 0x0300) == 0xAA
+
+        // Apply GameShark WRAM cheats while SVBK is set to bank 1; verify bank 3 is written directly!
+        gb_write(g, 0xFF70, 1)
+        cheats_apply_frame(g)
+        assert gb_read(g, 0xC100) == 0x55
+        assert gb_read(g, 0xD010) == 0 // bank 1 untouched
+        gb_write(g, 0xFF70, 3)
+        assert gb_read(g, 0xD010) == 0x88 // bank 3 patched!
+
+        // Disabling master toggle immediately restores original ROM bytes.
+        cheats_set_enabled(g, false)
+        assert gb_read(g, 0x0234) == 0x42
+        assert gb_read(g, 0x0300) == 0x01
+        destroy(g)
+    }
+}

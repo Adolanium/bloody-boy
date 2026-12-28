@@ -1,0 +1,276 @@
+namespace bba.gui
+
+// Native Win32 Cheats dialog (supports Light/Dark theme, multiline paste,
+// format auto-detect / override, enable/disable toggle, and .cht persistence).
+// Scratch block sits cleanly in 0x1C100..0x1EFFF (between gamepad and MENU_DATA).
+const CHT_DLG_ACT: u64 = 0x1C100   // u32 pending action: 1=OK 2=Cancel 3=Add 4=Toggle 5=Del 6=Clear 7=Master
+const CHT_DLG_BUF: u64 = 0x1C200   // 4096 bytes UTF-16 code text buffer
+const CHT_DLG_NAME: u64 = 0x1D200  // 512 bytes UTF-16 name text buffer
+
+const CDW: i32 = 340
+const CDH: i32 = 268
+
+fn cht_path_for(rom_path: str) -> str {
+    replace_ext(rom_path, ".cht")
+}
+
+fn cctrl(m: std.ffi.MutPtr<u8>, dlg: u64, id: i32, cls: str, text: str, style: u32, x: i32, y: i32, w: i32, h: i32) -> u64 needs { U32, std.Unsafe } {
+    let cw = mr32(m, DIALOG_W).to_i32()
+    let ch = mr32(m, DIALOG_H).to_i32()
+    wstr(m, CTRL_CLASS, cls)
+    wstr(m, OFF_LABEL, text)
+    let child = U32.CreateWindowExW(0, m.raw() + CTRL_CLASS, m.raw() + OFF_LABEL, 0x50000000 | style,
+        x * cw / CDW, y * ch / CDH, w * cw / CDW, h * ch / CDH, dlg, id.to_u64(), mr64(m, OFF_WC + 24), 0)
+    let _ = U32.SendMessageW(child, 0x30, U32.SendMessageW(dlg, 0x31, 0, 0), 0)
+    if dark(m) {
+        wstr(m, CTRL_CLASS, if cls == "COMBOBOX" { "DarkMode_CFD" } else { "DarkMode_Explorer" })
+        let _ = U32.SetWindowTheme(child, m.raw() + CTRL_CLASS, 0)
+    }
+    child
+}
+
+fn read_dlg_text(m: std.ffi.MutPtr<u8>, dlg: u64, id: i32, buf_off: u64, max_chars: i32) -> str needs { U32, std.Unsafe } {
+    let h = U32.GetDlgItem(dlg, id)
+    if h == 0 { return "" }
+    let n = U32.GetWindowTextW(h, m.raw() + buf_off, max_chars)
+    if n <= 0 { return "" }
+    let units: Vec<u16> = []
+    let i: i32 = 0
+    while i < n {
+        units.push(mr16(m, buf_off + (i * 2).to_u64()).to_u16())
+        i += 1
+    }
+    std.sys.utf16_to_utf8(units) ?? ""
+}
+
+fn format_cheat_row(system: u32, e: bba.core.CheatEntry) -> str {
+    let mark = if e.enabled { "[x] " } else { "[ ] " }
+    let k = if e.kind == bba.core.CHEAT_AUTO { bba.core.cheat_detect_kind(system, e.code) } else { e.kind }
+    let tag = bba.core.cheat_kind_label(k)
+    // Show first line of code as compact preview.
+    let lines = e.code.split("\n")
+    let preview = if lines.len() > 0 { lines[0] } else { "" }
+    let more = if lines.len() > 1 { " (+${lines.len() - 1})" } else { "" }
+    "$mark${e.name}  [$tag]  $preview$more"
+}
+
+fn refresh_cheat_list(m: std.ffi.MutPtr<u8>, dlg: u64, system: u32, entries: Vec<bba.core.CheatEntry>, keep_sel: i32) needs { U32, std.Unsafe } {
+    let lb = U32.GetDlgItem(dlg, 200)
+    let _ = U32.SendMessageW(lb, 0x0184, 0, 0) // LB_RESETCONTENT
+    let i: u64 = 0
+    while i < entries.len() {
+        let row = format_cheat_row(system, entries[i])
+        wstr(m, OFF_LABEL, row)
+        let _ = U32.SendMessageW(lb, 0x0180, 0, m.raw() + OFF_LABEL) // LB_ADDSTRING
+        i += 1
+    }
+    if entries.len() > 0 {
+        let idx: i32 = if keep_sel < 0 { 0 } else if keep_sel.to_u64() >= entries.len() { (entries.len() - 1).to_i32() } else { keep_sel }
+        let _ = U32.SendMessageW(lb, 0x0186, idx.to_u64(), 0) // LB_SETCURSEL
+    }
+}
+
+fn cheats_event(dlg: u64, msg: u32, wp: u64, lp: u64) -> u64 needs { U32, G32, std.Unsafe } {
+    if msg == 0x110 {
+        let _ = U32.SetWindowLongPtrW(dlg, 0xFFFF_FFFF_FFFF_FFEB, lp)
+        return 1
+    }
+    let st = U32.GetWindowLongPtrW(dlg, 0xFFFF_FFFF_FFFF_FFEB)
+    if st == 0 { return 0 }
+    let m = std.ffi.MutPtr.from_raw<u8>(st)
+    if dark(m) && msg >= 0x132 && msg <= 0x138 {
+        let _ = U32.SetBkColor(wp, BACK)
+        let _ = G32.SetTextColor(wp, INK)
+        return mr64(m, THEME_BRUSH)
+    }
+    if msg == 16 { mw32(m, CHT_DLG_ACT, 2); return 1 }
+    if msg != 0x111 { return 0 }
+    let id = (wp & 65535).to_u32()
+    let notify = (wp >> 16).to_u32()
+    if id == 1 || id == 2 { mw32(m, CHT_DLG_ACT, id); return 1 }
+    if id == 200 && notify == 2 { mw32(m, CHT_DLG_ACT, 4); return 1 } // LBN_DBLCLK -> toggle
+    if id == 201 && notify == 0 { mw32(m, CHT_DLG_ACT, 4); return 1 } // Toggle
+    if id == 202 && notify == 0 { mw32(m, CHT_DLG_ACT, 5); return 1 } // Delete
+    if id == 203 && notify == 0 { mw32(m, CHT_DLG_ACT, 6); return 1 } // Clear
+    if id == 204 && notify == 0 { mw32(m, CHT_DLG_ACT, 7); return 1 } // Master enable
+    if id == 213 && notify == 0 { mw32(m, CHT_DLG_ACT, 3); return 1 } // Add
+    1
+}
+
+@c_fn("bba_cheats_proc")
+pub fn cheats_proc(dlg: u64, msg: u32, wp: u64, lp: u64) -> u64 {
+    provide { U32, G32, std.Unsafe } { cheats_event(dlg, msg, wp, lp) }
+}
+
+fn edit_cheats(m: std.ffi.MutPtr<u8>, system: u32, entries_in: Vec<bba.core.CheatEntry>, master_in: bool) -> (bool, bool, Vec<bba.core.CheatEntry>) needs { U32, std.Unsafe } {
+    let hwnd = mr64(m, ST_HWND)
+    let draft: Vec<bba.core.CheatEntry> = []
+    let ei: u64 = 0
+    while ei < entries_in.len() {
+        let e = entries_in[ei]
+        draft.push(bba.core.CheatEntry { name: e.name.clone(), code: e.code.clone(), kind: e.kind, enabled: e.enabled })
+        ei += 1
+    }
+    let draft_master = master_in
+    mw32(m, ST_KEYS, 0)
+    mw32(m, ST_HOT, 0)
+    mw32(m, CHT_DLG_ACT, 0)
+    mw32(m, PANEL, 9) // suppress main-window drag/menu while modal dialog is open
+
+    mw32(m, OFF_RECT, 8)
+    mw32(m, OFF_RECT + 4, 0xC)
+    let _ = U32.InitCommonControlsEx(m.raw() + OFF_RECT)
+    mw32(m, TEMPLATE, 0x80C808C0)
+    mw16(m, TEMPLATE + 14, CDW.to_u32())
+    mw16(m, TEMPLATE + 16, CDH.to_u32())
+    mw16(m, TEMPLATE + 24, 9)
+    wstr(m, TEMPLATE + 26, "Segoe UI")
+    let dlg = U32.CreateDialogIndirectParamW(mr64(m, OFF_WC + 24), m.raw() + TEMPLATE, hwnd, std.ffi.CFn.raw(U32.cheats_sym()), m.raw())
+    if dlg == 0 {
+        mw32(m, PANEL, 0)
+        return (false, master_in, draft)
+    }
+    wstr(m, OFF_LABEL, "Bloody Boy Cheats")
+    let _ = U32.SetWindowTextW(dlg, m.raw() + OFF_LABEL)
+    let _ = U32.GetClientRect(dlg, m.raw() + OFF_RECT)
+    mw32(m, DIALOG_W, mr32(m, OFF_RECT + 8))
+    mw32(m, DIALOG_H, mr32(m, OFF_RECT + 12))
+    title_theme(m, dlg)
+    if !dark(m) { let _ = U32.EnableThemeDialogTexture(dlg, 6) }
+    let _ = U32.SendMessageW(dlg, 0x80, 0, mr64(m, OFF_WC + 72))
+
+    let sys_hint = if system == 0 {
+        "GBA: GameShark v1/v2, Action Replay v3/v4, CodeBreaker, or ADDR:VAL"
+    } else {
+        "GB/GBC: Game Genie (XXX-XXX-XXX), GameShark (01XXYYYY), or ADDR:VAL"
+    }
+    let _ = cctrl(m, dlg, 199, "STATIC", sys_hint, 0x200, 10, 8, 320, 13)
+    let _ = cctrl(m, dlg, 200, "LISTBOX", "", 0x00A10101, 10, 24, 320, 86)
+    let _ = cctrl(m, dlg, 201, "BUTTON", "&Toggle", 0x10000, 10, 114, 54, 15)
+    let _ = cctrl(m, dlg, 202, "BUTTON", "&Delete", 0x10000, 68, 114, 54, 15)
+    let _ = cctrl(m, dlg, 203, "BUTTON", "C&lear all", 0x10000, 126, 114, 54, 15)
+    let master_cb = cctrl(m, dlg, 204, "BUTTON", "&Enable cheats", 0x10003, 240, 115, 90, 14)
+    let _ = U32.SendMessageW(master_cb, 0xF1, if draft_master { 1 } else { 0 }, 0)
+
+    let _ = cctrl(m, dlg, 208, "STATIC", "&Name", 0x200, 10, 138, 42, 14)
+    let _ = cctrl(m, dlg, 210, "EDIT", "", 0x00810080, 54, 136, 116, 15)
+    let _ = cctrl(m, dlg, 209, "STATIC", "&Format", 0x200, 178, 138, 36, 14)
+    let fmt_box = cctrl(m, dlg, 211, "COMBOBOX", "", 0x00210003, 216, 136, 114, 110)
+    let fmts: Vec<str> = [
+        "Auto-detect",
+        "Game Genie (GB/GBC)",
+        "GameShark (GB/GBC)",
+        "GameShark / AR v1-v2",
+        "Action Replay v3-v4",
+        "CodeBreaker (GBA)",
+        "Raw (ADDR:VAL)",
+    ]
+    let fi: u64 = 0
+    while fi < fmts.len() {
+        wstr(m, OFF_LABEL, fmts[fi])
+        let _ = U32.SendMessageW(fmt_box, 0x143, 0, m.raw() + OFF_LABEL)
+        fi += 1
+    }
+    let _ = U32.SendMessageW(fmt_box, 0x14E, 0, 0)
+
+    let _ = cctrl(m, dlg, 207, "STATIC", "&Code", 0x200, 10, 158, 42, 14)
+    let _ = cctrl(m, dlg, 212, "EDIT", "", 0x00A11044, 54, 156, 276, 56)
+    let _ = cctrl(m, dlg, 213, "BUTTON", "&Add cheat", 0x10000, 54, 217, 74, 16)
+
+    let _ = cctrl(m, dlg, 1, "BUTTON", "OK", 0x10001, 218, 244, 54, 16)
+    let _ = cctrl(m, dlg, 2, "BUTTON", "Cancel", 0x10000, 276, 244, 54, 16)
+
+    refresh_cheat_list(m, dlg, system, draft, 0)
+    let _ = U32.EnableWindow(hwnd, 0)
+    let _ = U32.ShowWindow(dlg, 5)
+    let _ = U32.SetFocus(U32.GetDlgItem(dlg, 212))
+
+    let msg = m.raw() + OFF_MSG
+    let done: u32 = 0
+    while done == 0 && mr32(m, ST_RUN) != 0 {
+        if U32.GetMessageW(msg, 0, 0, 0) <= 0 { mw32(m, ST_RUN, 0); break }
+        if U32.IsDialogMessageW(dlg, msg) == 0 {
+            let _ = U32.TranslateMessage(msg)
+            let _ = U32.DispatchMessageW(msg)
+        }
+        let act = mr32(m, CHT_DLG_ACT)
+        if act != 0 {
+            mw32(m, CHT_DLG_ACT, 0)
+            if act == 1 || act == 2 {
+                done = act
+            } else if act == 3 {
+                let raw_name = read_dlg_text(m, dlg, 210, CHT_DLG_NAME, 240)
+                let raw_code = read_dlg_text(m, dlg, 212, CHT_DLG_BUF, 2000)
+                let sel_fmt = U32.SendMessageW(U32.GetDlgItem(dlg, 211), 0x147, 0, 0).to_u32()
+                let kind: u32 = if sel_fmt <= 6 { sel_fmt } else { 0 }
+                let chk = bba.core.cheat_validate(system, kind, raw_code)
+                if !chk.0 {
+                    set_label(m, dlg, 199, "Invalid code for this system — check hex digits or choose format.")
+                } else {
+                    let final_name = if raw_name.len() > 0 { raw_name } else { "Cheat ${draft.len() + 1}" }
+                    draft.push(bba.core.CheatEntry { name: final_name.clone(), code: raw_code, kind: kind, enabled: true })
+                    refresh_cheat_list(m, dlg, system, draft, (draft.len() - 1).to_i32())
+                    set_label(m, dlg, 210, "")
+                    set_label(m, dlg, 212, "")
+                    set_label(m, dlg, 199, "Added $final_name (${bba.core.cheat_kind_label(chk.1)}).")
+                }
+            } else if act == 4 {
+                let lb = U32.GetDlgItem(dlg, 200)
+                let sel = U32.SendMessageW(lb, 0x0188, 0, 0).to_i32()
+                if sel >= 0 && sel.to_u64() < draft.len() {
+                    let e = draft[sel.to_u64()]
+                    draft[sel.to_u64()] = bba.core.CheatEntry { name: e.name.clone(), code: e.code.clone(), kind: e.kind, enabled: !e.enabled }
+                    refresh_cheat_list(m, dlg, system, draft, sel)
+                }
+            } else if act == 5 {
+                let lb = U32.GetDlgItem(dlg, 200)
+                let sel = U32.SendMessageW(lb, 0x0188, 0, 0).to_i32()
+                if sel >= 0 && sel.to_u64() < draft.len() {
+                    let next: Vec<bba.core.CheatEntry> = []
+                    let k: u64 = 0
+                    while k < draft.len() {
+                        if k != sel.to_u64() {
+                            let e = draft[k]
+                            next.push(bba.core.CheatEntry { name: e.name.clone(), code: e.code.clone(), kind: e.kind, enabled: e.enabled })
+                        }
+                        k += 1
+                    }
+                    draft = next
+                    refresh_cheat_list(m, dlg, system, draft, sel)
+                }
+            } else if act == 6 {
+                draft = []
+                refresh_cheat_list(m, dlg, system, draft, 0)
+                set_label(m, dlg, 199, "Cleared all cheats. Click OK to save.")
+            } else if act == 7 {
+                draft_master = (U32.SendMessageW(U32.GetDlgItem(dlg, 204), 0xF0, 0, 0) & 1) != 0
+            }
+        }
+    }
+
+    let _ = U32.EnableWindow(hwnd, 1)
+    let _ = U32.DestroyWindow(dlg)
+    let _ = U32.SetActiveWindow(hwnd)
+    mw32(m, PANEL, 0)
+    if done == 1 {
+        (true, draft_master, draft)
+    } else {
+        let orig: Vec<bba.core.CheatEntry> = []
+        let oi: u64 = 0
+        while oi < entries_in.len() {
+            let e = entries_in[oi]
+            orig.push(bba.core.CheatEntry { name: e.name.clone(), code: e.code.clone(), kind: e.kind, enabled: e.enabled })
+            oi += 1
+        }
+        (false, master_in, orig)
+    }
+}
+
+test "cheat path and display row format work for GB and GBA entries" {
+    assert cht_path_for("C:\\Games\\Skywake.zip") == "C:\\Games\\Skywake.cht"
+    let e = bba.core.CheatEntry { name: "Infinite HP", code: "82003884 03E7\n32003886 00FF", kind: bba.core.CHEAT_AUTO, enabled: true }
+    let row = format_cheat_row(0, e)
+    assert row.contains("[x] Infinite HP")
+    assert row.contains("CodeBreaker")
+    assert row.contains("(+1)")
+}

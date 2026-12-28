@@ -1256,3 +1256,104 @@ test "GBA SIO Multi-Player and Normal modes exchange over link cable and WinSock
         destroy(p0)
     }
 }
+
+@overflow(wrap)
+fn hex8(v: u32) -> str {
+    let digits: [u8] = "0123456789ABCDEF"
+    let out: Vec<u8> = []
+    let i: u32 = 8
+    while i > 0 {
+        i -= 1
+        out.push_byte(digits[((v >> (i * 4)) & 0xF).to_u64()])
+    }
+    std.bytes.to_str(out) ?? ""
+}
+
+test "GBA cheats decode and apply GameShark v1/v2, Action Replay v3/v4, CodeBreaker, Raw, and .cht files" {
+    provide { Mem, std.Unsafe } {
+        let rom: Vec<u8> = Vec.filled(4096, 0)
+        rom[0x100] = 0x11; rom[0x101] = 0x22
+        rom[0x200] = 0x33; rom[0x201] = 0x44
+        let g = start(rom)
+
+        // 1. GameShark v1/v2: TEA-encrypted 16-bit write (0x02000100 = 0x03E7) + ROM patch (0x08000100 = 0xBEEF) + DEADFACE reseed
+        let e1 = tea_encrypt(0x1200_0100, 0x0000_03E7, GSA_SEEDS)
+        let e2 = tea_encrypt(0x6000_0080, 0x0000_BEEF, GSA_SEEDS) // ROM offset 0x80 << 1 = 0x100
+        let e3 = tea_encrypt(0xDEAD_FACE, 0x0000_1234, GSA_SEEDS)
+        let rs1 = tea_reseed(0x1234, false)
+        let e4 = tea_encrypt(0x0200_0104, 0x0000_007B, rs1) // 8-bit write after reseed
+        let gs_code = "${hex8(e1.0)} ${hex8(e1.1)}\n${hex8(e2.0)} ${hex8(e2.1)}\n${hex8(e3.0)} ${hex8(e3.1)}\n${hex8(e4.0)} ${hex8(e4.1)}"
+
+        // 2. Action Replay v3/v4: 32-bit write (0x02000200 = 0x12345678), IF/ELSE/ENDIF block, and 2-line ROM patch (0x08000200 = 0xCAFE)
+        let a1 = tea_encrypt(0x0420_0200, 0x1234_5678, PAR3_SEEDS) // 32-bit assign to 0x02000200
+        let a2 = tea_encrypt(0x8A20_0204, 0x0000_0001, PAR3_SEEDS) // IF_EQ 16-bit block at 0x02000204 == 1
+        let a3 = tea_encrypt(0x0220_0208, 0x0000_AAAA, PAR3_SEEDS) // THEN write 0xAAAA to 0x02000208
+        let a4 = tea_encrypt(0x0000_0000, 0x6000_0000, PAR3_SEEDS) // ELSE
+        let a5 = tea_encrypt(0x0220_0208, 0x0000_5555, PAR3_SEEDS) // ELSE write 0x5555 to 0x02000208
+        let a6 = tea_encrypt(0x0000_0000, 0x4000_0000, PAR3_SEEDS) // ENDIF
+        let a7 = tea_encrypt(0x0000_0000, 0x1800_0100, PAR3_SEEDS) // ROM patch 1 at offset 0x100 << 1 = 0x200
+        let a8 = tea_encrypt(0x0000_CAFE, 0x0000_0000, PAR3_SEEDS)
+        let ar_code = "${hex8(a1.0)} ${hex8(a1.1)}\n${hex8(a2.0)} ${hex8(a2.1)}\n${hex8(a3.0)} ${hex8(a3.1)}\n${hex8(a4.0)} ${hex8(a4.1)}\n${hex8(a5.0)} ${hex8(a5.1)}\n${hex8(a6.0)} ${hex8(a6.1)}\n${hex8(a7.0)} ${hex8(a7.1)}\n${hex8(a8.0)} ${hex8(a8.1)}"
+
+        // 3. CodeBreaker: 8-bit write + 2-line slide + KEYINPUT button conditional (D0000020 0004 = Select)
+        let cb_code = "32000300 0099\n42000310 0010\n00010003 0002\nD0000020 0004\n82000320 7777"
+
+        // 4. Raw ADDR:VAL
+        let raw_code = "03000040:AABBCCDD"
+
+        // Auto-detect should recognize AR3, CodeBreaker, and Raw automatically.
+        assert cheat_detect_kind(0, ar_code) == CHEAT_GBA_AR3
+        assert cheat_detect_kind(0, cb_code) == CHEAT_GBA_CB
+        assert cheat_detect_kind(0, raw_code) == CHEAT_RAW
+
+        let entries: Vec<CheatEntry> = [
+            CheatEntry { name: "GS1 Pack", code: gs_code, kind: CHEAT_GBA_GS1, enabled: true },
+            CheatEntry { name: "AR3 Pack", code: ar_code, kind: CHEAT_AUTO, enabled: true },
+            CheatEntry { name: "CB Pack", code: cb_code, kind: CHEAT_AUTO, enabled: true },
+            CheatEntry { name: "Raw Word", code: raw_code, kind: CHEAT_AUTO, enabled: true },
+        ]
+
+        // Serialize -> parse .cht file round-trip.
+        let cht_bytes = cheats_serialize(entries, true)
+        let parsed = cheats_parse_file(cht_bytes)
+        assert parsed.0
+        assert parsed.1.len() == 4
+        assert parsed.1[0].name == "GS1 Pack" && parsed.1[2].name == "CB Pack"
+
+        let active = cheats_compile(g, parsed.1)
+        assert active == 4
+
+        // ROM patches immediately affect ROM reads without mutating g.rom!
+        assert read16(g, 0x0800_0100) == 0xBEEF
+        assert read16(g, 0x0800_0200) == 0xCAFE
+        assert g.rom.read_at(0x100) == 0x11
+
+        // Apply frame with Select NOT pressed and 0x02000204 == 0 (hits AR3 ELSE branch).
+        write16(g, 0x0200_0204, 0)
+        set_keys(g, 0)
+        cheats_apply_frame(g)
+        assert read16(g, 0x0200_0100) == 0x03E7
+        assert read8(g, 0x0200_0104) == 0x7B
+        assert read32(g, 0x0200_0200) == 0x1234_5678
+        assert read16(g, 0x0200_0208) == 0x5555
+        assert read8(g, 0x0200_0300) == 0x99
+        assert read16(g, 0x0200_0310) == 0x0010
+        assert read16(g, 0x0200_0312) == 0x0011
+        assert read16(g, 0x0200_0314) == 0x0012
+        assert read16(g, 0x0200_0320) == 0 // Select not held
+        assert read32(g, 0x0300_0040) == 0xAABB_CCDD
+
+        // Now satisfy AR3 IF condition (0x02000204 == 1) and hold Select (key bit 2 = 4).
+        write16(g, 0x0200_0204, 1)
+        set_keys(g, 4)
+        cheats_apply_frame(g)
+        assert read16(g, 0x0200_0208) == 0xAAAA
+        assert read16(g, 0x0200_0320) == 0x7777
+
+        // Master disable immediately restores original unpatched ROM bytes.
+        cheats_set_enabled(g, false)
+        assert read16(g, 0x0800_0100) == 0x2211
+        assert read16(g, 0x0800_0200) == 0x4433
+        destroy(g)
+    }
+}
