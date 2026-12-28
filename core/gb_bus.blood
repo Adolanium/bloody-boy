@@ -91,6 +91,7 @@ fn gb_setup(g: Gba) -> Gba needs { std.Unsafe } {
     if out.mapper == 7 { mbc7_init(out) }
     sc_set(out, HW_HUC1_IR, 0)
     sc_set(out, HW_RUMBLE, 0)
+    init_cgb_auto_palette(out)
     cheats_init(out)
     gb_reset(out)
     out

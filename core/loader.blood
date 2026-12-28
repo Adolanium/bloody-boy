@@ -19,9 +19,83 @@ fn mapped_save(section: u64, size: u64) -> u32 needs { Mem, std.Unsafe } {
     best
 }
 
+fn read_file_mem(path: str, max_bytes: u64) -> Option<Vec<u8>> needs { Mem, std.Unsafe } {
+    let wide = std.utf16.utf8_to_utf16(path)
+    wide.push(0)
+    let file = Mem.open_read(wide, 0x80000000, 1, 0, 3, 0x80, 0)
+    if file == 0xFFFF_FFFF_FFFF_FFFF { return .None }
+    defer { let _ = Mem.close(file) }
+    let length: Vec<u64> = [0]
+    if Mem.file_size(file, mut length) == 0 { return .None }
+    let size = length[0]
+    if size == 0 || size > max_bytes { return .None }
+    let section = Mem.mapping(file, 0, 2, 0, 0, 0)
+    if section == 0 { return .None }
+    defer { let _ = Mem.close(section) }
+    let address = Mem.map_view(section, 4, 0, 0, size)
+    if address == 0 { return .None }
+    let data = std.ffi.MutPtr.from_raw<u8>(address)
+    let out: Vec<u8> = Vec.with_capacity(size)
+    let i: u64 = 0
+    while i < size { out.push_byte(data.read_at(i)); i += 1 }
+    let _ = Mem.unmap(address)
+    .Some(out)
+}
+
+fn sidecar_ext(path: str, ext: str) -> str {
+    let bs: [u8] = path
+    let last_dot: u64 = 0xFFFF_FFFF_FFFF_FFFF
+    let i: u64 = 0
+    while i < bs.len() {
+        let b = bs[i]
+        if b == 0x2E { last_dot = i }
+        if b == 0x5C || b == 0x2F { last_dot = 0xFFFF_FFFF_FFFF_FFFF }
+        i += 1
+    }
+    let cut = if last_dot != 0xFFFF_FFFF_FFFF_FFFF { last_dot } else { bs.len() }
+    let out: Vec<u8> = Vec.with_capacity(cut + ext.len())
+    let j: u64 = 0
+    while j < cut { out.push_byte(bs[j]); j += 1 }
+    out.push_str(ext)
+    std.bytes.to_str(out) ?? ""
+}
+
+fn find_sidecar_patch(path: str) -> Option<Vec<u8>> needs { Mem, std.Unsafe } {
+    if read_file_mem(sidecar_ext(path, ".bps"), MAX_ROM) is .Some(p) { return .Some(p) }
+    if read_file_mem(sidecar_ext(path, ".ips"), MAX_ROM) is .Some(p) { return .Some(p) }
+    if read_file_mem(sidecar_ext(path, ".ups"), MAX_ROM) is .Some(p) { return .Some(p) }
+    .None
+}
+
+fn finish_rom_bytes(entry_name: str, rom_bytes: Vec<u8>, patched: bool) -> Option<Gba> needs { Mem, std.Unsafe } {
+    if !cartridge_header_ok(entry_name, rom_bytes, rom_bytes.len()) { return .None }
+    let gz = create(rom_bytes)
+    if gz.arena == 0 { return .None }
+    if patched { sc_set(gz, CFG_PATCHED, 1) }
+    sync_host_time(gz)
+    if gb_prefix_supported(rom_bytes, rom_bytes.len()) { return .Some(gb_setup(gz)) }
+    let gz1 = cart_setup(gz)
+    let _ = reset(gz1)
+    .Some(gz1)
+}
+
 /// Own a read-only view until destroy. The bus supplies zero padding
 /// for addresses beyond the file but inside its mirroring mask.
+/// Automatically applies a matching sidecar `.bps`, `.ips`, or `.ups` patch if present.
 pub fn open_cartridge(path: str) -> Option<Gba> needs { Mem, std.Unsafe } {
+    open_cartridge_patched(path, "")
+}
+
+/// Opens a cartridge and applies `explicit_patch` if non-empty (or auto-discovers sidecar patch).
+pub fn open_cartridge_patched(path: str, explicit_patch: str) -> Option<Gba> needs { Mem, std.Unsafe } {
+    let has_explicit = explicit_patch.len() > 0
+    let patch_opt: Option<Vec<u8>> = if has_explicit {
+        read_file_mem(explicit_patch, MAX_ROM)
+    } else {
+        find_sidecar_patch(path)
+    }
+    if has_explicit && !(patch_opt is .Some(_)) { return .None }
+
     let wide = std.utf16.utf8_to_utf16(path)
     wide.push(0)
     let file = Mem.open_read(wide, 0x80000000, 1, 0, 3, 0x80, 0)
@@ -48,18 +122,30 @@ pub fn open_cartridge(path: str) -> Option<Gba> needs { Mem, std.Unsafe } {
         let .Some(extracted) = zip_extract_cartridge(archive) else { return .None }
         let entry_name = extracted.0
         let rom_bytes = extracted.1
-        if !cartridge_header_ok(entry_name, rom_bytes, rom_bytes.len()) { return .None }
-        let gz = create(rom_bytes)
-        if gz.arena == 0 { return .None }
-        sync_host_time(gz)
-        if gb_prefix_supported(rom_bytes, rom_bytes.len()) { return .Some(gb_setup(gz)) }
-        let gz1 = cart_setup(gz)
-        let _ = reset(gz1)
-        return .Some(gz1)
+        if patch_opt is .Some(pbytes) {
+            if apply_patch(rom_bytes, pbytes) is .Some(patched) {
+                return finish_rom_bytes(entry_name, patched, true)
+            }
+            if has_explicit { return .None }
+        }
+        return finish_rom_bytes(entry_name, rom_bytes, false)
     }
     if size < 192 || size > MAX_ROM {
         let _ = Mem.unmap(address)
         return .None
+    }
+    if patch_opt is .Some(pbytes) {
+        let raw_rom: Vec<u8> = Vec.with_capacity(size)
+        let ri: u64 = 0
+        while ri < size { raw_rom.push_byte(data.read_at(ri)); ri += 1 }
+        if apply_patch(raw_rom, pbytes) is .Some(patched) {
+            let _ = Mem.unmap(address)
+            return finish_rom_bytes(path, patched, true)
+        }
+        if has_explicit {
+            let _ = Mem.unmap(address)
+            return .None
+        }
     }
     let header: Vec<u8> = []
     let i: u64 = 0

@@ -1,38 +1,46 @@
 namespace bba.gui
 
 fn capture_key(m: std.ffi.MutPtr<u8>, vk: u32) needs { std.Unsafe } {
-    let target = DRAFT + KEY_BASE + mr32(m, BINDING).to_u64() - 1
+    let target = DRAFT + key_slot_offset(mr32(m, BINDING) - 1)
     if vk == 27 { mw32(m, BINDING, 0); mw32(m, NOTICE, 0); return }
     if !allowed_key(vk) { mw32(m, NOTICE, 1); return }
     mw32(m, NOTICE, 0)
-    for i in KEY_BASE..THEME {
-        if DRAFT + i != target && m8(m, DRAFT + i) == vk {
-            m.write_at(DRAFT + i, m.read_at(target))
+    let a: u32 = 0
+    while a < TOTAL_KEYS {
+        let slot = DRAFT + key_slot_offset(a)
+        if slot != target && m8(m, slot) == vk {
+            m.write_at(slot, m.read_at(target))
             mw32(m, NOTICE, 2)
             break
         }
+        a += 1
     }
     m.write_at(target, vk.to_u8())
     mw32(m, BINDING, 0)
 }
 
-fn preferences(m: std.ffi.MutPtr<u8>, path: str, cmd: u32, choice: u32) needs { std.sys.Fs, U32, G32, std.Unsafe } {
+fn preferences(m: std.ffi.MutPtr<u8>, path: str, cmd: u32, choice: u32, recents: Vec<str>) needs { std.sys.Fs, std.sys.Clock, U32, G32, X32, W32, std.Unsafe } {
     let changed = m8(m, PROFILE) != mr32(m, ST_VOLUME)
     m.write_at(PROFILE, mr32(m, ST_VOLUME).to_u8())
     if choice >= 100 && choice <= 104 { m.write_at(PROFILE + 1, (choice - 100).to_u8()); changed = true }
     if choice >= 121 && choice <= 124 { m.write_at(PROFILE + 2, (choice - 120).to_u8()); changed = true }
     if choice == 95 {
         m.write_at(PROFILE + THEME, m.read_at(PROFILE + THEME) ^ 1)
-        build_menu(m)
+        build_menu(m, recents)
         changed = true
     }
+    if choice == 222 { m.write_at(PROFILE + PREF_REWIND_ON, m.read_at(PROFILE + PREF_REWIND_ON) ^ 1); changed = true }
+    if choice == 250 { m.write_at(PROFILE + PREF_COLOR_CORR, m.read_at(PROFILE + PREF_COLOR_CORR) ^ 1); changed = true }
+    if choice == 251 { m.write_at(PROFILE + PREF_FRAME_BLEND, m.read_at(PROFILE + PREF_FRAME_BLEND) ^ 1); changed = true }
+    if choice == 252 { m.write_at(PROFILE + PREF_LCD_GRID, m.read_at(PROFILE + PREF_LCD_GRID) ^ 1); changed = true }
+    if choice >= 260 && choice <= 265 { m.write_at(PROFILE + PREF_DMG_PAL, (choice - 260).to_u8()); changed = true }
     if choice >= 110 && choice <= 112 { m.write_at(PROFILE + 4, (choice - 110).to_u8()); changed = true }
     if (cmd & 4) != 0 { m.write_at(PROFILE + 1, ((m8(m, PROFILE + 1) + 1) % 5).to_u8()); changed = true }
     if (cmd & 8) != 0 { m.write_at(PROFILE + 4, ((m8(m, PROFILE + 4) + 1) % 3).to_u8()); changed = true }
     if (cmd & 64) != 0 { m.write_at(PROFILE + 5, m.read_at(PROFILE + 5) ^ 1); changed = true }
     if choice == 93 || choice == 94 {
         if edit_preferences(m, if choice == 93 { 2 } else { 1 }) {
-            build_menu(m)
+            build_menu(m, recents)
             changed = true
         }
     }

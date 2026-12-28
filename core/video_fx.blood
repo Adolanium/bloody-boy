@@ -1,0 +1,239 @@
+namespace bba.core
+
+// Display authenticity effects:
+//   - Selectable DMG palettes (Classic, DMG Olive, Pocket, Grayscale, Blood Crimson, CGB Auto-Color)
+//   - Hardware-inspired GBC / GBA LCD color correction (gamma + gamut mixing)
+//   - 50/50 LCD interframe blending (removes 30 Hz flicker transparency artifacts)
+//   - 3x3 LCD dot-matrix pixel grid upscaling
+
+pub const DMG_PAL_CLASSIC: u32 = 0
+pub const DMG_PAL_OLIVE: u32 = 1
+pub const DMG_PAL_POCKET: u32 = 2
+pub const DMG_PAL_GRAY: u32 = 3
+pub const DMG_PAL_CRIMSON: u32 = 4
+pub const DMG_PAL_AUTO_CGB: u32 = 5
+
+// Non-saved host visual/runtime config slots inside SC_CFG (0x80000..0x801FF).
+pub const SC_CFG: u64 = 0x80000
+pub const CFG_DMG_PAL: u64 = SC_CFG + 0       // u32 active DMG palette index (0..5)
+pub const CFG_PATCHED: u64 = SC_CFG + 4       // u32 soft patch active (0/1)
+pub const CFG_BIOS_MODE: u64 = SC_CFG + 8     // u32 0=HLE, 1=GBA real BIOS, 2=DMG boot, 3=CGB boot
+pub const CFG_SGB_BORDER: u64 = SC_CFG + 12   // u32 show SGB 256x224 border when active (0/1)
+pub const CFG_CGB_AUTO: u64 = SC_CFG + 32     // 12 x u32 ARGB colors: [BG0..3, OBJ0_0..3, OBJ1_0..3]
+
+pub fn set_dmg_palette(g: Gba, pal_idx: u32) needs { std.Unsafe } {
+    sc_set(g, CFG_DMG_PAL, if pal_idx <= 5 { pal_idx } else { 0 })
+}
+
+pub fn get_dmg_palette(g: Gba) -> u32 needs { std.Unsafe } {
+    sc_get(g, CFG_DMG_PAL)
+}
+
+pub fn is_patched(g: Gba) -> bool needs { std.Unsafe } {
+    sc_get(g, CFG_PATCHED) != 0
+}
+
+@overflow(wrap)
+fn set_auto_pal(g: Gba, b0: u32, b1: u32, b2: u32, b3: u32, o0_1: u32, o0_2: u32, o0_3: u32, o1_1: u32, o1_2: u32, o1_3: u32) needs { std.Unsafe } {
+    sc_set(g, CFG_CGB_AUTO + 0, b0)
+    sc_set(g, CFG_CGB_AUTO + 4, b1)
+    sc_set(g, CFG_CGB_AUTO + 8, b2)
+    sc_set(g, CFG_CGB_AUTO + 12, b3)
+    sc_set(g, CFG_CGB_AUTO + 16, b0)
+    sc_set(g, CFG_CGB_AUTO + 20, o0_1)
+    sc_set(g, CFG_CGB_AUTO + 24, o0_2)
+    sc_set(g, CFG_CGB_AUTO + 28, o0_3)
+    sc_set(g, CFG_CGB_AUTO + 32, b0)
+    sc_set(g, CFG_CGB_AUTO + 36, o1_1)
+    sc_set(g, CFG_CGB_AUTO + 40, o1_2)
+    sc_set(g, CFG_CGB_AUTO + 44, o1_3)
+}
+
+/// Computes the CGB bootstrap auto-colorization palettes (BG / OBJ0 / OBJ1) from a DMG ROM header.
+@overflow(wrap)
+pub fn init_cgb_auto_palette(g: Gba) needs { std.Unsafe } {
+    if g.rom_bytes < 0x150 {
+        set_auto_pal(g, 0xFFF8F8F0, 0xFF7CB848, 0xFF3068A8, 0xFF101820, 0xFFF88040, 0xFFC02828, 0xFF181010, 0xFF70A8F8, 0xFF2848A0, 0xFF101820)
+        return
+    }
+    let sum: u32 = 0
+    let i: u64 = 0x134
+    while i < 0x144 {
+        sum = (sum + g.rom.read_at(i).to_u32()) & 0xFF
+        i += 1
+    }
+    let ch4 = g.rom.read_at(0x137).to_u32()
+    // Authentic CGB bootstrap checksum palettes for classic Nintendo DMG titles,
+    // plus a balanced dark-green/blue/red CGB default (Right-button preset).
+    if sum == 0x14 {
+        // Pokemon Red (warm red/orange over clean white)
+        set_auto_pal(g, 0xFFFFFFFF, 0xFFFF8484, 0xFF943A3A, 0xFF000000, 0xFF7BFF31, 0xFF008400, 0xFF000000, 0xFF63A5FF, 0xFF0000FF, 0xFF000000)
+    } else if sum == 0x61 {
+        // Pokemon Blue
+        set_auto_pal(g, 0xFFFFFFFF, 0xFF63A5FF, 0xFF0000FF, 0xFF000000, 0xFFFF8484, 0xFF943A3A, 0xFF000000, 0xFF7BFF31, 0xFF008400, 0xFF000000)
+    } else if sum == 0x70 {
+        // Legend of Zelda: Link's Awakening (lush green/brown + red hero/enemies)
+        set_auto_pal(g, 0xFFFFFF9C, 0xFF94E74A, 0xFF527318, 0xFF182008, 0xFFFF735A, 0xFFB52110, 0xFF181008, 0xFF63A5FF, 0xFF1842B5, 0xFF101820)
+    } else if sum == 0x46 || sum == 0xB3 || sum == 0x3D {
+        // Super Mario Land / Mario Land 2 / Wario Land
+        set_auto_pal(g, 0xFFB5B5FF, 0xFFFFFF94, 0xFFAD5A42, 0xFF000000, 0xFFFFAD63, 0xFF843100, 0xFF000000, 0xFF7BFF31, 0xFF008400, 0xFF000000)
+    } else if sum == 0xDB || sum == 0xF2 {
+        // Tetris / Dr. Mario
+        set_auto_pal(g, 0xFFFFFFFF, 0xFFFFAD63, 0xFF843100, 0xFF000000, 0xFF63A5FF, 0xFF0000FF, 0xFF000000, 0xFFFF8484, 0xFF943A3A, 0xFF000000)
+    } else if sum == 0x27 || sum == 0x19 {
+        // Kirby's Dream Land 1/2 (soft pink OBJ0 + sky blue BG)
+        set_auto_pal(g, 0xFFFFFFFF, 0xFF73D6FF, 0xFF2163AD, 0xFF000000, 0xFFFFA5C6, 0xFFC63163, 0xFF000000, 0xFFFFD663, 0xFF945A00, 0xFF000000)
+    } else if sum == 0x39 && ch4 == 0x52 {
+        // Metroid II (deep space blue/cyan + Samus orange/red)
+        set_auto_pal(g, 0xFFCEEFF7, 0xFF5AB5CE, 0xFF184A84, 0xFF081020, 0xFFFFB542, 0xFFC62918, 0xFF180808, 0xFF84E773, 0xFF217B29, 0xFF081808)
+    } else if sum == 0x6B || sum == 0x58 {
+        // Donkey Kong / Donkey Kong Land
+        set_auto_pal(g, 0xFFFFF7CE, 0xFFEF9C42, 0xFF844218, 0xFF181008, 0xFF73D64A, 0xFF187B21, 0xFF081808, 0xFFFF6363, 0xFF941818, 0xFF180808)
+    } else {
+        // Classic CGB default (Right-button preset: crisp white, green, blue, black + red/orange sprites)
+        set_auto_pal(g, 0xFFFFFFFF, 0xFF7BFF31, 0xFF0063C6, 0xFF000000, 0xFFFF8484, 0xFF943A3A, 0xFF000000, 0xFFFFAD63, 0xFF843100, 0xFF000000)
+    }
+}
+
+/// Resolves a DMG 2-bit shade (`0..3`) for `kind` (0=BG, 1=OBJ0, 2=OBJ1) under active `CFG_DMG_PAL`.
+@inline(always)
+@overflow(wrap)
+pub fn dmg_shade_color(g: Gba, kind: u32, shade: u32) -> u32 needs { std.Unsafe } {
+    let pal = sc_get(g, CFG_DMG_PAL)
+    let s = shade & 3
+    if pal == DMG_PAL_AUTO_CGB {
+        let slot = (if kind <= 2 { kind } else { 0 }) * 4 + s
+        return sc_get(g, CFG_CGB_AUTO + (slot * 4).to_u64())
+    }
+    match pal {
+        DMG_PAL_OLIVE => match s { 0 => 0xFF9BBC0F, 1 => 0xFF8BAC0F, 2 => 0xFF306230, _ => 0xFF0F380F }
+        DMG_PAL_POCKET => match s { 0 => 0xFFE0F0E8, 1 => 0xFFA8B8B0, 2 => 0xFF607068, _ => 0xFF182018 }
+        DMG_PAL_GRAY => match s { 0 => 0xFFFFFFFF, 1 => 0xFFAAAAAA, 2 => 0xFF555555, _ => 0xFF000000 }
+        DMG_PAL_CRIMSON => match s { 0 => 0xFFFCE4E4, 1 => 0xFFD96B6B, 2 => 0xFF7A1F2B, _ => 0xFF1B090D }
+        _ => match s { 0 => 0xFFE8F8C8, 1 => 0xFF9FC889, 2 => 0xFF48745D, _ => 0xFF162F36 }
+    }
+}
+
+// Precomputed 32-entry LCD gamma curves (5-bit channel 0..31 -> 12-bit linear 0..4095,
+// calibrated to Pokefan531 / GBA AGB-001 LCD response: pow(c/31, 2.2) scaled to 4095).
+const LCD_LIN: [u32; 32] = [
+    0, 2, 10, 24, 46, 75, 112, 158,
+    212, 275, 348, 430, 521, 623, 734, 856,
+    988, 1131, 1285, 1450, 1626, 1813, 2011, 2221,
+    2442, 2675, 2919, 3175, 3443, 3723, 4015, 4095,
+]
+
+// 65-entry inverse-gamma table (0..4095 >> 6 = 0..64 -> sRGB 0..255, pow(v/64, 1/2.2)*255).
+const LCD_SRGB: [u32; 65] = [
+    0, 38, 53, 64, 73, 81, 88, 94,
+    100, 106, 111, 116, 121, 125, 130, 134,
+    138, 142, 145, 149, 153, 156, 160, 163,
+    166, 169, 172, 175, 178, 181, 184, 187,
+    190, 192, 195, 198, 200, 203, 205, 208,
+    210, 213, 215, 217, 220, 222, 224, 226,
+    229, 231, 233, 235, 237, 239, 241, 243,
+    245, 247, 249, 251, 253, 254, 255, 255, 255,
+]
+
+@inline(always)
+@overflow(wrap)
+fn lin_to_srgb(v: u32) -> u32 {
+    let clamped = if v >= 4095 { 4095 } else { v }
+    let idx = clamped >> 6
+    let frac = clamped & 63
+    let a = LCD_SRGB[idx.to_u64()]
+    let b = LCD_SRGB[(idx + 1).to_u64()]
+    a + (((b - a) * frac) >> 6)
+}
+
+/// Applies GBA or GBC hardware LCD color correction to a single `0xFFRRGGBB` pixel.
+@inline(always)
+@overflow(wrap)
+pub fn lcd_correct_pixel(px: u32, is_gbc: bool) -> u32 {
+    let r5 = ((px >> 19) & 31).to_u64()
+    let g5 = ((px >> 11) & 31).to_u64()
+    let b5 = ((px >> 3) & 31).to_u64()
+    let rl = LCD_LIN[r5]
+    let gl = LCD_LIN[g5]
+    let bl = LCD_LIN[b5]
+    let nr: u32 = if is_gbc {
+        (rl * 224 + gl * 32) >> 8
+    } else {
+        (rl * 222 + gl * 34) >> 8
+    }
+    let ng: u32 = if is_gbc {
+        (rl * 16 + gl * 196 + bl * 44) >> 8
+    } else {
+        (rl * 12 + gl * 198 + bl * 46) >> 8
+    }
+    let nb: u32 = if is_gbc {
+        (rl * 24 + gl * 52 + bl * 180) >> 8
+    } else {
+        (rl * 26 + gl * 56 + bl * 174) >> 8
+    }
+    0xFF00_0000 | (lin_to_srgb(nr) << 16) | (lin_to_srgb(ng) << 8) | lin_to_srgb(nb)
+}
+
+/// Post-processes a framebuffer with optional LCD color correction and 50/50 interframe blending.
+/// Updates `prev` with the unblended (color-corrected) frame so ghosting never accumulates endlessly.
+@overflow(wrap)
+pub fn video_postprocess(
+    src: std.ffi.MutPtr<u32>,
+    prev: std.ffi.MutPtr<u32>,
+    dst: std.ffi.MutPtr<u32>,
+    count: u64,
+    color_corr: bool,
+    is_gbc: bool,
+    blend: bool,
+    has_prev: bool,
+) needs { std.Unsafe } {
+    let i: u64 = 0
+    while i < count {
+        let cur0 = src.read_at(i)
+        let cur = if color_corr { lcd_correct_pixel(cur0, is_gbc) } else { cur0 }
+        let out = if blend && has_prev {
+            let p = prev.read_at(i)
+            let avg = (((cur & 0x00FE_FEFE) + (p & 0x00FE_FEFE)) >> 1) + (cur & p & 0x0001_0101)
+            0xFF00_0000 | avg
+        } else {
+            cur
+        }
+        prev.write_at(i, cur)
+        dst.write_at(i, out)
+        i += 1
+    }
+}
+
+/// Expands a `w x h` framebuffer into a `3w x 3h` LCD dot-matrix pixel grid buffer.
+@overflow(wrap)
+pub fn render_lcd_grid_3x(src: std.ffi.MutPtr<u32>, dst: std.ffi.MutPtr<u32>, w: u32, h: u32) needs { std.Unsafe } {
+    let dw = (w * 3).to_u64()
+    let y: u32 = 0
+    while y < h {
+        let row_s = (y * w).to_u64()
+        let row_d0 = (y * 3).to_u64() * dw
+        let row_d1 = row_d0 + dw
+        let row_d2 = row_d1 + dw
+        let x: u32 = 0
+        while x < w {
+            let c = src.read_at(row_s + x.to_u64())
+            let r = (c >> 16) & 0xFF
+            let gr = (c >> 8) & 0xFF
+            let b = c & 0xFF
+            let dim_edge = 0xFF00_0000 | (((r * 196) >> 8) << 16) | (((gr * 196) >> 8) << 8) | ((b * 196) >> 8)
+            let dim_corner = 0xFF00_0000 | (((r * 164) >> 8) << 16) | (((gr * 164) >> 8) << 8) | ((b * 164) >> 8)
+            let dx = (x * 3).to_u64()
+            dst.write_at(row_d0 + dx, c)
+            dst.write_at(row_d0 + dx + 1, c)
+            dst.write_at(row_d0 + dx + 2, dim_edge)
+            dst.write_at(row_d1 + dx, c)
+            dst.write_at(row_d1 + dx + 1, c)
+            dst.write_at(row_d1 + dx + 2, dim_edge)
+            dst.write_at(row_d2 + dx, dim_edge)
+            dst.write_at(row_d2 + dx + 1, dim_edge)
+            dst.write_at(row_d2 + dx + 2, dim_corner)
+            x += 1
+        }
+        y += 1
+    }
+}

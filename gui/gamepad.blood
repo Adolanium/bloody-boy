@@ -6,7 +6,50 @@ const OFF_JOYINFO: u64 = 0x1C020    // 52 bytes JOYINFOEX
 const ST_GP_RX: u64 = 0x1C060       // i32 right-stick X (-32768..32767)
 const ST_GP_RY: u64 = 0x1C064       // i32 right-stick Y (-32768..32767)
 const ST_GP_RUMBLE: u64 = 0x1C068   // u32 last rumble strength sent
-const GP_DEADZONE: i32 = 8192
+const ST_GP_PREV: u64 = 0x1C06C     // u32 previous virtual pad button mask (for edge actions)
+
+// Virtual gamepad button codes (0..15, 255=Unbound):
+//  0=A, 1=B, 2=X, 3=Y, 4=LB, 5=RB, 6=Back, 7=Start, 8=L3, 9=R3,
+// 10=LT, 11=RT, 12=D-Up, 13=D-Down, 14=D-Left, 15=D-Right
+
+fn pad_button_name(code: u32) -> str {
+    match code {
+        0 => "A"
+        1 => "B"
+        2 => "X"
+        3 => "Y"
+        4 => "LB"
+        5 => "RB"
+        6 => "Back"
+        7 => "Start"
+        8 => "L3"
+        9 => "R3"
+        10 => "LT"
+        11 => "RT"
+        12 => "D-Up"
+        13 => "D-Down"
+        14 => "D-Left"
+        15 => "D-Right"
+        _ => "None"
+    }
+}
+
+fn pad_action_label(i: u32) -> str {
+    match i {
+        0 => "A button"
+        1 => "B button"
+        2 => "Select"
+        3 => "Start"
+        4 => "L shoulder"
+        5 => "R shoulder"
+        6 => "Fast-forward"
+        7 => "Rewind"
+        8 => "Autofire A"
+        9 => "Autofire B"
+        10 => "Save state"
+        _ => "Load state"
+    }
+}
 
 @inline(always)
 fn sign16(v: u32) -> i32 {
@@ -14,48 +57,96 @@ fn sign16(v: u32) -> i32 {
     if (x & 0x8000) != 0 { x.to_i32() - 65536 } else { x.to_i32() }
 }
 
-/// Converts XInput buttons, triggers and left stick into (gba_keys, turbo_held).
-pub fn xinput_to_keys(buttons: u32, rt: u32, lx: i32, ly: i32) -> (u32, bool) {
-    let keys: u32 = 0
-    if (buttons & 0x9000) != 0 { keys |= 1 }      // A or Y -> A
-    if (buttons & 0x6000) != 0 { keys |= 2 }      // B or X -> B
-    if (buttons & 0x0020) != 0 { keys |= 4 }      // Back -> Select
-    if (buttons & 0x0010) != 0 { keys |= 8 }      // Start -> Start
-    if (buttons & 0x0008) != 0 || lx > GP_DEADZONE { keys |= 16 }   // Right
-    if (buttons & 0x0004) != 0 || lx < -GP_DEADZONE { keys |= 32 }  // Left
-    if (buttons & 0x0001) != 0 || ly > GP_DEADZONE { keys |= 64 }   // Up
-    if (buttons & 0x0002) != 0 || ly < -GP_DEADZONE { keys |= 128 } // Down
-    if (buttons & 0x0200) != 0 { keys |= 256 }    // RB -> R
-    if (buttons & 0x0100) != 0 { keys |= 512 }    // LB -> L
-    (keys, rt > 128)
+/// Normalizes XInput raw state into a 16-bit virtual pad mask + D-pad/stick direction keys.
+pub fn xinput_virtual_mask(buttons: u32, lt: u32, rt: u32) -> u32 {
+    let mask: u32 = 0
+    if (buttons & 0x1000) != 0 { mask |= 1 << 0 }  // A
+    if (buttons & 0x2000) != 0 { mask |= 1 << 1 }  // B
+    if (buttons & 0x4000) != 0 { mask |= 1 << 2 }  // X
+    if (buttons & 0x8000) != 0 { mask |= 1 << 3 }  // Y
+    if (buttons & 0x0100) != 0 { mask |= 1 << 4 }  // LB
+    if (buttons & 0x0200) != 0 { mask |= 1 << 5 }  // RB
+    if (buttons & 0x0020) != 0 { mask |= 1 << 6 }  // Back
+    if (buttons & 0x0010) != 0 { mask |= 1 << 7 }  // Start
+    if (buttons & 0x0040) != 0 { mask |= 1 << 8 }  // L3
+    if (buttons & 0x0080) != 0 { mask |= 1 << 9 }  // R3
+    if lt > 128 { mask |= 1 << 10 }                // LT
+    if rt > 128 { mask |= 1 << 11 }                // RT
+    if (buttons & 0x0001) != 0 { mask |= 1 << 12 } // D-Up
+    if (buttons & 0x0002) != 0 { mask |= 1 << 13 } // D-Down
+    if (buttons & 0x0004) != 0 { mask |= 1 << 14 } // D-Left
+    if (buttons & 0x0008) != 0 { mask |= 1 << 15 } // D-Right
+    mask
 }
 
-/// Converts winmm JOYINFOEX buttons, POV hat and X/Y axes into (gba_keys, turbo_held).
-pub fn joy_to_keys(buttons: u32, xpos: u32, ypos: u32, pov: u32) -> (u32, bool) {
-    let keys: u32 = 0
-    if (buttons & 1) != 0 { keys |= 1 }           // Button 1 -> A
-    if (buttons & 2) != 0 { keys |= 2 }           // Button 2 -> B
-    if (buttons & 64) != 0 || (buttons & 256) != 0 { keys |= 4 }  // Select
-    if (buttons & 128) != 0 || (buttons & 512) != 0 { keys |= 8 } // Start
-    if (buttons & 32) != 0 { keys |= 256 }        // R
-    if (buttons & 16) != 0 { keys |= 512 }        // L
-    if xpos > 49152 { keys |= 16 }
-    else if xpos < 16384 { keys |= 32 }
-    if ypos < 16384 { keys |= 64 }
-    else if ypos > 49152 { keys |= 128 }
+/// Normalizes winmm JOYINFOEX buttons + POV into the same 16-bit virtual pad mask.
+pub fn joy_virtual_mask(buttons: u32, pov: u32) -> u32 {
+    let mask: u32 = 0
+    if (buttons & 1) != 0 { mask |= 1 << 0 }
+    if (buttons & 2) != 0 { mask |= 1 << 1 }
+    if (buttons & 4) != 0 { mask |= 1 << 2 }
+    if (buttons & 8) != 0 { mask |= 1 << 3 }
+    if (buttons & 16) != 0 { mask |= 1 << 4 }
+    if (buttons & 32) != 0 { mask |= 1 << 5 }
+    if (buttons & 64) != 0 || (buttons & 256) != 0 { mask |= 1 << 6 }
+    if (buttons & 128) != 0 || (buttons & 512) != 0 { mask |= 1 << 7 }
+    if (buttons & 1024) != 0 { mask |= 1 << 10 }
+    if (buttons & 2048) != 0 { mask |= 1 << 11 }
     if pov < 36000 {
-        if pov <= 4500 || pov >= 31500 { keys |= 64 }
-        if pov >= 4500 && pov <= 13500 { keys |= 16 }
-        if pov >= 13500 && pov <= 22500 { keys |= 128 }
-        if pov >= 22500 && pov <= 31500 { keys |= 32 }
+        if pov <= 4500 || pov >= 31500 { mask |= 1 << 12 }
+        if pov >= 4500 && pov <= 13500 { mask |= 1 << 15 }
+        if pov >= 13500 && pov <= 22500 { mask |= 1 << 13 }
+        if pov >= 22500 && pov <= 31500 { mask |= 1 << 14 }
     }
-    (keys, (buttons & 8) != 0)
+    mask
 }
 
-/// Polls player-0 XInput controller, falling back to winmm joystick 0 if disconnected.
-fn poll_gamepad(m: std.ffi.MutPtr<u8>, st: u64) -> (u32, bool) needs { X32, W32, std.Unsafe } {
+@inline(always)
+fn vbtn_down(vmask: u32, code: u32) -> bool {
+    code < 16 && (vmask & (1 << code)) != 0
+}
+
+/// Maps a 16-bit virtual pad mask + D-pad/stick directions using the 12 profile bindings.
+/// Returns (gba_keys, ff_held, rewind_held, turbo_mask, save_down, load_down).
+pub fn map_pad_bindings(vmask: u32, dpad_keys: u32, binds: [u8]) -> (u32, bool, bool, u32, bool, bool) {
+    let keys = dpad_keys
+    if vbtn_down(vmask, binds[0].to_u32()) { keys |= 1 }    // A
+    if vbtn_down(vmask, binds[1].to_u32()) { keys |= 2 }    // B
+    if vbtn_down(vmask, binds[2].to_u32()) { keys |= 4 }    // Select
+    if vbtn_down(vmask, binds[3].to_u32()) { keys |= 8 }    // Start
+    if vbtn_down(vmask, binds[4].to_u32()) { keys |= 512 }  // L
+    if vbtn_down(vmask, binds[5].to_u32()) { keys |= 256 }  // R
+    let ff = vbtn_down(vmask, binds[6].to_u32())
+    let rew = vbtn_down(vmask, binds[7].to_u32())
+    let turbo: u32 = 0
+    if vbtn_down(vmask, binds[8].to_u32()) { turbo |= 1 }
+    if vbtn_down(vmask, binds[9].to_u32()) { turbo |= 2 }
+    let save_down = vbtn_down(vmask, binds[10].to_u32())
+    let load_down = vbtn_down(vmask, binds[11].to_u32())
+    (keys, ff, rew, turbo, save_down, load_down)
+}
+
+/// Legacy helper kept for compatibility tests.
+pub fn xinput_to_keys(buttons: u32, rt: u32, lx: i32, ly: i32) -> (u32, bool) {
+    let dz: i32 = 8192
+    let vmask = xinput_virtual_mask(buttons, 0, rt)
+    let dpad: u32 = 0
+    if (vmask & (1 << 15)) != 0 || lx > dz { dpad |= 16 }
+    if (vmask & (1 << 14)) != 0 || lx < -dz { dpad |= 32 }
+    if (vmask & (1 << 12)) != 0 || ly > dz { dpad |= 64 }
+    if (vmask & (1 << 13)) != 0 || ly < -dz { dpad |= 128 }
+    let b: Vec<u8> = [0, 1, 6, 7, 4, 5, 11, 10, 3, 2, 255, 255]
+    let r = map_pad_bindings(vmask, dpad, b)
+    (r.0, r.1)
+}
+
+/// Polls raw virtual pad mask + D-pad/stick directions (uses configured deadzone).
+fn poll_raw_pad(m: std.ffi.MutPtr<u8>, st: u64) -> (u32, u32) needs { X32, W32, std.Unsafe } {
+    let dz_pct = m8(m, PROFILE + PREF_GP_DEADZONE).to_i32()
+    let dz: i32 = (if dz_pct >= 10 && dz_pct <= 60 { dz_pct } else { 25 }) * 327
     if X32.XInputGetState(0, st + OFF_XINPUT) == 0 {
         let buttons = mr16(m, OFF_XINPUT + 4)
+        let lt = m8(m, OFF_XINPUT + 6)
         let rt = m8(m, OFF_XINPUT + 7)
         let lx = sign16(mr16(m, OFF_XINPUT + 8))
         let ly = sign16(mr16(m, OFF_XINPUT + 10))
@@ -63,20 +154,63 @@ fn poll_gamepad(m: std.ffi.MutPtr<u8>, st: u64) -> (u32, bool) needs { X32, W32,
         let ry = sign16(mr16(m, OFF_XINPUT + 14))
         mw32(m, ST_GP_RX, rx.to_u32())
         mw32(m, ST_GP_RY, ry.to_u32())
-        return xinput_to_keys(buttons, rt, lx, ly)
+        let vmask = xinput_virtual_mask(buttons, lt, rt)
+        let dpad: u32 = 0
+        if (vmask & (1 << 15)) != 0 || lx > dz { dpad |= 16 }
+        if (vmask & (1 << 14)) != 0 || lx < -dz { dpad |= 32 }
+        if (vmask & (1 << 12)) != 0 || ly > dz { dpad |= 64 }
+        if (vmask & (1 << 13)) != 0 || ly < -dz { dpad |= 128 }
+        return (vmask, dpad)
     }
     mw32(m, ST_GP_RX, 0)
     mw32(m, ST_GP_RY, 0)
     mw32(m, OFF_JOYINFO + 0, 52)
     mw32(m, OFF_JOYINFO + 4, 0xFF)
     if W32.joyGetPosEx(0, st + OFF_JOYINFO) == 0 {
-        let xpos = mr32(m, OFF_JOYINFO + 8)
-        let ypos = mr32(m, OFF_JOYINFO + 12)
+        let xpos = mr32(m, OFF_JOYINFO + 8).to_i32() - 32768
+        let ypos = mr32(m, OFF_JOYINFO + 12).to_i32() - 32768
         let buttons = mr32(m, OFF_JOYINFO + 32)
         let pov = mr32(m, OFF_JOYINFO + 40)
-        return joy_to_keys(buttons, xpos, ypos, pov)
+        let vmask = joy_virtual_mask(buttons, pov)
+        let dpad: u32 = 0
+        if (vmask & (1 << 15)) != 0 || xpos > dz { dpad |= 16 }
+        if (vmask & (1 << 14)) != 0 || xpos < -dz { dpad |= 32 }
+        if (vmask & (1 << 12)) != 0 || ypos < -dz { dpad |= 64 }
+        if (vmask & (1 << 13)) != 0 || ypos > dz { dpad |= 128 }
+        return (vmask, dpad)
     }
-    (0, false)
+    (0, 0)
+}
+
+/// Polls player-0 gamepad using user bindings.
+/// Returns (gba_keys, ff_held, rewind_held, turbo_mask, save_edge, load_edge).
+fn poll_gamepad(m: std.ffi.MutPtr<u8>, st: u64) -> (u32, bool, bool, u32, bool, bool) needs { X32, W32, std.Unsafe } {
+    let raw = poll_raw_pad(m, st)
+    let vmask = raw.0
+    let prev = mr32(m, ST_GP_PREV)
+    mw32(m, ST_GP_PREV, vmask)
+    let rising = vmask & ~prev
+    let binds: Vec<u8> = Vec.with_capacity(GP_COUNT)
+    let i: u64 = 0
+    while i < GP_COUNT { binds.push_byte(m.read_at(PROFILE + GP_BASE + i)); i += 1 }
+    let r = map_pad_bindings(vmask, raw.1, binds)
+    let save_edge = vbtn_down(rising, binds[10].to_u32())
+    let load_edge = vbtn_down(rising, binds[11].to_u32())
+    (r.0, r.1, r.2, r.3, save_edge, load_edge)
+}
+
+/// Returns the lowest newly pressed virtual button code (0..15) or 255 if none.
+fn poll_gamepad_capture(m: std.ffi.MutPtr<u8>, st: u64) -> u32 needs { X32, W32, std.Unsafe } {
+    let vmask = poll_raw_pad(m, st).0
+    let prev = mr32(m, ST_GP_PREV)
+    mw32(m, ST_GP_PREV, vmask)
+    let rising = vmask & ~prev
+    let b: u32 = 0
+    while b < 16 {
+        if (rising & (1 << b)) != 0 { return b }
+        b += 1
+    }
+    255
 }
 
 fn set_gamepad_rumble(m: std.ffi.MutPtr<u8>, st: u64, on: bool) needs { X32, std.Unsafe } {
@@ -88,14 +222,14 @@ fn set_gamepad_rumble(m: std.ffi.MutPtr<u8>, st: u64, on: bool) needs { X32, std
     let _ = X32.XInputSetState(0, st + OFF_XVIB)
 }
 
-test "gamepad mapping converts XInput and winmm inputs into GBA key masks" {
+test "gamepad mapping supports remappable buttons, rewind LT, and turbo" {
     let r1 = xinput_to_keys(0x1010, 200, 20000, 0) // A + Start + right stick + RT turbo
-    assert r1.0 == (1 | 8 | 16)
-    assert r1.1
-    let r2 = xinput_to_keys(0x0300, 0, -2000, -15000) // LB + RB + down (X inside deadzone)
-    assert r2.0 == (256 | 512 | 128)
-    assert !r2.1
-    let j1 = joy_to_keys(0x13, 32768, 32768, 4500) // A + B + L + POV up-right
-    assert j1.0 == (1 | 2 | 512 | 64 | 16)
-    assert !j1.1
+    assert r1.0 == (1 | 8 | 16) && r1.1
+    let r2 = xinput_to_keys(0x0300, 0, -2000, -15000) // LB + RB + down
+    assert r2.0 == (256 | 512 | 128) && !r2.1
+    let vmask = xinput_virtual_mask(0x8000, 220, 0) // Y + LT
+    let binds: Vec<u8> = [0, 1, 6, 7, 4, 5, 11, 10, 3, 2, 255, 255]
+    let m = map_pad_bindings(vmask, 0, binds)
+    assert m.2 && m.3 == 1 // rewind held + turbo A held
+    assert pad_button_name(10) == "LT" && pad_button_name(255) == "None"
 }

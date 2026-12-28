@@ -1,0 +1,104 @@
+namespace bba.gui
+
+// Recent ROM history persisted in %LOCALAPPDATA%\BloodyBoy-recent.txt (up to 10 paths).
+const RECENT_MAX: u64 = 10
+
+fn recent_file_path(m: std.ffi.MutPtr<u8>) -> str needs { K32, std.Unsafe } {
+    wstr(m, OFF_LABEL, "LOCALAPPDATA")
+    let n = K32.GetEnvironmentVariableW(m.raw() + OFF_LABEL, m.raw() + PREF_PATH, 1024)
+    if n == 0 || n >= 1024 { return "" }
+    "${selected_path(m, PREF_PATH)}\\BloodyBoy-recent.txt"
+}
+
+fn recent_parse(data: [u8]) -> Vec<str> {
+    let text = std.bytes.to_str(data) ?? ""
+    let lines = text.split("\n")
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < lines.len() && out.len() < RECENT_MAX {
+        let s = lines[i].trim()
+        if s.len() > 0 { out.push(s.clone()) }
+        i += 1
+    }
+    out
+}
+
+fn recent_serialize(items: Vec<str>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < items.len() && i < RECENT_MAX {
+        out.push_str(items[i])
+        out.push_byte(0x0A)
+        i += 1
+    }
+    out
+}
+
+fn recent_load(path: str) -> Vec<str> needs { std.sys.Fs } {
+    if path.len() == 0 { return Vec.new() }
+    let data = std.sys.Fs.read(path) ?? Vec.new()
+    if data.len() == 0 { return Vec.new() }
+    recent_parse(data)
+}
+
+fn recent_save(path: str, items: Vec<str>) needs { std.sys.Fs } {
+    if path.len() == 0 { return }
+    let bytes = recent_serialize(items)
+    try { std.sys.Fs.write(path, bytes)? } catch { std.sys.IoError { .. } => () }
+}
+
+fn recent_push(items: Vec<str>, rom_path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let target = rom_path.trim()
+    if target.len() == 0 { return items.clone() }
+    out.push(target.clone())
+    let lower_target = std.text.ascii_lower_str(target)
+    let i: u64 = 0
+    while i < items.len() && out.len() < RECENT_MAX {
+        if std.text.ascii_lower_str(items[i]) != lower_target {
+            out.push(items[i].clone())
+        }
+        i += 1
+    }
+    out
+}
+
+fn recent_basename(path: str) -> str {
+    let bs: [u8] = path
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < bs.len() {
+        if bs[i] == 0x5C || bs[i] == 0x2F { start = i + 1 }
+        i += 1
+    }
+    let out: Vec<u8> = []
+    let j = start
+    while j < bs.len() { out.push_byte(bs[j]); j += 1 }
+    let name = std.bytes.to_str(out) ?? path.clone()
+    if name.len() > 44 {
+        let trunc: Vec<u8> = []
+        let k: u64 = 0
+        while k < 41 { trunc.push_byte(out[k]); k += 1 }
+        trunc.push_str("...")
+        return std.bytes.to_str(trunc) ?? name
+    }
+    name
+}
+
+test "recent ROM list deduplicates case-insensitively and caps at 10 entries" {
+    let list: Vec<str> = []
+    let i: u32 = 1
+    while i <= 12 {
+        list = recent_push(list, "C:\\Games\\Game${i}.gba")
+        i += 1
+    }
+    assert list.len() == 10
+    assert list[0] == "C:\\Games\\Game12.gba"
+    list = recent_push(list, "c:\\games\\game5.gba")
+    assert list.len() == 10
+    assert list[0] == "c:\\games\\game5.gba"
+    let raw = recent_serialize(list)
+    let round = recent_parse(raw)
+    assert round.len() == 10 && round[0] == "c:\\games\\game5.gba"
+    assert recent_basename("C:\\Games\\Skywake.gba") == "Skywake.gba"
+}

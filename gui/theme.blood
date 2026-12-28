@@ -12,6 +12,7 @@ const MENU_INFO: u64 = 0x1B040
 const ITEM_INFO: u64 = 0x1B100
 const DRAW_RECT: u64 = 0x1B200
 const MENU_DATA: u64 = 0x20000
+const MENU_END: u64 = 0x60000
 
 fn dark(m: std.ffi.MutPtr<u8>) -> bool needs { std.Unsafe } {
     m8(m, PROFILE + THEME) == 1
@@ -43,7 +44,7 @@ fn apply_theme(m: std.ffi.MutPtr<u8>, bar: u64) needs { U32, std.Unsafe } {
 // stable UTF-16 label and shortcut per item for WM_MEASUREITEM / WM_DRAWITEM.
 fn menu_skin(m: std.ffi.MutPtr<u8>, parent: u64, separator: bool) needs { U32, std.Unsafe } {
     let at = mr64(m, MENU_NEXT)
-    if at + 512 > MEM_SIZE { return }
+    if at + 512 > MENU_END { return }
     mw64(m, MENU_NEXT, at + 512)
     let top = parent == mr64(m, ST_MENU)
     mw32(m, at, if separator { 2 } else if top { 1 } else { 0 })
@@ -65,7 +66,7 @@ fn menu_skin(m: std.ffi.MutPtr<u8>, parent: u64, separator: bool) needs { U32, s
 fn measure_menu(m: std.ffi.MutPtr<u8>, lp: u64) -> u64 needs { U32, G32, std.Unsafe } {
     let item = std.ffi.MutPtr.from_raw<u8>(lp)
     let data = mr64(item, 24)
-    if mr32(item, 0) != 1 || data < m.raw() + MENU_DATA || data >= m.raw() + MEM_SIZE { return 0 }
+    if mr32(item, 0) != 1 || data < m.raw() + MENU_DATA || data >= m.raw() + MENU_END { return 0 }
     let at = data - m.raw()
     let kind = mr32(m, at)
     let hwnd = mr64(m, ST_HWND)
@@ -83,7 +84,7 @@ fn measure_menu(m: std.ffi.MutPtr<u8>, lp: u64) -> u64 needs { U32, G32, std.Uns
 fn draw_menu(m: std.ffi.MutPtr<u8>, lp: u64) -> u64 needs { U32, G32, std.Unsafe } {
     let item = std.ffi.MutPtr.from_raw<u8>(lp)
     let data = mr64(item, 56)
-    if mr32(item, 0) != 1 || data < m.raw() + MENU_DATA || data >= m.raw() + MEM_SIZE { return 0 }
+    if mr32(item, 0) != 1 || data < m.raw() + MENU_DATA || data >= m.raw() + MENU_END { return 0 }
     let kind = mr32(m, data - m.raw())
     let state = mr32(item, 16)
     let dc = mr64(item, 32)

@@ -1,0 +1,152 @@
+namespace bba.gui
+
+// Native Light/Dark Win32 modal dialog for LAN / custom-port Link Cable setup.
+// Scratch region: 0x1D800..0x1DEFF (modal; never runs alongside Cheats or Settings).
+const LNK_DLG_ACT: u64 = 0x1D800
+const LNK_DLG_IP: u64 = 0x1D900    // 256 bytes UTF-16
+const LNK_DLG_PORT: u64 = 0x1DA00  // 128 bytes UTF-16
+
+const LDW: i32 = 248
+const LDH: i32 = 132
+
+fn lctrl(m: std.ffi.MutPtr<u8>, dlg: u64, id: i32, cls: str, text: str, style: u32, x: i32, y: i32, w: i32, h: i32) -> u64 needs { U32, std.Unsafe } {
+    let cw = mr32(m, DIALOG_W).to_i32()
+    let ch = mr32(m, DIALOG_H).to_i32()
+    wstr(m, CTRL_CLASS, cls)
+    wstr(m, OFF_LABEL, text)
+    let child = U32.CreateWindowExW(0, m.raw() + CTRL_CLASS, m.raw() + OFF_LABEL, 0x50000000 | style,
+        x * cw / LDW, y * ch / LDH, w * cw / LDW, h * ch / LDH, dlg, id.to_u64(), mr64(m, OFF_WC + 24), 0)
+    let _ = U32.SendMessageW(child, 0x30, U32.SendMessageW(dlg, 0x31, 0, 0), 0)
+    if dark(m) {
+        wstr(m, CTRL_CLASS, if cls == "COMBOBOX" { "DarkMode_CFD" } else { "DarkMode_Explorer" })
+        let _ = U32.SetWindowTheme(child, m.raw() + CTRL_CLASS, 0)
+    }
+    child
+}
+
+fn link_dlg_event(dlg: u64, msg: u32, wp: u64, lp: u64) -> u64 needs { U32, G32, std.Unsafe } {
+    if msg == 0x110 {
+        let _ = U32.SetWindowLongPtrW(dlg, 0xFFFF_FFFF_FFFF_FFEB, lp)
+        return 1
+    }
+    let st = U32.GetWindowLongPtrW(dlg, 0xFFFF_FFFF_FFFF_FFEB)
+    if st == 0 { return 0 }
+    let m = std.ffi.MutPtr.from_raw<u8>(st)
+    if dark(m) && msg >= 0x132 && msg <= 0x138 {
+        let _ = U32.SetBkColor(wp, BACK)
+        let _ = G32.SetTextColor(wp, INK)
+        return mr64(m, THEME_BRUSH)
+    }
+    if msg == 16 { mw32(m, LNK_DLG_ACT, 2); return 1 }
+    if msg != 0x111 { return 0 }
+    let id = (wp & 65535).to_u32()
+    let notify = (wp >> 16).to_u32()
+    if id == 1 || id == 2 { mw32(m, LNK_DLG_ACT, id); return 1 }
+    if id == 300 && notify == 1 { mw32(m, LNK_DLG_ACT, 3); return 1 }
+    0
+}
+
+@c_fn("bba_link_proc")
+pub fn link_proc(dlg: u64, msg: u32, wp: u64, lp: u64) -> u64 {
+    provide { U32, G32, std.Unsafe } { link_dlg_event(dlg, msg, wp, lp) }
+}
+
+/// Opens a modal LAN Link Cable dialog. Returns (accepted, is_host, ipv4_be, port).
+fn prompt_link_lan(m: std.ffi.MutPtr<u8>, default_ip: str, default_port: u32) -> (bool, bool, u32, u32) needs { U32, std.Unsafe } {
+    let hwnd = mr64(m, ST_HWND)
+    mw32(m, ST_KEYS, 0)
+    mw32(m, ST_HOT, 0)
+    mw32(m, LNK_DLG_ACT, 0)
+    mw32(m, PANEL, 5)
+    mw32(m, TEMPLATE, 0x80C808C0)
+    mw16(m, TEMPLATE + 14, LDW.to_u32())
+    mw16(m, TEMPLATE + 16, LDH.to_u32())
+    mw16(m, TEMPLATE + 24, 9)
+    wstr(m, TEMPLATE + 26, "Segoe UI")
+    let dlg = U32.CreateDialogIndirectParamW(mr64(m, OFF_WC + 24), m.raw() + TEMPLATE, hwnd, std.ffi.CFn.raw(U32.link_sym()), m.raw())
+    if dlg == 0 {
+        mw32(m, PANEL, 0)
+        return (false, false, 0, 0)
+    }
+    wstr(m, OFF_LABEL, "Link Cable (TCP / LAN)")
+    let _ = U32.SetWindowTextW(dlg, m.raw() + OFF_LABEL)
+    let _ = U32.GetClientRect(dlg, m.raw() + OFF_RECT)
+    mw32(m, DIALOG_W, mr32(m, OFF_RECT + 8))
+    mw32(m, DIALOG_H, mr32(m, OFF_RECT + 12))
+    title_theme(m, dlg)
+    if !dark(m) { let _ = U32.EnableThemeDialogTexture(dlg, 6) }
+    let _ = U32.SendMessageW(dlg, 0x80, 0, mr64(m, OFF_WC + 72))
+
+    let _ = lctrl(m, dlg, 310, "STATIC", "&Mode", 0x200, 12, 12, 54, 14)
+    let cb = lctrl(m, dlg, 300, "COMBOBOX", "", 0x210003, 70, 10, 166, 70)
+    let modes: Vec<str> = ["Connect to host (Client)", "Host TCP server (Player 1)"]
+    let mi: u64 = 0
+    while mi < modes.len() {
+        wstr(m, OFF_LABEL, modes[mi])
+        let _ = U32.SendMessageW(cb, 0x143, 0, m.raw() + OFF_LABEL)
+        mi += 1
+    }
+    let _ = U32.SendMessageW(cb, 0x14E, 0, 0)
+
+    let _ = lctrl(m, dlg, 311, "STATIC", "&Host IPv4", 0x200, 12, 36, 54, 14)
+    let ip_edit = lctrl(m, dlg, 301, "EDIT", default_ip, 0x0081_0080, 70, 34, 166, 15)
+    let _ = lctrl(m, dlg, 312, "STATIC", "&TCP Port", 0x200, 12, 58, 54, 14)
+    let _ = lctrl(m, dlg, 302, "EDIT", "${default_port}", 0x0081_0080, 70, 56, 76, 15)
+    let _ = lctrl(m, dlg, 313, "STATIC", "Works over loopback (127.0.0.1) or local LAN (2-4 players).", 0x200, 12, 80, 224, 16)
+    let _ = lctrl(m, dlg, 1, "BUTTON", "Connect / Host", 0x10001, 112, 104, 66, 17)
+    let _ = lctrl(m, dlg, 2, "BUTTON", "Cancel", 0x10000, 182, 104, 54, 17)
+
+    let _ = U32.EnableWindow(hwnd, 0)
+    let _ = U32.ShowWindow(dlg, 5)
+    let _ = U32.SetFocus(ip_edit)
+
+    let out_ok = false
+    let out_host = false
+    let out_ip: u32 = bba.core.LINK_LOOPBACK_BE
+    let out_port: u32 = default_port
+
+    let msg = m.raw() + OFF_MSG
+    while mr32(m, ST_RUN) != 0 {
+        let act = mr32(m, LNK_DLG_ACT)
+        if act != 0 {
+            mw32(m, LNK_DLG_ACT, 0)
+            if act == 2 { break }
+            if act == 3 {
+                let sel = U32.SendMessageW(cb, 0x147, 0, 0)
+                let _ = U32.EnableWindow(ip_edit, if sel == 1 { 0 } else { 1 })
+                continue
+            }
+            if act == 1 {
+                let is_host = U32.SendMessageW(cb, 0x147, 0, 0) == 1
+                let ip_s = read_dlg_text(m, dlg, 301, LNK_DLG_IP, 120).trim()
+                let port_s = read_dlg_text(m, dlg, 302, LNK_DLG_PORT, 60).trim()
+                let pval = std.num.parse_u64(port_s) ?? 0
+                if pval == 0 || pval > 65535 {
+                    set_label(m, dlg, 313, "Enter a valid TCP port between 1 and 65535.")
+                    continue
+                }
+                let ip_be: u32 = if is_host { bba.core.LINK_LOOPBACK_BE } else { bba.core.parse_ipv4(ip_s) }
+                if !is_host && ip_be == 0 {
+                    set_label(m, dlg, 313, "Enter a valid IPv4 address (e.g. 192.168.1.25).")
+                    continue
+                }
+                out_ok = true
+                out_host = is_host
+                out_ip = ip_be
+                out_port = pval.to_u32()
+                break
+            }
+        }
+        if U32.GetMessageW(msg, 0, 0, 0) <= 0 { mw32(m, ST_RUN, 0); break }
+        if U32.IsDialogMessageW(dlg, msg) == 0 {
+            let _ = U32.TranslateMessage(msg)
+            let _ = U32.DispatchMessageW(msg)
+        }
+    }
+
+    let _ = U32.EnableWindow(hwnd, 1)
+    let _ = U32.DestroyWindow(dlg)
+    let _ = U32.SetActiveWindow(hwnd)
+    mw32(m, PANEL, 0)
+    (out_ok, out_host, out_ip, out_port)
+}

@@ -7,12 +7,9 @@ fn gb_color(g: Gba, obj: bool, palette: u32, index: u32) -> u32 needs { std.Unsa
         return rgb555_to_fb(le16(g.pal, off.to_u64()))
     }
     let reg = if obj { 0x48 + palette } else { 0x47 }
-    match (gb_io(g, reg) >> (index * 2)) & 3 {
-        0 => 0xFFE8F8C8
-        1 => 0xFF9FC889
-        2 => 0xFF48745D
-        _ => 0xFF162F36
-    }
+    let shade = (gb_io(g, reg) >> (index * 2)) & 3
+    let kind: u32 = if !obj { 0 } else if (palette & 1) == 0 { 1 } else { 2 }
+    dmg_shade_color(g, kind, shade)
 }
 
 @overflow(wrap)
@@ -47,7 +44,7 @@ fn gb_render(g: Gba, y: u32) needs { std.Unsafe } {
         let attr = if color { g.vram.read_at(entry + 8192).to_u32() } else { 0 }
         let base: u32 = if (lcd & 16) == 0 && tile < 128 { 4096 } else { 0 }
         let idx = if show_bg { gb_tile(g, base + tile * 16, attr, px & 7, py & 7) } else { 0 }
-        let rgb = if show_bg { gb_color(g, false, attr & 7, idx) } else { 0xFFE8F8C8 }
+        let rgb = if show_bg { gb_color(g, false, attr & 7, idx) } else { dmg_shade_color(g, 0, 0) }
         g.fb.write_at((y * 160 + x).to_u64(), rgb)
         g.bg_buf.write_at(64 + x.to_u64(), rgb)
         g.obj_win.write_at(x.to_u64(), ((attr & 128) | idx).to_u8())

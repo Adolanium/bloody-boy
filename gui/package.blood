@@ -1,6 +1,6 @@
 Package {
     name: "bba.gui"
-    version: "0.6.0"
+    version: "0.7.0"
     entry: "bba.gui.main"
     deps: [Dep { name: "bba.core", source: .Path { path: "../core" }, allow_ffi: true }]
     ffi: Ffi {
@@ -11,6 +11,7 @@ Package {
             "GetModuleHandleW", "GetEnvironmentVariableW", "MapVirtualKeyW", "GetKeyNameTextW",
             "bba_settings_proc",
             "bba_cheats_proc",
+            "bba_link_proc",
             "GetWindowTextW",
             "CreateDialogIndirectParamW",
             "IsDialogMessageW",

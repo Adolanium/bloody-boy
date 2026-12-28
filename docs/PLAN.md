@@ -71,6 +71,7 @@ See the [README](../README.md) for setup and controls.
 - [x] Optional dark title bar, menus, start screen and settings. Separate Emulation menu targets for base and fast-forward speed.
 - [x] Gamepad support (XInput + winmm fallback), 9-slot checksummed save states (F6/F7/F8), and `.zip` cartridge extraction (DEFLATE/Stored).
 - [x] Cheat engine and native Cheats dialog (F3) with `.cht` persistence: Game Genie & GameShark (GB/GBC), GameShark v1/v2, Action Replay v3/v4, CodeBreaker, and raw `ADDR:VAL` patches (GBA).
+- [x] Instant rewind (XOR+RLE delta ring buffer, 60 s history), automatic/manual IPS/IPS32/BPS/UPS soft patching, pure-Blood PNG screenshots (F12), single-frame advance (`.`), Recent ROMs menu & welcome screen list, LCD color correction, interframe blending, 3x LCD pixel grid, selectable DMG palettes (including CGB auto-color), remappable Gamepad tab with deadzone & autofire, and native LAN Link Cable dialog.
 
 ## Game Boy and Game Boy Color
 

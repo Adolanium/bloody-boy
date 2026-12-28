@@ -1357,3 +1357,150 @@ test "GBA cheats decode and apply GameShark v1/v2, Action Replay v3/v4, CodeBrea
         destroy(g)
     }
 }
+
+fn push_vli(mut out: Vec<u8>, v0: u64) {
+    let data = v0
+    while true {
+        let x = data & 0x7F
+        data = data >> 7
+        if data == 0 {
+            out.push_byte((0x80 | x).to_u8())
+            return
+        }
+        out.push_byte(x.to_u8())
+        data -= 1
+    }
+}
+
+test "soft patcher applies IPS, IPS32, BPS, and UPS patches accurately" {
+    let src: Vec<u8> = [0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80]
+    // 1. IPS: overwrite offset 1 with [0xAA, 0xBB], RLE 3x 0xCC at offset 5, grow to 10 with [0xEE] at 9
+    let ips: Vec<u8> = [
+        0x50, 0x41, 0x54, 0x43, 0x48,
+        0x00, 0x00, 0x01, 0x00, 0x02, 0xAA, 0xBB,
+        0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x03, 0xCC,
+        0x00, 0x00, 0x09, 0x00, 0x01, 0xEE,
+        0x45, 0x4F, 0x46,
+    ]
+    let .Some(p_ips) = apply_patch(src, ips) else { assert false; return }
+    assert p_ips.len() == 10
+    assert p_ips[0] == 0x10 && p_ips[1] == 0xAA && p_ips[2] == 0xBB && p_ips[5] == 0xCC && p_ips[7] == 0xCC && p_ips[9] == 0xEE
+
+    // 2. IPS32: 4-byte offset
+    let ips32: Vec<u8> = [
+        0x49, 0x50, 0x53, 0x33, 0x32,
+        0x00, 0x00, 0x00, 0x03, 0x00, 0x01, 0x99,
+        0x45, 0x45, 0x4F, 0x46,
+    ]
+    let .Some(p_ips32) = apply_patch(src, ips32) else { assert false; return }
+    assert p_ips32.len() == 8 && p_ips32[3] == 0x99 && p_ips32[2] == 0x30
+
+    // 3. BPS: SourceRead(2) + TargetRead(2: 0xDE,0xAD) + SourceCopy(2 from 6) + TargetCopy(2 from 2 -> 0xDE,0xAD)
+    let expected_bps: Vec<u8> = [0x10, 0x20, 0xDE, 0xAD, 0x70, 0x80, 0xDE, 0xAD]
+    let bps: Vec<u8> = [0x42, 0x50, 0x53, 0x31]
+    push_vli(mut bps, src.len())
+    push_vli(mut bps, expected_bps.len())
+    push_vli(mut bps, 0) // metadata len
+    push_vli(mut bps, ((2 - 1) << 2) | 0) // SourceRead 2
+    push_vli(mut bps, ((2 - 1) << 2) | 1) // TargetRead 2
+    bps.push_byte(0xDE)
+    bps.push_byte(0xAD)
+    push_vli(mut bps, ((2 - 1) << 2) | 2) // SourceCopy 2
+    push_vli(mut bps, 6 << 1)             // src_rel += +6 -> 6
+    push_vli(mut bps, ((2 - 1) << 2) | 3) // TargetCopy 2
+    push_vli(mut bps, 2 << 1)             // dst_rel += +2 -> 2
+    bps.push_u32_le(crc32_bytes(src))
+    bps.push_u32_le(crc32_bytes(expected_bps))
+    bps.push_u32_le(crc32_bytes(bps))
+    let .Some(p_bps) = apply_patch(src, bps) else { assert false; return }
+    assert p_bps.len() == expected_bps.len()
+    let bi: u64 = 0
+    while bi < expected_bps.len() { assert p_bps[bi] == expected_bps[bi]; bi += 1 }
+
+    // 4. UPS: forward and reverse XOR patch with CRC-32 validation
+    let expected_ups: Vec<u8> = [0x10, 0x20, 0xFF, 0x00, 0x50, 0x60, 0x70, 0x80]
+    let ups: Vec<u8> = [0x55, 0x50, 0x53, 0x31]
+    push_vli(mut ups, src.len())
+    push_vli(mut ups, expected_ups.len())
+    push_vli(mut ups, 2) // skip 2 bytes to offset 2
+    ups.push_byte(0x30 ^ 0xFF)
+    ups.push_byte(0x40 ^ 0x00)
+    ups.push_byte(0x00) // terminator
+    ups.push_u32_le(crc32_bytes(src))
+    ups.push_u32_le(crc32_bytes(expected_ups))
+    ups.push_u32_le(crc32_bytes(ups))
+    let .Some(p_ups) = apply_patch(src, ups) else { assert false; return }
+    assert p_ups[2] == 0xFF && p_ups[3] == 0x00 && p_ups[4] == 0x50
+    // Applying UPS to the target recovers the original source!
+    let .Some(p_ups_rev) = apply_patch(p_ups, ups) else { assert false; return }
+    assert p_ups_rev[2] == 0x30 && p_ups_rev[3] == 0x40
+}
+
+test "rewind ring buffer pushes compressed deltas and restores exact past states" {
+    provide { Mem, std.Unsafe } {
+        let g = start(tiny_rom())
+        let rb = rewind_create(4)
+        // Push 5 states (tests ring wrap at cap=4) with distinct EWRAM values.
+        let s: u32 = 1
+        while s <= 5 {
+            write32(g, 0x0200_0000, s * 0x1111_1111)
+            rewind_push(mut rb, g)
+            s += 1
+        }
+        assert rewind_count(rb) == 4
+        assert rewind_pop(mut rb, g)
+        assert read32(g, 0x0200_0000) == 0x4444_4444
+        assert rewind_pop(mut rb, g)
+        assert read32(g, 0x0200_0000) == 0x3333_3333
+        assert rewind_pop(mut rb, g)
+        assert read32(g, 0x0200_0000) == 0x2222_2222
+        assert rewind_pop(mut rb, g)
+        assert read32(g, 0x0200_0000) == 0x1111_1111
+        assert !rewind_pop(mut rb, g)
+        destroy(g)
+    }
+}
+
+test "LCD color correction, interframe blending, pixel grid, DMG palettes and PNG encoder work" {
+    provide { Mem, std.Unsafe } {
+        let g = start(tiny_rom())
+        // LCD color correction softens raw primary saturation while keeping black/white endpoints clean.
+        assert (lcd_correct_pixel(0xFF00_0000, false) & 0x00FF_FFFF) == 0
+        let w = lcd_correct_pixel(0xFFFF_FFFF, false)
+        assert ((w >> 16) & 0xFF) >= 250 && ((w >> 8) & 0xFF) >= 250 && (w & 0xFF) >= 250
+        let red_corr = lcd_correct_pixel(0xFFFF_0000, false)
+        assert ((red_corr >> 8) & 0xFF) > 0 // red bleeds slightly into green/blue on AGB LCD
+
+        // Interframe blending produces exact 50/50 average of pure red + pure blue.
+        g.fb.write_at(0, 0xFFFF_0000)
+        g.fb.write_at(1, 0xFF00_FF00)
+        let prev = std.ffi.MutPtr.from_raw<u32>(g.scratch.raw() + 0x90000)
+        let dst = std.ffi.MutPtr.from_raw<u32>(g.scratch.raw() + 0x90100)
+        prev.write_at(0, 0xFF00_00FF)
+        prev.write_at(1, 0xFF00_FF00)
+        video_postprocess(g.fb, prev, dst, 2, false, false, true, true)
+        assert dst.read_at(0) == 0xFF7F_007F || dst.read_at(0) == 0xFF80_0080
+        assert dst.read_at(1) == 0xFF00_FF00
+
+        // 3x3 LCD grid dims right/bottom subpixel edges relative to center.
+        let grid = std.ffi.MutPtr.from_raw<u32>(g.scratch.raw() + 0x90200)
+        render_lcd_grid_3x(g.fb, grid, 2, 1)
+        assert grid.read_at(0) == 0xFFFF_0000
+        assert ((grid.read_at(2) >> 16) & 0xFF) < 255
+        assert ((grid.read_at(14) >> 16) & 0xFF) < ((grid.read_at(2) >> 16) & 0xFF)
+
+        // DMG palette switcher changes shades cleanly.
+        set_dmg_palette(g, DMG_PAL_GRAY)
+        assert dmg_shade_color(g, 0, 0) == 0xFFFF_FFFF && dmg_shade_color(g, 0, 3) == 0xFF00_0000
+        set_dmg_palette(g, DMG_PAL_OLIVE)
+        assert dmg_shade_color(g, 0, 0) == 0xFF9B_BC0F
+
+        // PNG encoder emits valid PNG signature, IHDR, IDAT, and IEND chunks.
+        let png = encode_png_bgra(g.fb, 2, 1)
+        assert png.len() > 50
+        assert png[0] == 0x89 && png[1] == 0x50 && png[2] == 0x4E && png[3] == 0x47
+        assert png[12] == 0x49 && png[13] == 0x48 && png[14] == 0x44 && png[15] == 0x52 // IHDR
+        assert png[png.len() - 8] == 0x49 && png[png.len() - 7] == 0x45 && png[png.len() - 6] == 0x4E && png[png.len() - 5] == 0x44 // IEND
+        destroy(g)
+    }
+}

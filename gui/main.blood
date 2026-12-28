@@ -35,6 +35,8 @@ pub extern service U32 {
     fn settings_sym() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> u64>
     @c_symbol("bba_cheats_proc")
     fn cheats_sym() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> u64>
+    @c_symbol("bba_link_proc")
+    fn link_sym() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> u64>
     fn GetWindowTextW(hwnd: u64, dst: u64, max_chars: i32) -> i32 = "GetWindowTextW"
     fn DwmSetWindowAttribute(hwnd: u64, attr: u32, value: u64, size: u32) -> i32 = "DwmSetWindowAttribute"
     fn SetWindowTheme(hwnd: u64, app: u64, ids: u64) -> i32 = "SetWindowTheme"
@@ -163,6 +165,10 @@ const ST_DRC_PREVR: u64 = 0x78   // i32 previous right audio sample
 const ST_TOAST_CODE: u64 = 0x7C  // u32 short title-bar status flash
 const ST_TOAST_NS: u64 = 0x80    // u64 expiry clock for status flash
 const ST_SOLAR: u64 = 0x88       // u32 Boktai solar sensor level (0..10)
+const ST_REWIND_HELD: u64 = 0x98 // u32 keyboard rewind held (0/1)
+const ST_TURBO_HELD: u64 = 0x9C  // u32 keyboard autofire held bitmask (bit 0 = A, bit 1 = B)
+const ST_FRAME_CTR: u64 = 0xA4   // u32 monotonic display/emulation frame counter
+const ST_PREV_FB_VALID: u64 = 0xA8 // u32 interframe blend previous-frame valid flag
 const OFF_LABEL: u64 = 0x1200
 
 const OFF_WC: u64 = 0x0100       // WNDCLASSEXW (80 bytes)
@@ -180,7 +186,10 @@ const OFF_WAVEFMT: u64 = 0x1000  // WAVEFORMATEX (20 bytes)
 const OFF_HDRS: u64 = 0x1040     // 4 x WAVEHDR (48 bytes each)
 const OFF_ABUF: u64 = 0x2000     // 4 x 4096 byte sample buffers
 const OFF_RING: u64 = 0x7000     // 16384 frames x 4 bytes staging ring
-const MEM_SIZE: u64 = 0x40000
+const OFF_PREV_FB: u64 = 0x60000 // previous native frame for LCD interframe blending (256 KiB)
+const OFF_OUT_FB: u64 = 0xA0000  // post-processed native frame (color correction / blending, 256 KiB)
+const OFF_GRID_FB: u64 = 0x100000 // 3x3 LCD pixel grid upscaled frame (up to 768x672x4 = 2 MiB)
+const MEM_SIZE: u64 = 0x300000
 const RING_FRAMES: u32 = 16384
 const ABUF_FRAMES: u32 = 1024
 const ABUF_BYTES: u32 = 4096
@@ -247,10 +256,11 @@ fn wstr(m: std.ffi.MutPtr<u8>, off: u64, s: str) needs { std.Unsafe } {
 // use disjoint ranges for speed, mute policy and volume.
 fn menu_item(m: std.ffi.MutPtr<u8>, parent: u64, id: u64, label: str) needs { U32, std.Unsafe } {
     let action: u64 = match id {
-        1 => 11, 2 => 12, 4 => 13, 8 => 14, 16 => 15, 64 => 16, 91 => 17, 92 => 18, _ => 0
+        1 => 11, 2 => 12, 4 => 13, 8 => 14, 16 => 15, 64 => 16, 91 => 17, 92 => 18,
+        220 => 21, 221 => 20, _ => 0
     }
     if action != 0 {
-        let key = key_name(m, m8(m, PROFILE + KEY_BASE + action))
+        let key = key_name(m, m8(m, PROFILE + key_slot_offset(action.to_u32())))
         wstr(m, OFF_LABEL, "$label\t$key")
     } else { wstr(m, OFF_LABEL, label) }
     let _ = U32.AppendMenuW(parent, if id == 0 { 0x800 } else { 0 }, id, m.raw() + OFF_LABEL)
@@ -265,18 +275,36 @@ fn submenu(m: std.ffi.MutPtr<u8>, parent: u64, label: str) -> u64 needs { U32, s
     child
 }
 
-fn build_menu(m: std.ffi.MutPtr<u8>) needs { U32, std.Unsafe } {
+fn build_menu(m: std.ffi.MutPtr<u8>, recents: Vec<str>) needs { U32, std.Unsafe } {
     let previous = mr64(m, ST_MENU)
     let bar = U32.CreateMenu()
     mw64(m, ST_MENU, bar)
     apply_theme(m, bar)
     let file = submenu(m, bar, "&File")
     menu_item(m, file, 32, "&Open ROM...\tCtrl+O")
+    menu_item(m, file, 225, "Apply &patch (IPS/BPS/UPS)...")
+    let rec_menu = submenu(m, file, "&Recent ROMs")
+    if recents.len() == 0 {
+        menu_item(m, rec_menu, 249, "(No recent ROMs)")
+    } else {
+        let ri: u64 = 0
+        while ri < recents.len() && ri < RECENT_MAX {
+            menu_item(m, rec_menu, 230 + ri, "${ri + 1}. ${recent_basename(recents[ri])}")
+            ri += 1
+        }
+        menu_item(m, rec_menu, 0, "")
+        menu_item(m, rec_menu, 240, "&Clear recent list")
+    }
+    menu_item(m, file, 0, "")
+    menu_item(m, file, 220, "Save &screenshot (.png)")
     menu_item(m, file, 0, "")
     menu_item(m, file, 90, "E&xit\tAlt+F4")
     let emu = submenu(m, bar, "&Emulation")
     menu_item(m, emu, 1, "&Pause / Resume")
+    menu_item(m, emu, 221, "S&tep frame")
     menu_item(m, emu, 2, "&Reset")
+    let rew_key = key_name(m, m8(m, PROFILE + PREF_KEY_REWIND))
+    menu_item(m, emu, 222, "Enable re&wind (hold $rew_key / LT)")
     menu_item(m, emu, 0, "")
     let slot = mr32(m, ST_SLOT)
     let active_slot: u32 = if slot >= 1 && slot <= 9 { slot } else { 1 }
@@ -320,6 +348,7 @@ fn build_menu(m: std.ffi.MutPtr<u8>) needs { U32, std.Unsafe } {
     let link = submenu(m, emu, "Lin&k cable")
     menu_item(m, link, 190, "&Host local link (port 41952)")
     menu_item(m, link, 191, "&Connect to local host (127.0.0.1:41952)")
+    menu_item(m, link, 193, "Host / Connect over &LAN...")
     menu_item(m, link, 0, "")
     menu_item(m, link, 192, "&Disconnect")
     menu_item(m, emu, 0, "")
@@ -328,6 +357,17 @@ fn build_menu(m: std.ffi.MutPtr<u8>) needs { U32, std.Unsafe } {
     let view = submenu(m, bar, "&View")
     menu_item(m, view, 16, "&Fullscreen")
     menu_item(m, view, 64, "&Integer scaling")
+    menu_item(m, view, 0, "")
+    menu_item(m, view, 250, "LCD &color correction")
+    menu_item(m, view, 251, "Interframe &blending (ghosting)")
+    menu_item(m, view, 252, "LCD pixel &grid (3x)")
+    let dmgp = submenu(m, view, "Game Boy &palette")
+    menu_item(m, dmgp, 260, "&Classic Green")
+    menu_item(m, dmgp, 261, "DMG &Olive")
+    menu_item(m, dmgp, 262, "Game Boy &Pocket")
+    menu_item(m, dmgp, 263, "&Grayscale")
+    menu_item(m, dmgp, 264, "&Blood Crimson")
+    menu_item(m, dmgp, 265, "GBC &Auto-Color")
     let settings = submenu(m, bar, "&Settings")
     menu_item(m, settings, 94, "&Preferences...\tF2")
     menu_item(m, settings, 95, "&Dark mode")
@@ -362,6 +402,11 @@ fn refresh_menu(m: std.ffi.MutPtr<u8>, paused: bool, speed: u32, mute: u32, chea
     check_item(bar, 1, paused)
     check_item(bar, 64, mr32(m, ST_INTSCALE) != 0)
     check_item(bar, 196, cheats_on)
+    check_item(bar, 222, m8(m, PROFILE + PREF_REWIND_ON) != 0)
+    check_item(bar, 250, m8(m, PROFILE + PREF_COLOR_CORR) != 0)
+    check_item(bar, 251, m8(m, PROFILE + PREF_FRAME_BLEND) != 0)
+    check_item(bar, 252, m8(m, PROFILE + PREF_LCD_GRID) != 0)
+    let dmg_pal = m8(m, PROFILE + PREF_DMG_PAL)
     let slot = mr32(m, ST_SLOT)
     let solar = mr32(m, ST_SOLAR)
     let i: u32 = 0
@@ -370,6 +415,7 @@ fn refresh_menu(m: std.ffi.MutPtr<u8>, paused: bool, speed: u32, mute: u32, chea
         if i >= 1 && i <= 4 { check_item(bar, 120 + i, m8(m, PROFILE + 2) == i) }
         if i < 5 { check_item(bar, 100 + i, speed == i) }
         if i < 3 { check_item(bar, 110 + i, mute == i) }
+        if i <= 5 { check_item(bar, 260 + i, dmg_pal == i) }
         check_item(bar, 170 + i, solar == i)
         check_item(bar, 200 + i, mr32(m, ST_VOLUME) == i * 10)
         i += 1
@@ -401,8 +447,12 @@ fn on_key_down(st: u64, vk: u32) needs { U32, std.Unsafe } {
         mw32(m, ST_HOT, if m8(m, PROFILE + 3) == 0 { 1 } else { mr32(m, ST_HOT) ^ 1 })
         return
     }
+    if key == 19 { mw32(m, ST_REWIND_HELD, 1); return }
+    if key == 22 { mw32(m, ST_TURBO_HELD, mr32(m, ST_TURBO_HELD) | 1); return }
+    if key == 23 { mw32(m, ST_TURBO_HELD, mr32(m, ST_TURBO_HELD) | 2); return }
     let id: u32 = match key {
         11 => 1, 12 => 2, 13 => 4, 14 => 8, 15 => 16, 16 => 64, 17 => 91, 18 => 92,
+        20 => 221, 21 => 220,
         _ => 0
     }
     if id != 0 { choose_command(m, id) }
@@ -413,6 +463,9 @@ fn on_key_up(st: u64, vk: u32) needs { std.Unsafe } {
     let key = binding(m, vk)
     if key < 10 { mw32(m, ST_KEYS, mr32(m, ST_KEYS) & ~(1 << key)) }
     if key == 10 && m8(m, PROFILE + 3) == 0 { mw32(m, ST_HOT, 0) }
+    if key == 19 { mw32(m, ST_REWIND_HELD, 0) }
+    if key == 22 { mw32(m, ST_TURBO_HELD, mr32(m, ST_TURBO_HELD) & ~1) }
+    if key == 23 { mw32(m, ST_TURBO_HELD, mr32(m, ST_TURBO_HELD) & ~2) }
 }
 
 fn wnd_inner(hwnd: u64, msg: u32, wp: u64, lp: u64) -> u64 needs { U32, G32, W32, std.Unsafe } {
@@ -441,9 +494,15 @@ fn wnd_inner(hwnd: u64, msg: u32, wp: u64, lp: u64) -> u64 needs { U32, G32, W32
         if msg == 15 { home_paint(m, hwnd) }
         if msg == 0x0202 {
             let _ = U32.GetClientRect(hwnd, st + OFF_RECT)
+            let show_rec = mr32(m, ST_HOME_REC_N).to_i32()
+            let cy = mr32(m, OFF_RECT + 12).to_i32() / 2 - (if show_rec > 0 { 42 } else { 0 })
             let x = (lp & 65535).to_i32() - mr32(m, OFF_RECT + 8).to_i32() / 2
-            let y = ((lp >> 16) & 65535).to_i32() - mr32(m, OFF_RECT + 12).to_i32() / 2
+            let y = ((lp >> 16) & 65535).to_i32() - cy
             if x >= -104 && x < 104 && y >= 78 && y < 126 { mw32(m, ST_CMD, 32) }
+            else if show_rec > 0 && x >= -210 && x < 210 && y >= 194 {
+                let row = (y - 194) / 22
+                if row >= 0 && row < show_rec { mw32(m, ST_HOME_CLICK, (row + 1).to_u32()) }
+            }
             return 0
         }
         if msg == 0x0100 && (wp == 13 || wp == 32) { mw32(m, ST_CMD, 32); return 0 }
@@ -453,6 +512,8 @@ fn wnd_inner(hwnd: u64, msg: u32, wp: u64, lp: u64) -> u64 needs { U32, G32, W32
         flush_audio(m)
         mw32(m, ST_KEYS, 0)
         mw32(m, ST_HOT, 0)
+        mw32(m, ST_REWIND_HELD, 0)
+        mw32(m, ST_TURBO_HELD, 0)
     }
     if msg == 0x0010 { mw32(m, ST_RUN, 0); return 0 } // defer closing until saves are flushed
     if msg == 0x0002 { // WM_DESTROY
@@ -463,6 +524,8 @@ fn wnd_inner(hwnd: u64, msg: u32, wp: u64, lp: u64) -> u64 needs { U32, G32, W32
     if msg == 0x0008 { // WM_KILLFOCUS: drop held keys so nothing sticks
         mw32(m, ST_KEYS, 0)
         mw32(m, ST_HOT, 0)
+        mw32(m, ST_REWIND_HELD, 0)
+        mw32(m, ST_TURBO_HELD, 0)
         return 0
     }
     if msg == 0x000F { // WM_PAINT: the main loop blits; just validate
@@ -674,7 +737,22 @@ fn audio_after_frame(g: bba.core.Gba, m: std.ffi.MutPtr<u8>, st: u64, muted: boo
 // Presentation.
 // ---------------------------------------------------------------------------
 
-fn blit(g: bba.core.Gba, m: std.ffi.MutPtr<u8>, st: u64) needs { U32, G32, std.Unsafe } {
+fn prepare_display_fb(g: bba.core.Gba, m: std.ffi.MutPtr<u8>, st: u64, sw: u32, sh: u32) -> u64 needs { std.Unsafe } {
+    let color_corr = m8(m, PROFILE + PREF_COLOR_CORR) != 0 && g.system != 1
+    let blend = m8(m, PROFILE + PREF_FRAME_BLEND) != 0
+    if !color_corr && !blend {
+        mw32(m, ST_PREV_FB_VALID, 0)
+        return g.fb.raw()
+    }
+    let prev = std.ffi.MutPtr.from_raw<u32>(st + OFF_PREV_FB)
+    let dst = std.ffi.MutPtr.from_raw<u32>(st + OFF_OUT_FB)
+    let has_prev = mr32(m, ST_PREV_FB_VALID) != 0
+    bba.core.video_postprocess(g.fb, prev, dst, (sw * sh).to_u64(), color_corr, g.system == 2, blend, has_prev)
+    mw32(m, ST_PREV_FB_VALID, 1)
+    st + OFF_OUT_FB
+}
+
+fn blit(g: bba.core.Gba, m: std.ffi.MutPtr<u8>, st: u64, src_fb: u64, sw: i32, sh: i32) needs { U32, G32, std.Unsafe } {
     let hwnd = mr64(m, ST_HWND)
     let rc = OFF_RECT
     if U32.GetClientRect(hwnd, st + rc) == 0 { return }
@@ -684,11 +762,18 @@ fn blit(g: bba.core.Gba, m: std.ffi.MutPtr<u8>, st: u64) needs { U32, G32, std.U
     let hdc = U32.GetDC(hwnd)
     if hdc == 0 { return }
     let _ = U32.FillRect(hdc, st + rc, G32.GetStockObject(4)) // BLACK_BRUSH
-    let sw: i32 = if g.system == 0 { 240 } else { 160 }
-    let sh: i32 = if g.system == 0 { 160 } else { 144 }
-    mw32(m, OFF_BMI + 4, sw.to_u32())
-    mw32(m, OFF_BMI + 8, (-sh).to_u32())
-    mw32(m, OFF_BMI + 20, (sw * sh * 4).to_u32())
+    let grid = m8(m, PROFILE + PREF_LCD_GRID) != 0
+    let bw = if grid { sw * 3 } else { sw }
+    let bh = if grid { sh * 3 } else { sh }
+    let bits: u64 = if grid {
+        bba.core.render_lcd_grid_3x(std.ffi.MutPtr.from_raw<u32>(src_fb), std.ffi.MutPtr.from_raw<u32>(st + OFF_GRID_FB), sw.to_u32(), sh.to_u32())
+        st + OFF_GRID_FB
+    } else {
+        src_fb
+    }
+    mw32(m, OFF_BMI + 4, bw.to_u32())
+    mw32(m, OFF_BMI + 8, (-bh).to_u32())
+    mw32(m, OFF_BMI + 20, (bw * bh * 4).to_u32())
     let dw: i32 = 0
     let dh: i32 = 0
     if mr32(m, ST_INTSCALE) != 0 && cw >= sw && ch >= sh {
@@ -708,7 +793,7 @@ fn blit(g: bba.core.Gba, m: std.ffi.MutPtr<u8>, st: u64) needs { U32, G32, std.U
     let dx = (cw - dw) / 2
     let dy = (ch - dh) / 2
     let _ = G32.SetStretchBltMode(hdc, 3) // COLORONCOLOR
-    let _ = G32.StretchDIBits(hdc, dx, dy, dw, dh, 0, 0, sw, sh, g.fb.raw(), st + OFF_BMI, 0, 0x00CC_0020)
+    let _ = G32.StretchDIBits(hdc, dx, dy, dw, dh, 0, 0, bw, bh, bits, st + OFF_BMI, 0, 0x00CC_0020)
     let _ = U32.ReleaseDC(hwnd, hdc)
 }
 
@@ -732,6 +817,46 @@ fn toggle_fullscreen(m: std.ffi.MutPtr<u8>, st: u64) needs { U32, std.Unsafe } {
 // ---------------------------------------------------------------------------
 // ROM / save helpers.
 // ---------------------------------------------------------------------------
+
+fn screenshot_path_for(rom_path: str) -> str needs { std.sys.Fs } {
+    let i: u32 = 1
+    while i <= 999 {
+        let d2 = i / 100
+        let d1 = (i / 10) % 10
+        let d0 = i % 10
+        let cand = replace_ext(rom_path, "-shot-${d2}${d1}${d0}.png")
+        let probe = std.sys.Fs.read(cand) ?? Vec.new()
+        if probe.len() == 0 { return cand }
+        i += 1
+    }
+    replace_ext(rom_path, "-shot.png")
+}
+
+fn open_custom_dialog(m: std.ffi.MutPtr<u8>, st: u64, title: str, filters: Vec<str>) -> str needs { C32, std.Unsafe } {
+    let at = OFF_FILTER
+    let n: u64 = 0
+    while n < filters.len() {
+        wstr(m, at, filters[n])
+        at += (filters[n].len() + 1) * 2
+        n += 1
+    }
+    mw16(m, at, 0)
+    wstr(m, OFF_DLGTITLE, title)
+    let ok = native_dialog(m, st, st + OFF_FILEBUF)
+    let res = if ok { selected_path(m, OFF_FILEBUF) } else { "" }
+    // Restore standard ROM picker filter & title.
+    let rom_filters: Vec<str> = ["Game cartridges", "*.gba;*.agb;*.gb;*.gbc;*.sgb;*.bin;*.zip", "Game Boy Advance", "*.gba;*.agb;*.bin", "Game Boy Color", "*.gbc", "Game Boy", "*.gb;*.sgb", "ZIP archives", "*.zip", "All files", "*.*"]
+    at = OFF_FILTER
+    n = 0
+    while n < rom_filters.len() {
+        wstr(m, at, rom_filters[n])
+        at += (rom_filters[n].len() + 1) * 2
+        n += 1
+    }
+    mw16(m, at, 0)
+    wstr(m, OFF_DLGTITLE, "Open cartridge")
+    res
+}
 
 fn sav_path_for(rom_path: str) -> str {
     replace_ext(rom_path, ".sav")
@@ -854,12 +979,14 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
     mw32(m, ST_SOLAR, 5)
     let _ = U32.SetWindowLongPtrW(hwnd, 0xFFFF_FFFF_FFFF_FFEB, st)
     let prefs = profile_path(m)
+    let rec_path = recent_file_path(m)
+    let recents = recent_load(rec_path)
     load_profile(m, prefs)
     init_theme(m)
     let menu_font = mr64(m, MENU_FONT)
     let theme_brush = mr64(m, THEME_BRUSH)
     defer { let _ = G32.DeleteObject(menu_font); let _ = G32.DeleteObject(theme_brush) }
-    build_menu(m)
+    build_menu(m, recents)
     refresh_menu(m, false, m8(m, PROFILE + 1), m8(m, PROFILE + 4), true)
     U32.DragAcceptFiles(hwnd, 1)
     let _ = U32.ShowWindow(hwnd, 5)
@@ -867,12 +994,16 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
 
     // Pick the ROM: first non-flag command-line argument, otherwise the native open dialog.
     let cli_rom: str = ""
+    let cli_patch: str = ""
     let cli_link_mode: u32 = 0 // 1=host, 2=connect
     let cli_link_ip: u32 = bba.core.LINK_LOOPBACK_BE
     let cli_link_port: u32 = bba.core.LINK_DEFAULT_PORT
     let ai: u64 = 0
     while ai < args.len() {
-        if args[ai] == "--link-host" {
+        if args[ai] == "--patch" && ai + 1 < args.len() {
+            cli_patch = args[ai + 1].clone()
+            ai += 1
+        } else if args[ai] == "--link-host" {
             cli_link_mode = 1
             if ai + 1 < args.len() {
                 let p = std.num.parse_u64(args[ai + 1]) ?? 0
@@ -900,13 +1031,13 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
         }
         ai += 1
     }
-    let rom_path: str = if cli_rom.len() > 0 { cli_rom } else { home_open(m, st, prefs) }
+    let rom_path: str = if cli_rom.len() > 0 { cli_rom } else { home_open(m, st, prefs, mut recents, rec_path) }
     if rom_path.len() == 0 {
         let _ = U32.DestroyWindow(hwnd)
         let _ = K32.VirtualFree(st, 0, 0x8000)
         return 0
     }
-    let .Some(g) = bba.core.open_cartridge(rom_path) else {
+    let .Some(g) = bba.core.open_cartridge_patched(rom_path, cli_patch) else {
         wstr(m, OFF_LABEL, "Unsupported or invalid cartridge. Choose a raw GB, GBC or GBA ROM.")
         let _ = U32.MessageBoxW(hwnd, st + OFF_LABEL, st + OFF_TITLE, 0x10)
         std.sys.Stdio.eprintln("bba: cannot read ROM: ${rom_path}")
@@ -914,6 +1045,9 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
         let _ = K32.VirtualFree(st, 0, 0x8000)
         return 3
     }
+    recents = recent_push(recents, rom_path)
+    recent_save(rec_path, recents)
+    build_menu(m, recents)
     let _ = W32.timeBeginPeriod(1)
     let has_audio = audio_init(m, st)
     let savp = sav_path_for(rom_path)
@@ -926,9 +1060,15 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
     let cheats_list = cht_parsed.1
     bba.core.cheats_set_enabled(g, cheats_master)
     let active_cheats = bba.core.cheats_compile(g, cheats_list)
+    bba.core.set_dmg_palette(g, m8(m, PROFILE + PREF_DMG_PAL))
     let lc = bba.core.link_create()
     if cli_link_mode == 1 { let _ = bba.core.link_host(lc, g, cli_link_port) }
     else if cli_link_mode == 2 { let _ = bba.core.link_connect(lc, g, cli_link_ip, cli_link_port) }
+    let rb = bba.core.rewind_create(bba.core.REWIND_MAX_SLOTS)
+    let rew_emulated: u32 = 0
+    let rew_cooldown: u32 = 0
+    let last_lan_ip: str = "127.0.0.1"
+    let last_lan_port: u32 = bba.core.LINK_DEFAULT_PORT
 
     let frame_ns: u64 = 16_742_706
     let t0 = std.sys.Clock.now()
@@ -945,6 +1085,7 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
     let paused = false
     refresh_menu(m, paused, ff_idx, mute_mode, cheats_master)
     let running = true
+    let last_disp_fb = g.fb.raw()
 
     while running {
         // Pump window messages.
@@ -964,16 +1105,23 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
             break
         }
 
+        // Poll gamepad early so save/load state button edges route cleanly through command handling.
+        let gp = poll_gamepad(m, st)
+        if gp.4 { choose_command(m, 130) }
+        if gp.5 { choose_command(m, 131) }
+
         // Consume pending commands from the window procedure.
         let cmd = mr32(m, ST_CMD)
+        let stepped = false
         if cmd != 0 {
             mw32(m, ST_CMD, 0)
             let choice = mr32(m, ST_CHOICE)
             mw32(m, ST_CHOICE, 0)
-            if choice == 93 || choice == 94 || choice == 195 || (cmd & 0x120) != 0 { flush_audio(m) }
-            preferences(m, prefs, cmd, choice)
+            if choice == 93 || choice == 94 || choice == 193 || choice == 195 || choice == 225 || (choice >= 230 && choice < 240) || (cmd & 0x120) != 0 { flush_audio(m) }
+            preferences(m, prefs, cmd, choice, recents)
             ff_idx = m8(m, PROFILE + 1)
             mute_mode = m8(m, PROFILE + 4)
+            bba.core.set_dmg_palette(g, m8(m, PROFILE + PREF_DMG_PAL))
             if choice == 93 || choice == 94 {
                 next_tick = std.sys.Clock.now()
                 fps_t0 = next_tick
@@ -1003,6 +1151,57 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
                     try { std.sys.Fs.write(chtp, bytes)? } catch { std.sys.IoError { .. } => () }
                 }
             }
+            if choice == 220 {
+                // Save PNG screenshot beside current ROM.
+                let sw: u32 = if g.system == 0 { 240 } else { 160 }
+                let sh: u32 = if g.system == 0 { 160 } else { 144 }
+                let png = bba.core.encode_png_bgra(std.ffi.MutPtr.from_raw<u32>(last_disp_fb), sw, sh)
+                let out_path = screenshot_path_for(rom_path)
+                let ok = true
+                try { std.sys.Fs.write(out_path, png)? } catch { std.sys.IoError { .. } => { ok = false } }
+                mw32(m, ST_TOAST_CODE, if ok { 10 } else { 11 })
+                mw64(m, ST_TOAST_NS, std.sys.Clock.now() + 2_000_000_000)
+            }
+            if choice == 221 {
+                // Single-frame advance (enters pause mode and runs exactly 1 frame).
+                paused = true
+                stepped = true
+                flush_audio(m)
+            }
+            if choice == 222 && m8(m, PROFILE + PREF_REWIND_ON) == 0 {
+                bba.core.rewind_clear(mut rb)
+            }
+            if choice == 225 {
+                // Apply IPS / BPS / UPS soft patch to currently loaded cartridge.
+                let pf: Vec<str> = ["ROM patches", "*.ips;*.bps;*.ups", "All files", "*.*"]
+                let pp = open_custom_dialog(m, st, "Apply ROM patch (IPS / BPS / UPS)", pf)
+                if pp.len() > 0 {
+                    if g.dirty.read() != 0 { let _ = save_write(g, savp) }
+                    if bba.core.open_cartridge_patched(rom_path, pp) is .Some(patched_g) {
+                        bba.core.destroy(g)
+                        g = patched_g
+                        let ns = std.sys.Fs.read(savp) ?? Vec.new()
+                        if ns.len() > 0 { bba.core.load_save(g, ns) }
+                        bba.core.cheats_set_enabled(g, cheats_master)
+                        active_cheats = bba.core.cheats_compile(g, cheats_list)
+                        bba.core.set_dmg_palette(g, m8(m, PROFILE + PREF_DMG_PAL))
+                        bba.core.rewind_clear(mut rb)
+                        mw32(m, ST_PREV_FB_VALID, 0)
+                        paused = false
+                        mw32(m, ST_TOAST_CODE, 12)
+                        mw64(m, ST_TOAST_NS, std.sys.Clock.now() + 2_500_000_000)
+                    } else {
+                        mw32(m, ST_TOAST_CODE, 13)
+                        mw64(m, ST_TOAST_NS, std.sys.Clock.now() + 2_500_000_000)
+                    }
+                }
+                next_tick = std.sys.Clock.now()
+            }
+            if choice == 240 {
+                recents = Vec.new()
+                recent_save(rec_path, recents)
+                build_menu(m, recents)
+            }
             if choice == 130 || (choice >= 141 && choice <= 149) {
                 let slot = if choice == 130 { mr32(m, ST_SLOT) } else { choice - 140 }
                 let sp = state_path_for(rom_path, slot)
@@ -1017,14 +1216,14 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
                 let sp = state_path_for(rom_path, slot)
                 let snap = std.sys.Fs.read(sp) ?? Vec.new()
                 let ok = snap.len() > 0 && bba.core.load_state(g, snap)
-                if ok { flush_audio(m); paused = false }
+                if ok { flush_audio(m); paused = false; mw32(m, ST_PREV_FB_VALID, 0) }
                 mw32(m, ST_TOAST_CODE, if ok { 2 } else { 4 })
                 mw64(m, ST_TOAST_NS, std.sys.Clock.now() + 2_000_000_000)
             }
             if choice == 132 || (choice >= 161 && choice <= 169) {
                 let next_slot = if choice == 132 { (mr32(m, ST_SLOT) % 9) + 1 } else { choice - 160 }
                 mw32(m, ST_SLOT, next_slot)
-                build_menu(m)
+                build_menu(m, recents)
             }
             if choice == 181 || (choice >= 170 && choice <= 180) {
                 let next_solar = if choice == 181 { (mr32(m, ST_SOLAR) + 2) % 12 } else { choice - 170 }
@@ -1044,6 +1243,25 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
                 mw32(m, ST_TOAST_CODE, if ok { 7 } else { 8 })
                 mw64(m, ST_TOAST_NS, std.sys.Clock.now() + 2_000_000_000)
             }
+            if choice == 193 {
+                let lres = prompt_link_lan(m, last_lan_ip, last_lan_port)
+                if lres.0 {
+                    last_lan_port = lres.3
+                    let ok = if lres.1 {
+                        bba.core.link_host(lc, g, lres.3)
+                    } else {
+                        let a = lres.2 & 0xFF
+                        let b = (lres.2 >> 8) & 0xFF
+                        let c = (lres.2 >> 16) & 0xFF
+                        let d = (lres.2 >> 24) & 0xFF
+                        last_lan_ip = "${a}.${b}.${c}.${d}"
+                        bba.core.link_connect(lc, g, lres.2, lres.3)
+                    }
+                    mw32(m, ST_TOAST_CODE, if !ok { 8 } else if lres.1 { 6 } else { 7 })
+                    mw64(m, ST_TOAST_NS, std.sys.Clock.now() + 2_000_000_000)
+                }
+                next_tick = std.sys.Clock.now()
+            }
             if choice == 192 {
                 bba.core.link_disconnect(lc, g)
                 mw32(m, ST_TOAST_CODE, 9)
@@ -1055,52 +1273,72 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
                 let _ = bba.core.reset(g)
                 g.dirty.write(pending_save)
                 bba.core.audio_mark_clear(g)
+                bba.core.rewind_clear(mut rb)
+                mw32(m, ST_PREV_FB_VALID, 0)
                 paused = false
             }
             if (cmd & 16) != 0 { toggle_fullscreen(m, st) }
-            if (cmd & 0x120) != 0 {
-                let np = if (cmd & 256) != 0 { selected_path(m, OFF_DROP) } else { open_dialog(m, st) }
-                if np.len() > 0 {
-                    if g.dirty.read() != 0 && !save_write(g, savp) {
-                        wstr(m, OFF_LABEL, "Save failed. The current cartridge is still open. Check that its folder is writable.")
-                        let _ = U32.MessageBoxW(hwnd, st + OFF_LABEL, st + OFF_TITLE, 0x10)
-                        continue
-                    }
-                    if bba.core.open_cartridge(np) is .Some(replacement) {
-                        bba.core.destroy(g)
-                        g = replacement
-                        save_failed = false
-                        rom_path = np
-                        savp = sav_path_for(rom_path)
-                        let ns = std.sys.Fs.read(savp) ?? Vec.new()
-                        if ns.len() > 0 { bba.core.load_save(g, ns) }
-                        chtp = cht_path_for(rom_path)
-                        let nc = std.sys.Fs.read(chtp) ?? Vec.new()
-                        let nparsed: (bool, Vec<bba.core.CheatEntry>) = if nc.len() > 0 { bba.core.cheats_parse_file(nc) } else { (true, Vec.new()) }
-                        cheats_master = nparsed.0
-                        cheats_list = nparsed.1
-                        bba.core.cheats_set_enabled(g, cheats_master)
-                        active_cheats = bba.core.cheats_compile(g, cheats_list)
-                        paused = false
-                    } else {
-                        wstr(m, OFF_LABEL, "Unsupported or invalid cartridge. Choose a raw GB, GBC or GBA ROM.")
-                        let _ = U32.MessageBoxW(hwnd, st + OFF_LABEL, st + OFF_TITLE, 0x10)
-                    }
+            let want_rom: str = ""
+            if choice >= 230 && choice < 240 {
+                let ridx = (choice - 230).to_u64()
+                if ridx < recents.len() { want_rom = recents[ridx].clone() }
+            } else if (cmd & 0x120) != 0 {
+                want_rom = if (cmd & 256) != 0 { selected_path(m, OFF_DROP) } else { open_dialog(m, st) }
+            }
+            if want_rom.len() > 0 {
+                if g.dirty.read() != 0 && !save_write(g, savp) {
+                    wstr(m, OFF_LABEL, "Save failed. The current cartridge is still open. Check that its folder is writable.")
+                    let _ = U32.MessageBoxW(hwnd, st + OFF_LABEL, st + OFF_TITLE, 0x10)
+                    continue
+                }
+                if bba.core.open_cartridge(want_rom) is .Some(replacement) {
+                    bba.core.destroy(g)
+                    g = replacement
+                    save_failed = false
+                    rom_path = want_rom
+                    recents = recent_push(recents, rom_path)
+                    recent_save(rec_path, recents)
+                    build_menu(m, recents)
+                    savp = sav_path_for(rom_path)
+                    let ns = std.sys.Fs.read(savp) ?? Vec.new()
+                    if ns.len() > 0 { bba.core.load_save(g, ns) }
+                    chtp = cht_path_for(rom_path)
+                    let nc = std.sys.Fs.read(chtp) ?? Vec.new()
+                    let nparsed: (bool, Vec<bba.core.CheatEntry>) = if nc.len() > 0 { bba.core.cheats_parse_file(nc) } else { (true, Vec.new()) }
+                    cheats_master = nparsed.0
+                    cheats_list = nparsed.1
+                    bba.core.cheats_set_enabled(g, cheats_master)
+                    active_cheats = bba.core.cheats_compile(g, cheats_list)
+                    bba.core.set_dmg_palette(g, m8(m, PROFILE + PREF_DMG_PAL))
+                    bba.core.rewind_clear(mut rb)
+                    mw32(m, ST_PREV_FB_VALID, 0)
+                    paused = false
+                } else {
+                    wstr(m, OFF_LABEL, "Unsupported or invalid cartridge. Choose a raw GB, GBC or GBA ROM.")
+                    let _ = U32.MessageBoxW(hwnd, st + OFF_LABEL, st + OFF_TITLE, 0x10)
                 }
             }
             refresh_menu(m, paused, ff_idx, mute_mode, cheats_master)
         }
 
-        // Input state (keyboard + gamepad), cartridge sensors, and fast-forward / mute modes.
-        let gp = poll_gamepad(m, st)
-        bba.core.set_keys(g, mr32(m, ST_KEYS) | gp.0)
+        // Input state (keyboard + gamepad + autofire), cartridge sensors, and fast-forward / rewind / mute modes.
+        let fctr = mr32(m, ST_FRAME_CTR) + 1
+        mw32(m, ST_FRAME_CTR, fctr)
+        let af_div = m8(m, PROFILE + PREF_AUTOFIRE_DIV)
+        let af_on = (fctr / (if af_div >= 1 { af_div } else { 2 })) % 2 == 0
+        let turbo_mask = mr32(m, ST_TURBO_HELD) | gp.3
+        let autofire_keys: u32 = if af_on { turbo_mask & 3 } else { 0 }
+        bba.core.set_keys(g, mr32(m, ST_KEYS) | gp.0 | autofire_keys)
         bba.core.set_tilt(g, mr32(m, ST_GP_RX).to_i32(), mr32(m, ST_GP_RY).to_i32())
         bba.core.set_solar_level(g, mr32(m, ST_SOLAR))
+
+        let rewind_enabled = m8(m, PROFILE + PREF_REWIND_ON) != 0
+        let rewinding = rewind_enabled && !paused && (mr32(m, ST_REWIND_HELD) != 0 || gp.2)
         let held = (mr32(m, ST_HOT) & 1) != 0 || gp.1
         let active_rate = if held { m8(m, PROFILE + 2) } else { ff_idx }
         let speed = rate_value(active_rate)
         let ff_active = speed != 1
-        let muted = if mute_mode == 1 { true } else if mute_mode == 2 { false } else { ff_active }
+        let muted = rewinding || (if mute_mode == 1 { true } else if mute_mode == 2 { false } else { ff_active })
         if has_audio {
             if muted || paused || (cmd & 2) != 0 {
                 flush_audio(m)
@@ -1111,19 +1349,44 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
             }
         }
 
-        // Run emulated frames and poll link cable.
+        // Run emulated frames (or rewind / step single frame) and poll link cable.
         bba.core.sync_host_time(g)
         bba.core.link_poll(lc, g)
         let now = std.sys.Clock.now()
-        if !paused {
+        if stepped {
+            let _ = bba.core.run_frame(g)
+            bba.core.audio_mark_clear(g)
+            if rewind_enabled {
+                rew_emulated += 1
+                if rew_emulated >= 15 { bba.core.rewind_push(mut rb, g); rew_emulated = 0 }
+            }
+            next_tick = now
+        } else if rewinding {
+            if now < next_tick { std.time.sleep(std.time.nanos(next_tick - now)) }
+            if rew_cooldown == 0 {
+                let _ = bba.core.rewind_pop(mut rb, g)
+                let _ = bba.core.run_frame(g) // refresh framebuffer cleanly after restore
+                bba.core.audio_mark_clear(g)
+                rew_cooldown = 4
+            } else {
+                rew_cooldown -= 1
+            }
+            next_tick += frame_ns
+            let n2 = std.sys.Clock.now()
+            if next_tick + 100_000_000 < n2 { next_tick = n2 }
+        } else if !paused {
+            rew_cooldown = 0
             if speed == 0 {
-                // Unlimited: run as fast as possible for an ~8 ms wall-time slice, then pump/blit.
                 let t_end = now + 8_000_000
                 let guard: u32 = 0
                 while guard < 400 && std.sys.Clock.now() < t_end && mr32(m, ST_RUN) != 0 {
                     let _ = bba.core.run_frame(g)
                     bba.core.link_poll(lc, g)
                     audio_after_frame(g, m, st, muted)
+                    if rewind_enabled {
+                        rew_emulated += 1
+                        if rew_emulated >= 15 { bba.core.rewind_push(mut rb, g); rew_emulated = 0 }
+                    }
                     guard += 1
                     fps_frames += 1
                 }
@@ -1134,6 +1397,10 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
                     let _ = bba.core.run_frame(g)
                     bba.core.link_poll(lc, g)
                     audio_after_frame(g, m, st, muted)
+                    if rewind_enabled {
+                        rew_emulated += 1
+                        if rew_emulated >= 15 { bba.core.rewind_push(mut rb, g); rew_emulated = 0 }
+                    }
                     k += 1
                     fps_frames += 1
                 }
@@ -1145,8 +1412,11 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
             next_tick = now
         }
 
-        set_gamepad_rumble(m, st, !paused && bba.core.rumble_active(g))
-        blit(g, m, st)
+        set_gamepad_rumble(m, st, !paused && !rewinding && bba.core.rumble_active(g))
+        let sw: u32 = if g.system == 0 { 240 } else { 160 }
+        let sh: u32 = if g.system == 0 { 160 } else { 144 }
+        last_disp_fb = prepare_display_fb(g, m, st, sw, sh)
+        blit(g, m, st, last_disp_fb, sw.to_i32(), sh.to_i32())
 
         // Periodic save write-back while the cartridge flash is dirty.
         let t2 = std.sys.Clock.now()
@@ -1155,7 +1425,7 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
             last_save_t = t2
         }
 
-        // Title bar: FPS, speed %, fast-forward, mute, pause.
+        // Title bar: FPS, speed %, fast-forward, rewind, mute, pause, link, cheats, patched.
         if t2 - title_t > 250_000_000 {
             let dt = t2 - fps_t0
             if dt > 0 {
@@ -1167,8 +1437,8 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
             title_t = t2
             let ffname = rate_label(active_rate)
             let sound = if save_failed { "Save failed" } else if !has_audio { "No audio" } else if muted { "Muted" } else { "Vol ${mr32(m, ST_VOLUME)}%" }
-            let status = if paused { "Paused" } else { "${fps_x10 / 10}.${fps_x10 % 10} FPS  ${speed_pct}%" }
-            let rate = if held { "  |  Turbo ${ffname}" } else if ff_idx != 0 { "  |  ${ffname}" } else { "" }
+            let status = if rewinding { "Rewinding" } else if paused { "Paused" } else { "${fps_x10 / 10}.${fps_x10 % 10} FPS  ${speed_pct}%" }
+            let rate = if rewinding { "" } else if held { "  |  Turbo ${ffname}" } else if ff_idx != 0 { "  |  ${ffname}" } else { "" }
             let toast = if t2 < mr64(m, ST_TOAST_NS) {
                 let sl = mr32(m, ST_SLOT)
                 match mr32(m, ST_TOAST_CODE) {
@@ -1181,6 +1451,10 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
                     7 => "  |  Connecting link"
                     8 => "  |  Link failed"
                     9 => "  |  Link disconnected"
+                    10 => "  |  Screenshot saved"
+                    11 => "  |  Screenshot failed"
+                    12 => "  |  Patch applied"
+                    13 => "  |  Invalid patch"
                     _ => ""
                 }
             } else { "" }
@@ -1193,8 +1467,9 @@ fn gui_run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
             let cheat_tag = if cheats_master && active_cheats > 0 {
                 if active_cheats == 1 { "  |  1 cheat" } else { "  |  ${active_cheats} cheats" }
             } else { "" }
+            let patch_tag = if bba.core.is_patched(g) { "  |  Patched" } else { "" }
             let console = if g.system == 2 { "GBC" } else if g.system == 1 { "GB" } else { "GBA" }
-            let title = "Bloody Boy  |  ${console}  |  ${status}${rate}  |  ${sound}${link_tag}${cheat_tag}${toast}"
+            let title = "Bloody Boy  |  ${console}  |  ${status}${rate}  |  ${sound}${patch_tag}${link_tag}${cheat_tag}${toast}"
             wstr(m, OFF_TXT, title)
             let _ = U32.SetWindowTextW(hwnd, st + OFF_TXT)
         }

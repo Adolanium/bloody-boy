@@ -54,7 +54,9 @@ fn run_cli() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, bba.
         let parsed = std.num.parse_u64(args[2]) ?? 60
         frames = parsed.to_u32()
     }
-    let .Some(g) = bba.core.open_cartridge(path) else {
+    let pat_i = find_arg(args, "--patch")
+    let patch_path: str = if pat_i != 0xFFFF_FFFF_FFFF_FFFF && pat_i + 1 < args.len() { args[pat_i + 1].clone() } else { "" }
+    let .Some(g) = bba.core.open_cartridge_patched(path, patch_path) else {
         std.sys.Stdio.eprintln("Unsupported or invalid cartridge: $path")
         return
     }
@@ -234,6 +236,13 @@ fn run_cli() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, bba.
     }
     if has_ppm && sf.len() == 0 {
         dump_ppm(g, pprefix)
+    }
+    let png_i = find_arg(args, "--png")
+    if png_i != 0xFFFF_FFFF_FFFF_FFFF && png_i + 1 < args.len() {
+        let pw: u32 = if g.system == 0 { 240 } else { 160 }
+        let ph: u32 = if g.system == 0 { 160 } else { 144 }
+        let png = bba.core.encode_png_bgra(g.fb, pw, ph)
+        try { std.sys.Fs.write(args[png_i + 1], png)? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("Cannot write ${args[png_i + 1]}") }
     }
     if has_link { bba.core.link_destroy(lc) }
     bba.core.destroy(g)

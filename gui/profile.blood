@@ -1,36 +1,95 @@
 namespace bba.gui
 
-// Compact, versioned preference record. Keep the draft separate until Apply.
+// Compact, backward-compatible versioned preference record.
+// v1 (25/26 bytes) upgrades seamlessly to v2 (52 bytes) with new display,
+// rewind, autofire, extra shortcuts, and remappable gamepad settings.
 const PROFILE: u64 = 0x19200
 const DRAFT: u64 = 0x19300
 const PREF_PATH: u64 = 0x19400
 const KEY_BASE: u64 = 6
 const THEME: u64 = 25
-const PREF_COUNT: u64 = 26
+const PREF_COLOR_CORR: u64 = 26
+const PREF_FRAME_BLEND: u64 = 27
+const PREF_LCD_GRID: u64 = 28
+const PREF_DMG_PAL: u64 = 29
+const PREF_REWIND_ON: u64 = 30
+const PREF_KEY_REWIND: u64 = 31
+const PREF_KEY_STEP: u64 = 32
+const PREF_KEY_SHOT: u64 = 33
+const PREF_KEY_TURBO_A: u64 = 34
+const PREF_KEY_TURBO_B: u64 = 35
+const PREF_GP_DEADZONE: u64 = 36
+const GP_BASE: u64 = 37        // 12 gamepad button assignments (37..48)
+const GP_COUNT: u64 = 12
+const PREF_SGB_BORDER: u64 = 49
+const PREF_USE_BIOS: u64 = 50
+const PREF_AUTOFIRE_DIV: u64 = 51
+const PREF_COUNT: u64 = 52
+const TOTAL_KEYS: u32 = 24     // 0..18 legacy + 19..23 (Rewind, Step, Shot, TurboA, TurboB)
 const PANEL: u64 = 0x19C00
 const BINDING: u64 = 0x19C04
 const NOTICE: u64 = 0x19C0C
 
 fn defaults() -> Vec<u8> {
-    // Volume, speed, turbo, toggle, mute, integer, then bindings in GBA bit order.
-    [20, 0, 4, 0, 0, 1, 90, 88, 8, 13, 39, 37, 38, 40, 83, 65,
-     32, 80, 116, 9, 77, 122, 73, 187, 189, 0]
+    // 0..5:   Volume(20), speed(0=1x), ff_speed(4=Unl), ff_toggle(0), mute(0=auto), integer(1)
+    // 6..15:  A=Z(90) B=X(88) Sel=Bksp(8) Start=Ent(13) R=39 L=37 U=38 D=40 Rsh=S(83) Lsh=A(65)
+    // 16..24: FF=Spc(32) Pause=P(80) Reset=F5(116) CycleSpd=Tab(9) Mute=M(77) FS=F11(122) Scale=I(73) Vol+=187 Vol-=189
+    // 25:     Dark mode (0)
+    // 26..30: ColorCorr(0), FrameBlend(0), LcdGrid(0), DmgPal(0), RewindOn(1)
+    // 31..35: Rewind=R(82), Step='.'(190), Shot=F12(123), TurboA=C(67), TurboB=V(86)
+    // 36:     Gamepad deadzone % (25)
+    // 37..48: Pad A(0), B(1), Sel(6), Start(7), L(4), R(5), FF(11=RT), Rew(10=LT), TrbA(3=Y), TrbB(2=X), Save(255), Load(255)
+    // 49..51: SgbBorder(1), UseBios(1), AutofireDiv(2)
+    [20, 0, 4, 0, 0, 1,
+     90, 88, 8, 13, 39, 37, 38, 40, 83, 65,
+     32, 80, 116, 9, 77, 122, 73, 187, 189,
+     0,
+     0, 0, 0, 0, 1,
+     82, 190, 123, 67, 86,
+     25,
+     0, 1, 6, 7, 4, 5, 11, 10, 3, 2, 255, 255,
+     1, 1, 2]
+}
+
+fn key_slot_offset(action: u32) -> u64 {
+    if action < 19 { KEY_BASE + action.to_u64() } else { PREF_KEY_REWIND + (action - 19).to_u64() }
 }
 
 fn allowed_key(k: u32) -> bool {
     k == 8 || k == 9 || k == 13 || k == 16 || k == 17 || k == 32 ||
     (k >= 33 && k <= 40) || k == 45 || k == 46 ||
     (k >= 48 && k <= 57) || (k >= 65 && k <= 90) ||
-    (k >= 96 && k <= 123 && k != 112 && k != 113 && k != 121) ||
+    (k >= 96 && k <= 123 && k != 112 && k != 113 && k != 114 && k != 121) ||
     (k >= 186 && k <= 192) || (k >= 219 && k <= 222)
+}
+
+fn valid_gp_btn(b: u8) -> bool {
+    b < 16 || b == 255
 }
 
 fn valid_profile(p: Vec<u8>) -> bool {
     if p.len() != PREF_COUNT || p[0] > 100 || p[1] > 4 || p[2] < 1 || p[2] > 4 ||
-        p[3] > 1 || p[4] > 2 || p[5] > 1 || p[THEME] > 1 { return false }
-    for i in KEY_BASE..THEME {
-        if !allowed_key(p[i].to_u32()) { return false }
-        for j in KEY_BASE..i { if p[i] == p[j] { return false } }
+        p[3] > 1 || p[4] > 2 || p[5] > 1 || p[THEME] > 1 ||
+        p[PREF_COLOR_CORR] > 1 || p[PREF_FRAME_BLEND] > 1 || p[PREF_LCD_GRID] > 1 ||
+        p[PREF_DMG_PAL] > 5 || p[PREF_REWIND_ON] > 1 ||
+        p[PREF_GP_DEADZONE] < 10 || p[PREF_GP_DEADZONE] > 60 ||
+        p[PREF_SGB_BORDER] > 1 || p[PREF_USE_BIOS] > 1 ||
+        p[PREF_AUTOFIRE_DIV] < 1 || p[PREF_AUTOFIRE_DIV] > 8 { return false }
+    let a: u32 = 0
+    while a < TOTAL_KEYS {
+        let ka = p[key_slot_offset(a)]
+        if !allowed_key(ka.to_u32()) { return false }
+        let b: u32 = 0
+        while b < a {
+            if ka == p[key_slot_offset(b)] { return false }
+            b += 1
+        }
+        a += 1
+    }
+    let gi: u64 = 0
+    while gi < GP_COUNT {
+        if !valid_gp_btn(p[GP_BASE + gi]) { return false }
+        gi += 1
     }
     true
 }
@@ -42,9 +101,49 @@ fn profile_path(m: std.ffi.MutPtr<u8>) -> str needs { K32, std.Unsafe } {
     "${selected_path(m, PREF_PATH)}\\BloodyBoy-v1.settings"
 }
 
+fn upgrade_profile(raw: Vec<u8>) -> Vec<u8> {
+    let def = defaults()
+    let data = raw.clone()
+    if data.len() == THEME { data.push(0) } // pre-theme v1
+    if data.len() == THEME + 1 {
+        let i: u64 = THEME + 1
+        while i < PREF_COUNT {
+            data.push(def[i])
+            i += 1
+        }
+        // Resolve any accidental conflict between a user's legacy bindings and new v2 default keys.
+        let nk: u32 = 19
+        while nk < TOTAL_KEYS {
+            let off = key_slot_offset(nk)
+            let clash = false
+            let j: u32 = 0
+            while j < nk {
+                if data[key_slot_offset(j)] == data[off] { clash = true; break }
+                j += 1
+            }
+            if clash {
+                let cand: u32 = 48 // '0'..'9', 'A'..'Z'
+                while cand <= 90 {
+                    if allowed_key(cand) {
+                        let used = false
+                        let k: u32 = 0
+                        while k < TOTAL_KEYS {
+                            if k != nk && data[key_slot_offset(k)] == cand.to_u8() { used = true; break }
+                            k += 1
+                        }
+                        if !used { data[off] = cand.to_u8(); break }
+                    }
+                    cand += 1
+                }
+            }
+            nk += 1
+        }
+    }
+    data
+}
+
 fn load_profile(m: std.ffi.MutPtr<u8>, path: str) needs { std.sys.Fs, std.Unsafe } {
-    let data = std.sys.Fs.read(path) ?? Vec.new()
-    if data.len() == THEME { data.push(0) } // Existing v1 profiles predate the theme byte.
+    let data = upgrade_profile(std.sys.Fs.read(path) ?? Vec.new())
     if !valid_profile(data) { data = defaults() }
     for i in 0..PREF_COUNT { m.write_at(PROFILE + i, data[i]) }
     mw32(m, ST_VOLUME, m8(m, PROFILE))
@@ -59,8 +158,10 @@ fn save_profile(m: std.ffi.MutPtr<u8>, path: str) -> bool needs { std.sys.Fs, st
 }
 
 fn binding(m: std.ffi.MutPtr<u8>, vk: u32) -> u32 needs { std.Unsafe } {
-    for i in KEY_BASE..THEME {
-        if m8(m, PROFILE + i) == vk { return (i - KEY_BASE).to_u32() }
+    let a: u32 = 0
+    while a < TOTAL_KEYS {
+        if m8(m, PROFILE + key_slot_offset(a)) == vk { return a }
+        a += 1
     }
     99
 }
@@ -78,7 +179,7 @@ fn volume_step(v: u32, up: bool) -> u32 {
     else { if v <= 10 { 0 } else { v - 10 } }
 }
 
-test "settings validate speed, key conflicts and volume boundaries" {
+test "settings validate speed, key conflicts, v1 upgrade and volume boundaries" {
     let p = defaults()
     assert valid_profile(p)
     p[THEME] = 1
@@ -92,6 +193,10 @@ test "settings validate speed, key conflicts and volume boundaries" {
     p[2] = 0
     assert !valid_profile(p)
     assert !valid_profile([])
+    // Legacy 26-byte v1 profile upgrades cleanly to valid 52-byte v2 profile.
+    let v1: Vec<u8> = [20, 0, 4, 0, 0, 1, 90, 88, 8, 13, 39, 37, 38, 40, 83, 65, 32, 80, 116, 9, 77, 122, 73, 187, 189, 1]
+    let up = upgrade_profile(v1)
+    assert up.len() == PREF_COUNT && valid_profile(up) && up[THEME] == 1 && up[PREF_REWIND_ON] == 1
     assert volume_step(95, true) == 100
     assert volume_step(3, false) == 0
     assert rate_value(4) == 0

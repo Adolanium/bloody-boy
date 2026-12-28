@@ -408,4 +408,67 @@ with tempfile.TemporaryDirectory() as tmp:
     cbsav = gb_c_sav.read_bytes()
     assert cbsav[0] == 0x77 and cbsav[1] == 0x99, cbsav[:4].hex()
 
-    print("All sixteen loader, EEPROM, ZIP, TCP link and cheat integration cases passed.")
+    # 17. Sidecar IPS soft patching + PNG screenshot output verified with zlib/CRC32
+    import zlib
+    ips_rom = folder / "softpatch.gba"
+    ips_pat = folder / "softpatch.ips"
+    ips_sav = folder / "softpatch.sav"
+    ips_png = folder / "softpatch.png"
+    ips_rom.write_bytes(rom)  # rom reads halfword at 0x200 (0x1111) into SRAM[2..3]
+    ips_bytes = b"PATCH" + bytes([0x00, 0x02, 0x00, 0x00, 0x02, 0x34, 0x12]) + b"EOF"
+    ips_pat.write_bytes(ips_bytes)
+    subprocess.run([exe, "--headless", str(ips_rom), "2", "--save-out", str(ips_sav), "--png", str(ips_png)],
+                   capture_output=True, check=True, timeout=20)
+    psav = ips_sav.read_bytes()
+    assert struct.unpack_from("<H", psav, 2)[0] == 0x1234, psav[:8].hex()
+    png_data = ips_png.read_bytes()
+    assert png_data[:8] == b"\x89PNG\r\n\x1a\n"
+    # Walk PNG chunks, verify every chunk CRC-32, and decompress IDAT via zlib
+    pos = 8
+    idat = bytearray()
+    w = h = 0
+    while pos < len(png_data):
+        clen = struct.unpack_from(">I", png_data, pos)[0]
+        ctype = png_data[pos + 4:pos + 8]
+        cdata = png_data[pos + 8:pos + 8 + clen]
+        ccrc = struct.unpack_from(">I", png_data, pos + 8 + clen)[0]
+        assert (zlib.crc32(ctype + cdata) & 0xFFFFFFFF) == ccrc, f"Bad CRC in {ctype}"
+        if ctype == b"IHDR":
+            w, h = struct.unpack_from(">II", cdata, 0)
+        elif ctype == b"IDAT":
+            idat.extend(cdata)
+        pos += 12 + clen
+    raw_px = zlib.decompress(bytes(idat))
+    assert (w, h) == (240, 160) and len(raw_px) == 160 * (1 + 240 * 3)
+
+    # 18. Explicit --patch BPS soft patching
+    def enc_vli(v: int) -> bytes:
+        out = bytearray()
+        while True:
+            x = v & 0x7F
+            v >>= 7
+            if v == 0:
+                out.append(0x80 | x)
+                return bytes(out)
+            out.append(x)
+            v -= 1
+    bps_rom = folder / "bps_base.gba"
+    bps_pat = folder / "override.bps"
+    bps_sav = folder / "bps_out.sav"
+    bps_rom.write_bytes(rom)
+    target = bytearray(rom)
+    struct.pack_into("<H", target, 0x200, 0xCAFE)
+    bps = bytearray(b"BPS1")
+    bps += enc_vli(len(rom)) + enc_vli(len(target)) + enc_vli(0)
+    bps += enc_vli(((0x200 - 1) << 2) | 0)  # SourceRead 0x200
+    bps += enc_vli(((2 - 1) << 2) | 1) + bytes([0xFE, 0xCA])  # TargetRead 2
+    bps += enc_vli((((len(rom) - 0x202) - 1) << 2) | 0)  # SourceRead rest
+    bps += struct.pack("<II", zlib.crc32(rom) & 0xFFFFFFFF, zlib.crc32(target) & 0xFFFFFFFF)
+    bps += struct.pack("<I", zlib.crc32(bps) & 0xFFFFFFFF)
+    bps_pat.write_bytes(bytes(bps))
+    subprocess.run([exe, "--headless", str(bps_rom), "2", "--patch", str(bps_pat), "--save-out", str(bps_sav)],
+                   capture_output=True, check=True, timeout=20)
+    bsav = bps_sav.read_bytes()
+    assert struct.unpack_from("<H", bsav, 2)[0] == 0xCAFE, bsav[:8].hex()
+
+    print("All eighteen loader, EEPROM, ZIP, TCP link, cheat, soft-patch and PNG integration cases passed.")

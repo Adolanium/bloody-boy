@@ -43,7 +43,7 @@
 
 1. Download [Bloody-Boy.exe](https://github.com/Adolanium/bloody-boy/releases/latest/download/Bloody-Boy.exe) and run it on 64-bit Windows. You can also build from source below.
 2. Choose a cartridge file or `.zip` archive in the picker. Cancel to see the welcome screen, then press <kbd>Enter</kbd> to reopen the picker.
-3. Use the arrow keys (or an XInput / USB gamepad) to move, <kbd>Z</kbd> and <kbd>X</kbd> for A and B, and <kbd>Enter</kbd> for Start. Hold <kbd>Space</kbd> (or Right Trigger) to fast-forward. Press <kbd>F3</kbd> for Cheats, <kbd>F6</kbd>/<kbd>F7</kbd> to save/load states, and <kbd>F8</kbd> to switch slots.
+3. Use the arrow keys (or an XInput / USB gamepad) to move, <kbd>Z</kbd> and <kbd>X</kbd> for A and B, and <kbd>Enter</kbd> for Start. Hold <kbd>Space</kbd> (or Right Trigger) to fast-forward, hold <kbd>R</kbd> (or Left Trigger) to rewind, press <kbd>F3</kbd> for Cheats, <kbd>F6</kbd>/<kbd>F7</kbd> to save/load states, <kbd>F8</kbd> to switch slots, <kbd>.</kbd> to step a single frame, and <kbd>F12</kbd> to save a PNG screenshot.
 
 To switch cartridges, drop a file onto the window or press <kbd>Ctrl</kbd> + <kbd>O</kbd>. Keep the cartridge folder writable so Bloody Boy can store saves alongside each file. No games are bundled.
 
@@ -95,13 +95,14 @@ Bloody Boy loads the matching `.sav` beside each ROM. It checks for changes abou
 
 | Page | What you can change |
 |:--|:--|
-| **Playback** | Volume from 0–100%, mute policy, startup speed, fast-forward speed, hold or toggle, and display scaling |
-| **Controls** | All ten handheld buttons, including the D-pad and shoulders |
-| **Shortcuts** | Fast-forward, pause, reset, speed cycle, mute, fullscreen, scaling, and volume keys |
+| **Playback** | Volume from 0–100%, mute policy, startup speed, fast-forward speed, hold or toggle, display scaling, dark mode, rewind, and LCD effects |
+| **Controls** | All ten handheld buttons plus Autofire A and Autofire B |
+| **Shortcuts** | Fast-forward, pause, reset, speed cycle, mute, fullscreen, scaling, volume, rewind, step frame, and screenshot keys |
+| **Gamepad** | Remappable controller buttons (including rewind, autofire, and save/load state), analog stick deadzone, and autofire speed |
 
 </div>
 
-**Display scaling** defaults to whole-number multiples of the original resolution. Press <kbd>I</kbd> to switch to **Fit window**. Both modes preserve the aspect ratio. For a borderless play area, match the window’s content area to the cartridge’s aspect ratio (3:2 for Advance, 10:9 for Game Boy and Color).
+**Display scaling** defaults to whole-number multiples of the original resolution. Press <kbd>I</kbd> to switch to **Fit window**. Both modes preserve the aspect ratio. Under **View**, you can also enable **LCD color correction**, **Interframe blending (ghosting)**, a **3× LCD pixel grid**, or switch **Game Boy palettes** (Classic Green, DMG Olive, Pocket, Grayscale, Blood Crimson, or GBC Auto-Color). For a borderless play area, match the window’s content area to the cartridge’s aspect ratio (3:2 for Advance, 10:9 for Game Boy and Color).
 
 **Appearance** starts in light mode. Choose **Settings → Dark mode** or check **Use dark mode** in Playback and click **OK**. The start screen, title bar, menus and preferences use the selected theme. Windows manages the file picker and system message boxes.
 
@@ -145,9 +146,9 @@ Preferences live in `%LOCALAPPDATA%\BloodyBoy-v1.settings`. Changes to speed, vo
 
 <p align="center">Bloody Boy identifies cartridges by their headers, including dual-mode <code>.gb</code> and raw <code>.bin</code> images.</p>
 
-<p align="center">Supports raw images and <code>.zip</code> archives. Classic cartridge types include ROM-only, MBC1, MBC2, MBC3 (RAM + RTC), MBC5 (RAM + rumble), MBC7 (tilt + EEPROM), and HuC1.<br>
+<p align="center">Supports raw images, <code>.zip</code> archives, and automatic or manual <code>.ips</code> / <code>.bps</code> / <code>.ups</code> soft patching. Classic cartridge types include ROM-only, MBC1, MBC2, MBC3 (RAM + RTC), MBC5 (RAM + rumble), MBC7 (tilt + EEPROM), and HuC1.<br>
 GBA saves and peripherals support SRAM, 64K/128K Flash, 512B/8K EEPROM, GPIO RTC, tilt/gyro/rumble (right stick / XInput vibration), and solar sensor (<kbd>F9</kbd>).<br>
-Link cable multiplayer works over loopback or LAN via <strong>Emulation → Link cable</strong> (or <code>--link-host</code> / <code>--link-connect &lt;ip&gt; [port]</code>).<br>
+Link cable multiplayer works over loopback or LAN via <strong>Emulation → Link cable → Host / Connect over LAN…</strong> (or <code>--link-host</code> / <code>--link-connect &lt;ip&gt; [port]</code>).<br>
 Cheat codes (<kbd>F3</kbd>, saved alongside each game as <code>.cht</code>) support Game Genie and GameShark on GB/GBC, plus GameShark v1/v2, Action Replay v3/v4, CodeBreaker, and raw <code>ADDR:VAL</code> patches on GBA. Keep backups of your saves.</p>
 
 <h2 align="center">Under the hood</h2>
