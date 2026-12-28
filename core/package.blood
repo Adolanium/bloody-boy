@@ -8,8 +8,10 @@ Package {
             "CreateFileMappingW", "MapViewOfFile", "UnmapViewOfFile", "CloseHandle",
             "GetLocalTime", "GetSystemTimeAsFileTime",
             "WSAStartup", "WSACleanup", "socket", "bind", "listen", "accept",
-            "connect", "send", "recv", "ioctlsocket", "setsockopt", "closesocket", "WSAGetLastError"
+            "connect", "send", "recv", "ioctlsocket", "setsockopt", "closesocket", "WSAGetLastError",
+            "bba_socket", "bba_bind", "bba_listen", "bba_connect", "bba_accept", "bba_send", "bba_recv"
         ]
+        linux: Link { c_sources: ["linux_mem.c", "linux_net.c"] }
         windows: Link { libs: ["kernel32", "ws2_32"] }
     }
 }
