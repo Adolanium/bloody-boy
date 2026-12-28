@@ -1,6 +1,6 @@
 namespace bba.core
 
-// Non-blocking TCP link cable transport over WinSock2 (ws2_32.dll).
+// Non-blocking TCP link cable transport over WinSock2 or Linux sockets.
 // Supports 2..4 consoles on loopback or LAN with a fixed 16-byte framed wire protocol.
 
 pub extern service Net {
@@ -17,6 +17,13 @@ pub extern service Net {
     fn setsockopt(s: u64, level: i32, opt: i32, val: u64, len: i32) -> i32 = "setsockopt"
     fn closesocket(s: u64) -> i32 = "closesocket"
     fn WSAGetLastError() -> i32 = "WSAGetLastError"
+    fn linux_socket(listener: i32) -> u64 = "bba_socket"
+    fn linux_bind(s: u64, addr: u64) -> i32 = "bba_bind"
+    fn linux_listen(s: u64) -> i32 = "bba_listen"
+    fn linux_connect(s: u64, addr: u64) -> i32 = "bba_connect"
+    fn linux_accept(s: u64) -> u64 = "bba_accept"
+    fn linux_send(s: u64, buf: u64, len: i32) -> i32 = "bba_send"
+    fn linux_recv(s: u64, buf: u64, len: i32) -> i32 = "bba_recv"
 }
 
 pub const LINK_DEFAULT_PORT: u32 = 41952
@@ -115,6 +122,7 @@ pub fn parse_ipv4(s: str) -> u32 {
 
 @overflow(wrap)
 fn sock_configure(lc: LinkCable, s: u64, reuse: bool) needs { Net, std.Unsafe } {
+    if std.os.target() is .Linux { return }
     lw32(lc, LC_OPT, 1)
     let _ = Net.ioctlsocket(s, FIONBIO, lc.ptr + LC_OPT)
     lw32(lc, LC_OPT, 1)
@@ -150,7 +158,8 @@ fn send_pkt(lc: LinkCable, s: u64, kind: u32, b2: u32, b3: u32, w0: u32, w1: u32
     let sent: i32 = 0
     let guard: u32 = 0
     while sent < 16 && guard < 16 {
-        let r = Net.send(s, lc.ptr + LC_TX_BUF + sent.to_u64(), 16 - sent, 0)
+        let buf = lc.ptr + LC_TX_BUF + sent.to_u64()
+        let r = if std.os.target() is .Linux { Net.linux_send(s, buf, 16 - sent) } else { Net.send(s, buf, 16 - sent, 0) }
         if r > 0 {
             sent += r
         } else {
@@ -169,7 +178,9 @@ fn recv_pkt(lc: LinkCable, s: u64, slot: u64) -> i32 needs { Net, std.Unsafe } {
     let have = lr32(lc, LC_RX_LEN + slot * 4)
     let base = LC_RX_BUF + slot * 16
     while have < 16 {
-        let r = Net.recv(s, lc.ptr + base + have.to_u64(), (16 - have).to_i32(), 0)
+        let buf = lc.ptr + base + have.to_u64()
+        let left = (16 - have).to_i32()
+        let r = if std.os.target() is .Linux { Net.linux_recv(s, buf, left) } else { Net.recv(s, buf, left, 0) }
         if r > 0 {
             have += r.to_u32()
         } else if r == 0 {
@@ -246,15 +257,17 @@ pub fn link_destroy(lc: LinkCable) needs { Mem, Net, std.Unsafe } {
 pub fn link_host(lc: LinkCable, g: Gba, port: u32) -> bool needs { Net, std.Unsafe } {
     if lc.ptr == 0 || lr32(lc, LC_WSA) == 0 { return false }
     link_disconnect(lc, g)
-    let s = Net.socket(2, 1, 6)
+    let s = if std.os.target() is .Linux { Net.linux_socket(1) } else { Net.socket(2, 1, 6) }
     if s == INVALID_SOCK { return false }
     sock_configure(lc, s, true)
     fill_sockaddr(lc, 0, port)
-    if Net.bind(s, lc.ptr + LC_ADDR, 16) != 0 {
+    let bound = if std.os.target() is .Linux { Net.linux_bind(s, lc.ptr + LC_ADDR) } else { Net.bind(s, lc.ptr + LC_ADDR, 16) }
+    if bound != 0 {
         let _ = Net.closesocket(s)
         return false
     }
-    if Net.listen(s, 3) != 0 {
+    let listening = if std.os.target() is .Linux { Net.linux_listen(s) } else { Net.listen(s, 3) }
+    if listening != 0 {
         let _ = Net.closesocket(s)
         return false
     }
@@ -270,11 +283,11 @@ pub fn link_host(lc: LinkCable, g: Gba, port: u32) -> bool needs { Net, std.Unsa
 pub fn link_connect(lc: LinkCable, g: Gba, ip_be: u32, port: u32) -> bool needs { Net, std.Unsafe } {
     if lc.ptr == 0 || lr32(lc, LC_WSA) == 0 || ip_be == 0 { return false }
     link_disconnect(lc, g)
-    let s = Net.socket(2, 1, 6)
+    let s = if std.os.target() is .Linux { Net.linux_socket(0) } else { Net.socket(2, 1, 6) }
     if s == INVALID_SOCK { return false }
     sock_configure(lc, s, false)
     fill_sockaddr(lc, ip_be, port)
-    let rc = Net.connect(s, lc.ptr + LC_ADDR, 16)
+    let rc = if std.os.target() is .Linux { Net.linux_connect(s, lc.ptr + LC_ADDR) } else { Net.connect(s, lc.ptr + LC_ADDR, 16) }
     if rc != 0 {
         let err = Net.WSAGetLastError()
         if err != WSAEWOULDBLOCK && err != WSAEISCONN {
@@ -353,7 +366,7 @@ fn poll_host(lc: LinkCable, g: Gba) needs { Net, std.Unsafe } {
     if ls != INVALID_SOCK {
         let accepted = true
         while accepted {
-            let ns = Net.accept(ls, 0, 0)
+            let ns = if std.os.target() is .Linux { Net.linux_accept(ls) } else { Net.accept(ls, 0, 0) }
             if ns == INVALID_SOCK {
                 accepted = false
             } else {
